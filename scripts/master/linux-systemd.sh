@@ -684,9 +684,11 @@ priv systemctl enable --now "${SERVICE_NAME}.service" >/dev/null
 # hours old, between them holding the disks that result ingestion, corpus
 # lookups and logical replication all read from.
 #
-# Reaped before the restart, deliberately: every walker alive now belongs to the
-# outgoing process, and every walker alive afterwards belongs to its
-# replacement. Doing this after would kill the walk we just started.
+# Reaped between stop and start, deliberately. Before the stop, every walker
+# still has a live parent reading it: killing one there is indistinguishable
+# from a cleave crash, so hopper records the enumeration as failed and pages
+# (HopperEnumerationFailed, 2026-11-28). After the start, a walker may belong to
+# the replacement. Between the two, every walker is an orphan.
 reap_walkers() {
     local pattern='cleave.*iter-files' pids n
     # Asked once and counted from that answer: a second pgrep can disagree with
@@ -708,9 +710,11 @@ reap_walkers() {
 }
 
 if (( binary_changed || unit_changed || token_changed )); then
+    log "Stopping ${SERVICE_NAME}"
+    priv systemctl stop "${SERVICE_NAME}.service"
     reap_walkers
-    log "Restarting ${SERVICE_NAME}"
-    if ! priv systemctl restart "${SERVICE_NAME}.service"; then
+    log "Starting ${SERVICE_NAME}"
+    if ! priv systemctl start "${SERVICE_NAME}.service"; then
         priv systemctl --no-pager --full status "${SERVICE_NAME}.service" || true
         die "service failed to start; see: journalctl -u ${SERVICE_NAME} -n 50"
     fi

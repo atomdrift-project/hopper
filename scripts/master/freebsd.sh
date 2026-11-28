@@ -440,9 +440,11 @@ fi
 # from. Hopper now asks the kernel to kill them with it, but that only covers
 # incarnations started by a build that has it.
 #
-# Reaped before the restart, deliberately: every walker alive now belongs to the
-# outgoing process, and every walker alive afterwards belongs to its
-# replacement. Doing this after would kill the walk we just started.
+# Reaped between stop and start, deliberately. Before the stop, every walker
+# still has a live parent reading it: killing one there is indistinguishable
+# from a cleave crash, so hopper records the enumeration as failed and pages
+# (HopperEnumerationFailed, 2026-11-28). After the start, a walker may belong to
+# the replacement. Between the two, every walker is an orphan.
 reap_walkers() {
 	pattern='cleave.*iter-files'
 	# Asked once and counted from that answer: a second pgrep can disagree with
@@ -469,9 +471,11 @@ if $SUDO service hopper status >/dev/null 2>&1; then
 	if [ "$service_changed" -eq 0 ]; then
 		log "No changes; leaving service running"
 	else
+		log "Stopping Hopper"
+		$SUDO service hopper stop
 		reap_walkers
-		log "Restarting Hopper"
-		$SUDO service hopper restart
+		log "Starting Hopper"
+		$SUDO service hopper start
 	fi
 else
 	# Down is its own reason to act: "nothing new to install" never leaves the
