@@ -20,6 +20,9 @@ API_ADDR="${API_ADDR:-0.0.0.0:8081}"
 # to restrict it to an SSH forward.
 DASH_ADDR="${DASH_ADDR:-0.0.0.0:8082}"
 TOKEN_SRC="${TOKEN_SRC-${HOME}/.tok/hopper}"
+# The rule-feed token. Hopper's cleave calls and its local postdoc worker run on
+# the zero-day feed, which needs it; installed as the service user's saved login.
+RULES_TOKEN_SRC="${RULES_TOKEN_SRC:-${HOME}/.tok/rules}"
 LLM="${LLM:-http://10.9.8.149:8000/v1}"
 # The third-party scanners the local postdoc runs (clamav,malcontent,guarddog,
 # or a subset). Off by default, as postdoc's own deploys are: postdoc refuses
@@ -54,10 +57,12 @@ HEAL_PERMS_BIN=/usr/local/sbin/hopper-heal-perms
 HEAL_PERMS_PERIODIC=/usr/local/etc/periodic/daily/480.hopper-heal-perms
 RC_TMP=""
 PERIODIC_TMP=""
+RULES_TMP=""
 
 cleanup() {
 	[ -z "$RC_TMP" ] || rm -f "$RC_TMP"
 	[ -z "$PERIODIC_TMP" ] || rm -f "$PERIODIC_TMP"
+	[ -z "$RULES_TMP" ] || rm -f "$RULES_TMP"
 }
 trap cleanup EXIT
 
@@ -236,8 +241,34 @@ if ! $SUDO cmp -s "$PERIODIC_TMP" "$HEAL_PERMS_PERIODIC" 2>/dev/null; then
 	$SUDO install -m 0755 -o root -g wheel "$PERIODIC_TMP" "$HEAL_PERMS_PERIODIC"
 fi
 
-log "Refreshing cleave rules"
-$SUDO su -l "$SERVICE_USER" -c "$CLEAVE_BIN update-rules" \
+# --- Rules token ---------------------------------------------------------------
+#
+# The zero-day feed needs a token. cleave and postdoc both read the saved login
+# <config>/atomdrift/isotope13-api.json, so it never reaches argv or the
+# environment. Rendered by awk straight from the file, never through a shell
+# variable; a token outside the plain-token alphabet is refused rather than
+# escaped into JSON.
+RULES_DST="/home/${SERVICE_USER}/.config/atomdrift/isotope13-api.json"
+if [ -s "$RULES_TOKEN_SRC" ]; then
+	RULES_TMP=$(mktemp -t hopper.rules.XXXXXX)
+	awk 'NF { gsub(/^[ \t]+|[ \t\r]+$/, ""); if ($0 !~ /^[A-Za-z0-9._~+\/=-]+$/) exit 2; printf "{\"token\":\"%s\"}\n", $0; found = 1; exit }
+	     END { if (!found) exit 1 }' "$RULES_TOKEN_SRC" >"$RULES_TMP" \
+		|| die "no usable token in $RULES_TOKEN_SRC"
+	$SUDO install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" \
+		"/home/${SERVICE_USER}/.config" "/home/${SERVICE_USER}/.config/atomdrift"
+	if $SUDO cmp -s "$RULES_TMP" "$RULES_DST" 2>/dev/null; then
+		log "Rules token unchanged"
+	else
+		$SUDO install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" "$RULES_TMP" "$RULES_DST"
+		log "Installed rules token from $RULES_TOKEN_SRC"
+		service_changed=1
+	fi
+fi
+$SUDO test -s "$RULES_DST" \
+	|| die "the zero-day feed needs a token in $RULES_TOKEN_SRC"
+
+log "Refreshing cleave rules (zero-day feed)"
+$SUDO su -l "$SERVICE_USER" -c "env CLEAVE_FEED=zero-day $CLEAVE_BIN update-rules" \
 	|| die "cleave update-rules failed"
 
 # The serving command applies required schema migrations before readiness and

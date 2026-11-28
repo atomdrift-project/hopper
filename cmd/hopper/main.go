@@ -4911,9 +4911,12 @@ func cmdRescan(ctx context.Context) error {
 	missingLitmus := f.Bool("missing-litmus", false, "flag every top-level sample with a cleave verdict but no litmus (ml) envelope")
 	preIdent := f.Bool("pre-ident", false, "flag active top-level samples analyzed before the identity-block envelope (claims backfill)")
 	types := f.String("types", "", "with --pre-ident: comma-separated file_type filter, e.g. pe,macho,elf (empty = every type)")
-	goModules := f.Bool("go-modules", false, "queue Go-named files still typed zip, scanned before go_module was recognized, as operator rescans in the verdict store")
+	goModules := f.Bool("go-modules", false,
+		"queue Go-named files still typed zip, scanned before go_module was recognized, as operator rescans in the verdict store")
 	limit := f.Int("limit", 1000, "with --go-modules: queue at most this many files, newest first")
-	before := f.String("before", store.GoModuleRollout.Format(time.DateOnly), "with --go-modules: queue only files last scanned before this, RFC3339 or YYYY-MM-DD (default: when the fleet came to recognize go_module); keep it fixed across runs")
+	before := f.String("before", store.GoModuleRollout.Format(time.DateOnly),
+		"with --go-modules: queue only files last scanned before this, RFC3339 or YYYY-MM-DD "+
+			"(default: when the fleet came to recognize go_module); keep it fixed across runs")
 	storeSchema := f.String("store", "verdict", "with --go-modules: schema holding the verdict tables")
 	dryRun := f.Bool("dry-run", false, "with --pre-ident or --go-modules: count matching rows without queueing them")
 	parseFlags(f, os.Args[2:])

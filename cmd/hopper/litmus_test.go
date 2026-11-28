@@ -73,15 +73,15 @@ func TestResolvedTraitsDir(t *testing.T) {
 		// reads, which is what sent an operator after the wrong bundle.
 		name: "data dir keeps the atomdrift segment",
 		cmd:  cmdWithEnv(bare, "HOME=/home/svc"),
-		want: "/home/svc/.local/share/atomdrift/cleave/traits",
+		want: "/home/svc/.local/share/atomdrift/cleave/traits-zero-day",
 	}, {
 		name: "XDG_DATA_HOME overrides HOME",
 		cmd:  cmdWithEnv(bare, "HOME=/home/svc", "XDG_DATA_HOME=/data/xdg"),
-		want: "/data/xdg/atomdrift/cleave/traits",
+		want: "/data/xdg/atomdrift/cleave/traits-zero-day",
 	}, {
 		name: "empty override falls through to the data dir",
 		cmd:  cmdWithEnv(bare, "CLEAVE_TRAITS_DIR=", "HOME=/home/svc"),
-		want: "/home/svc/.local/share/atomdrift/cleave/traits",
+		want: "/home/svc/.local/share/atomdrift/cleave/traits-zero-day",
 	}}
 
 	for _, tt := range tests {

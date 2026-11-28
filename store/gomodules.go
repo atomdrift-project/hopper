@@ -90,7 +90,8 @@ func (st *Store) QueueGoModules(ctx context.Context, before time.Time, limit int
 		return 0, fmt.Errorf("store: queue go modules: %w", err)
 	}
 	if unspaced {
-		return 0, errors.New("store: queue go modules: the queue still holds priorities from before the 2026-11-27 respacing, so the hopper serving it would hand these out last; deploy hopper first")
+		return 0, errors.New("store: queue go modules: the queue still holds priorities from before the 2026-11-27 respacing, " +
+			"so the hopper serving it would hand these out last; deploy hopper first")
 	}
 	// Inserted in id order, as QueueSiblings does, so concurrent enqueues
 	// take their key locks in one order.

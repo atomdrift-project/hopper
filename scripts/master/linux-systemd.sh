@@ -27,6 +27,9 @@
 #                 Generated on first deploy if absent. Clients — the local
 #                 postdoc worker included — read the same path.
 #                                    (default: ~/.tok/hopper)
+#   RULES_TOKEN_SRC zero-day rule-feed token, installed as the service user's
+#                 saved login for cleave and the local postdoc worker. Required.
+#                                    (default: ~/.tok/rules)
 #   WORKERS   --workers              (default: 0 = defer to hopper's built-in
 #                 cap of 40; set non-zero only to override for this host)
 #   MAX_MEMORY_GB  --max-memory-gb    postdoc RSS cap in GB, forwarded as
@@ -66,6 +69,9 @@ DASH_ADDR="${DASH_ADDR:-0.0.0.0:8082}"
 # `TOKEN_SRC-` (no colon) keeps an explicit empty, so an operator can
 # deliberately deploy an unauthenticated API on a host they trust.
 TOKEN_SRC="${TOKEN_SRC-${HOME}/.tok/hopper}"
+# The rule-feed token. Hopper's cleave calls and its local postdoc worker run on
+# the zero-day feed, which needs it; installed as the service user's saved login.
+RULES_TOKEN_SRC="${RULES_TOKEN_SRC:-${HOME}/.tok/rules}"
 # Both default to 0 so the generated unit emits no --workers/--max-memory-gb and
 # the local postdoc worker's caps come solely from hopper's built-in defaults
 # (40 workers / 48 GB RAM, in cmd/hopper/main.go) — the single source of truth.
@@ -369,6 +375,31 @@ if [[ -n $TOKEN_SRC ]]; then
 else
     log "TOKEN_SRC is empty — deploying an UNAUTHENTICATED work API"
 fi
+
+# --- Rules token ---------------------------------------------------------------
+#
+# The zero-day feed needs a token. cleave and postdoc both read the saved login
+# <config>/atomdrift/isotope13-api.json, so it never reaches argv or the
+# environment. Rendered by awk straight from the file, never through a shell
+# variable; a token outside the plain-token alphabet is refused rather than
+# escaped into JSON.
+rules_dst="${STATE_HOME}/.config/atomdrift/isotope13-api.json"
+if [[ -s $RULES_TOKEN_SRC ]]; then
+    tmp_rules=$(mktemp -t "${SERVICE_NAME}.rules.XXXXXX"); TMP_FILES+=("$tmp_rules")
+    awk 'NF { gsub(/^[ \t]+|[ \t\r]+$/, ""); if ($0 !~ /^[A-Za-z0-9._~+\/=-]+$/) exit 2; printf "{\"token\":\"%s\"}\n", $0; found = 1; exit }
+         END { if (!found) exit 1 }' "$RULES_TOKEN_SRC" >"$tmp_rules" \
+        || die "no usable token in ${RULES_TOKEN_SRC}"
+    priv install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" \
+        "${STATE_HOME}/.config" "${STATE_HOME}/.config/atomdrift"
+    if priv cmp -s "$tmp_rules" "$rules_dst" 2>/dev/null; then
+        log "Rules token unchanged"
+    else
+        log "Installing rules token from ${RULES_TOKEN_SRC}"
+        priv install -m 0600 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "$tmp_rules" "$rules_dst"
+        token_changed=1
+    fi
+fi
+priv test -s "$rules_dst" || die "the zero-day feed needs a token in ${RULES_TOKEN_SRC}"
 
 # --- Unit --------------------------------------------------------------------
 

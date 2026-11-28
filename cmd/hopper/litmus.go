@@ -498,7 +498,9 @@ func (s *litmusServer) startLocked(ctx context.Context) error {
 	// Soft trait validation for the worker's own startup gate (see
 	// preflightCleaveValidate): reject a bundle only for load/detection flaws,
 	// not authoring hygiene. Ignored by litmus builds predating soft support.
-	cmd.Env = append(os.Environ(), "TMPDIR="+tmpDir, "CLEAVE_VALIDATE_SOFT=1")
+	// SCAN_FEED rather than --feed: postdoc's --feed is a global flag, and the
+	// variable reaches it regardless of argv position.
+	cmd.Env = append(os.Environ(), "TMPDIR="+tmpDir, "CLEAVE_VALIDATE_SOFT=1", "SCAN_FEED="+rulesFeed)
 	if s.llmURL != "" {
 		cmd.Env = append(cmd.Env, "SCAN_LLM="+s.llmURL)
 	}
@@ -890,6 +892,16 @@ func extractCanonicalSHA(sha256 string, raw json.RawMessage) string {
 
 const updateErrorDelay = 30 * time.Second
 
+// rulesFeed is the rule feed hopper's cleave calls and its local postdoc worker
+// run on: the zero-day feed the fleet analyzes with. Named explicitly, never
+// left to cleave's `auto`, which on a host without a rules login quietly falls
+// back to the oss feed — up to 8 days behind — and then validates a bundle
+// older than the cleave binary judging it. A named feed is insisted on, so a
+// missing or refused token fails loudly instead. The token itself is the
+// service user's saved login (<config>/atomdrift/isotope13-api.json), which
+// the deploy installs from ~/.tok/rules.
+const rulesFeed = "zero-day"
+
 // updateRulesTimeout bounds a single `update-rules` run. The subcommand fetches
 // over the network, and binding it only to the process-lifetime context would
 // let one stalled fetch hang forever — wedging both the startup stage and
@@ -920,6 +932,7 @@ func refreshToolRules(ctx context.Context, tool, bin string) {
 	defer cancel()
 
 	cmd := exec.CommandContext(cmdCtx, bin, "update-rules")
+	cmd.Env = append(os.Environ(), "CLEAVE_FEED="+rulesFeed)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		slog.Info("update-rules succeeded", "tool", tool, "bin", bin, "output", lastLines(out, 5))
@@ -951,7 +964,7 @@ func preflightCleaveValidate(ctx context.Context, bin string) (detail string, er
 	// style, precision). Sent as an env toggle rather than a `--soft` flag so a
 	// cleave predating soft support ignores it and validates as before, instead
 	// of hard-failing the gate on an unknown flag.
-	cmd.Env = append(os.Environ(), "CLEAVE_VALIDATE_SOFT=1")
+	cmd.Env = append(os.Environ(), "CLEAVE_VALIDATE_SOFT=1", "CLEAVE_FEED="+rulesFeed)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		attrs := []any{
@@ -1085,6 +1098,8 @@ func commandDiagnostics(cmd *exec.Cmd) []any {
 		"HOME",
 		"XDG_CACHE_HOME",
 		"PATH",
+		"CLEAVE_FEED",
+		"SCAN_FEED",
 	}
 	attrs := []any{
 		"cwd", wd,
@@ -1146,7 +1161,8 @@ func resolvedTraitsDir(cmd *exec.Cmd) string {
 	if info, err := os.Stat(local); err == nil && info.IsDir() {
 		return local
 	}
-	return filepath.Join(dataHome(cmd), "atomdrift", "cleave", "traits")
+	// cleave installs each feed's bundle in its own tree, traits-<feed>.
+	return filepath.Join(dataHome(cmd), "atomdrift", "cleave", "traits-"+rulesFeed)
 }
 
 func resolvedModelsDir(cmd *exec.Cmd) string {
