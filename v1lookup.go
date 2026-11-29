@@ -86,7 +86,12 @@ type LookupRecord struct {
 	// no level at all, and null means no level applies to this record. It is
 	// measured, never chosen — a caller's own budget is what it gets compared
 	// against, and that comparison does not happen here.
-	FiresAt       *int    `json:"fires_at"`
+	FiresAt *int `json:"fires_at"`
+	// OwnFiresAt is atomscan's level for these bytes before threat-feed
+	// citations or the artifacts it points at tightened it into FiresAt:
+	// what a reader weighs against its own analysis. Null when atomscan has
+	// not judged the bytes.
+	OwnFiresAt    *int    `json:"own_fires_at"`
 	EngineVersion *string `json:"engine_version"`
 	// TraitsVersion is the analyzer-judgment hash this verdict was produced
 	// under — hopper's invalidation key. Distinct from EngineVersion (the scan
@@ -96,10 +101,16 @@ type LookupRecord struct {
 	// at the worker's own traits version (the 2026-08-23 renewal storm:
 	// thousands of dependency re-scans per hour whose stores all logged
 	// "re-analysis learned nothing").
-	TraitsVersion *string         `json:"traits_version"`
-	AnalyzedAt    *string         `json:"analyzed_at"`
-	Reason        *string         `json:"reason"`
-	Findings      []LookupFinding `json:"findings"`
+	TraitsVersion *string `json:"traits_version"`
+	// TraitsAt is when that ruleset's traits were committed, and Feed the
+	// rule feed carrying them: together, whether the rules are newer than a
+	// reader's own. Null when no upload said, which a reader must not take
+	// for newer.
+	TraitsAt   *string         `json:"traits_at"`
+	Feed       *string         `json:"feed"`
+	AnalyzedAt *string         `json:"analyzed_at"`
+	Reason     *string         `json:"reason"`
+	Findings   []LookupFinding `json:"findings"`
 	// State is StateAnalyzed, or StatePending when the corpus holds the bytes
 	// but nothing has looked at them yet: an answer is coming for this key.
 	State string `json:"state"`
@@ -562,6 +573,10 @@ func (db *DB) recordSample(ctx context.Context, query string, args ...any) (*Sam
 func RecordOfStore(r *store.Record) *LookupRecord {
 	sha := hex.EncodeToString(r.SHA256)
 	out := &LookupRecord{SHA256: &sha, FiresAt: r.FiresAt, Findings: []LookupFinding{}, State: StatePending}
+	if r.FiresAt != nil {
+		own := *r.FiresAt
+		out.OwnFiresAt = &own
+	}
 	if r.Analyzed {
 		out.State = StateAnalyzed
 	}
@@ -584,6 +599,10 @@ func RecordOfStore(r *store.Record) *LookupRecord {
 	if !r.ScannedAt.IsZero() {
 		at := r.ScannedAt.UTC().Format(time.RFC3339)
 		out.AnalyzedAt = &at
+	}
+	if !r.RulesetAt.IsZero() && r.Feed != "" {
+		at, feed := r.RulesetAt.UTC().Format(time.RFC3339), r.Feed
+		out.TraitsAt, out.Feed = &at, &feed
 	}
 	return out
 }

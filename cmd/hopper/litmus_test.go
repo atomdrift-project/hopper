@@ -79,6 +79,10 @@ func TestResolvedTraitsDir(t *testing.T) {
 		cmd:  cmdWithEnv(bare, "HOME=/home/svc", "XDG_DATA_HOME=/data/xdg"),
 		want: "/data/xdg/atomdrift/cleave/traits-zero-day",
 	}, {
+		name: "CLEAVE_FEED names the feed's tree",
+		cmd:  cmdWithEnv(bare, "HOME=/home/svc", "CLEAVE_FEED=oss"),
+		want: "/home/svc/.local/share/atomdrift/cleave/traits-oss",
+	}, {
 		name: "empty override falls through to the data dir",
 		cmd:  cmdWithEnv(bare, "CLEAVE_TRAITS_DIR=", "HOME=/home/svc"),
 		want: "/home/svc/.local/share/atomdrift/cleave/traits-zero-day",
@@ -144,7 +148,7 @@ func TestRefreshToolRulesNoBinary(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		refreshToolRules(context.Background(), "cleave", "")
+		refreshToolRules(context.Background(), "cleave", "", defaultRulesFeed)
 	}()
 
 	select {
@@ -165,7 +169,7 @@ func TestRefreshToolRulesCancelledContext(t *testing.T) {
 	go func() {
 		defer close(done)
 		// A binary that does not exist fails immediately, driving the error path.
-		refreshToolRules(ctx, "cleave", filepath.Join(t.TempDir(), "definitely-absent"))
+		refreshToolRules(ctx, "cleave", filepath.Join(t.TempDir(), "definitely-absent"), defaultRulesFeed)
 	}()
 
 	select {
@@ -244,5 +248,16 @@ func TestWorkerArgsPostdoc(t *testing.T) {
 	off := newLitmusServer(litmusConfig{HopperURL: "http://127.0.0.1:8081"})
 	if args := off.workerArgs(); has(args, "--interpret") {
 		t.Errorf("postdoc worker must not receive --interpret, got %v", args)
+	}
+	if args := off.workerArgs(); has(args, "--no-update") {
+		t.Errorf("postdoc worker must renew rules unless asked not to, got %v", args)
+	}
+	if off.feed != defaultRulesFeed {
+		t.Errorf("feed = %q, want %q", off.feed, defaultRulesFeed)
+	}
+
+	offline := newLitmusServer(litmusConfig{HopperURL: "http://127.0.0.1:8081", Feed: "oss", NoUpdate: true})
+	if args := offline.workerArgs(); !has(args, "--no-update") {
+		t.Errorf("NoUpdate must pass --no-update, got %v", args)
 	}
 }

@@ -1138,6 +1138,12 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	noCleaveValidate := f.Bool("no-cleave-validate", false,
 		"start the local postdoc worker without first running `cleave validate` over the whole rule set, which takes "+
 			"minutes; for tests and development, never production")
+	rulesFeed := f.String("rules-feed", defaultRulesFeed,
+		"rule feed for cleave and the local postdoc worker: "+strings.Join(rulesFeeds, ", ")+
+			"; the paid feeds need the service user's saved login")
+	noRulesUpdate := f.Bool("no-rules-update", false,
+		"never fetch rules or models: the local postdoc worker runs with --no-update on the installed bundles, "+
+			"and a failed cleave validate is not repaired by update-rules; for offline tests")
 	maxAnalyzed := f.Int("max-analyzed", 0, "stop after N successful analyses (0 = unlimited)")
 	experimentTag := f.String("experiment-tag", "", "label for experiment comparison")
 	// Off by default: --verbose makes the worker log a DEBUG line per analyzed
@@ -1191,6 +1197,9 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		"run a full reconcile walk on this start even if one already ran today; "+
 			"the once-a-day guard exists because a full pass can outlast the gap between restarts")
 	parseFlags(f, os.Args[2:])
+	if !slices.Contains(rulesFeeds, *rulesFeed) {
+		return fmt.Errorf("--rules-feed %q: want one of %s", *rulesFeed, strings.Join(rulesFeeds, ", "))
+	}
 	if *resultSlots < 2 {
 		return errors.New("--result-slots must be at least 2")
 	}
@@ -1480,6 +1489,8 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 			MaxRSSGB:   *maxRSSGB,
 			MaxWorkers: *litmusWorkers,
 			Verbose:    *litmusVerbose,
+			Feed:       *rulesFeed,
+			NoUpdate:   *noRulesUpdate,
 		})
 		litmus.tracker = tracker
 		litmus.workerName = "local"

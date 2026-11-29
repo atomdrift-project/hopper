@@ -41,6 +41,8 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		{"llm_inputs", `CREATE TABLE llm_inputs (sample_id bigint PRIMARY KEY, stored_at timestamptz NOT NULL DEFAULT now(),
 			input bytea COMPRESSION lz4 NOT NULL)`},
 		{"scans_describable", `CREATE INDEX scans_describable ON scans (scanned_at, sample_id) WHERE ` + describable},
+		// 2026-11-29: when each ruleset's traits were committed (schema.sql).
+		{"rulesets", rulesetsDDL},
 	} {
 		var missing bool
 		if err := st.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NULL`, step.name).Scan(&missing); err != nil {

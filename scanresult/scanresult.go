@@ -54,9 +54,15 @@ type Stamp struct {
 	At      time.Time `json:"at"`
 	Engine  string    `json:"engine"`
 	Ruleset string    `json:"ruleset"`
-	Worker  string    `json:"worker"`
-	Level   int       `json:"level"`
-	MS      int64     `json:"ms"`
+	// RulesetAt is when the ruleset's traits were committed (RFC 3339), and
+	// Feed the rule feed they came from, when the scanner's install says.
+	// Kept as sent: a value hopper cannot read is ignored, never a reason to
+	// refuse the result.
+	RulesetAt string `json:"ruleset_at"`
+	Feed      string `json:"feed"`
+	Worker    string `json:"worker"`
+	Level     int    `json:"level"`
+	MS        int64  `json:"ms"`
 }
 
 // Ref is something a scanned artifact points at: a package or a URL.
@@ -154,8 +160,15 @@ type fileLine struct {
 // storing it never waits on a sender while holding row locks. The files alias
 // body. Decode checks the body's shape; [Check] checks what it says.
 func Decode(body []byte) ([]File, error) {
+	// The header is read leniently, unlike the lines after it: it names the
+	// scanner's build, which grows fields as scanners do, and a newer scanner
+	// must not lose its uploads to an older hopper for saying more about
+	// itself. Its required fields are checked below all the same.
 	var h headerLine
-	rest, err := line(body, &h)
+	first, rest, err := cut(body)
+	if err == nil {
+		err = json.Unmarshal(first, &h)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: header: %w", ErrMalformed, err)
 	}

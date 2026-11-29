@@ -86,6 +86,9 @@ func (st *Store) Write(ctx context.Context, files []scanresult.File) (Stats, err
 	}
 	for attempt := 1; ; attempt++ {
 		stats, err := st.write(ctx, files)
+		if err == nil {
+			st.noteRuleset(ctx, files[0].Scan)
+		}
 		var pgErr *pgconn.PgError
 		if err == nil || attempt == writeAttempts || !errors.As(err, &pgErr) ||
 			(pgErr.Code != deadlockDetected && pgErr.Code != serializationFailure) {

@@ -259,6 +259,17 @@ CREATE TABLE scans (
 	llm_admission text CHECK (llm_admission IN ('none', 'optional', 'required'))
 ) WITH (autovacuum_vacuum_scale_factor = 0.02);
 CREATE INDEX scans_age ON scans (scanned_at, sample_id);
+
+-- When each ruleset's traits were committed, and the feed they came from: how
+-- a lookup says how new a verdict's rules are. Written the first time an
+-- upload names a ruleset with both (Store.Write); a ruleset never named so —
+-- every one stored before the fields existed — has no row, and its verdicts
+-- no date, which no reader takes for newer.
+CREATE TABLE rulesets (
+	ruleset      text PRIMARY KEY,
+	committed_at timestamptz NOT NULL,
+	feed         text NOT NULL CHECK (feed IN ('zero-day', 'supporter', 'oss'))
+);
 CREATE INDEX scans_flagged ON scans (scanned_at, sample_id) WHERE flagged;
 -- The scans whose files may be owed a description, which the describe sweep
 -- walks (store/describe.go, describable): admitted ones, and flagged ones

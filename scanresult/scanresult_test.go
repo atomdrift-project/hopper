@@ -110,6 +110,20 @@ func TestDecode(t *testing.T) {
 	}
 }
 
+// A newer scanner may say more about itself in the header than this hopper
+// knows; its result is still taken, its known fields read as ever.
+func TestDecodeToleratesUnknownHeaderFields(t *testing.T) {
+	r := archive()
+	r.header = strings.Replace(r.header, `"ms":40`, `"ms":40,"gpu":"none"},"shard":3,"x":{"y":1`, 1)
+	files, err := decodeAndCheck(r.body(t).Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files[0].Scan.Ruleset != "r1" || files[0].Scan.MS != 40 {
+		t.Errorf("stamp %+v", files[0].Scan)
+	}
+}
+
 func TestCheckJSONB(t *testing.T) {
 	for in, ok := range map[string]bool{
 		`{"a":"\u00e9"}`:       true,

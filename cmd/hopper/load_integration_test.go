@@ -131,6 +131,9 @@ func TestLoadIngestsAndServesWorker(t *testing.T) {
 			"--db", dsn + sep + "search_path=" + legacy, "--store", verdict, "--data", data,
 			"--postdoc", postdoc, "--cleave", cleave, "--workers", "2", "--max-memory-gb", "4",
 			"--postdoc-llm", "", "--api-addr", api, "--dashboard-addr", "", "--pprof-addr", "", "--local", "--no-cache", "--no-cleave-validate",
+			// Offline: the open feed needs no login, and the worker analyzes
+			// with the installed bundles instead of fetching.
+			"--rules-feed", "oss", "--no-rules-update",
 		},
 	}
 

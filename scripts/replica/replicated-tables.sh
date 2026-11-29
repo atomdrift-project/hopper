@@ -26,7 +26,7 @@ case "$REPLICA_SCHEMA" in
         ;;
 esac
 # shellcheck disable=SC2034
-REPLICATED_TABLES='names samples scanners verdicts claims contents refs scans locations queue sightings sighting_acquisitions reports popular_packages gauntlet_runs gauntlet_samples gauntlet_results gauntlet_withdrawals label_events hopper_kv'
+REPLICATED_TABLES='names samples scanners verdicts claims contents refs scans rulesets locations queue sightings sighting_acquisitions reports popular_packages gauntlet_runs gauntlet_samples gauntlet_results gauntlet_withdrawals label_events hopper_kv'
 # llm_inputs: up to 16 MiB of opaque bytes per file, kept a week at most,
 # written and read only by workers through the primary. Shipping it would
 # carry bulk bytes no replica reader asks for; a replica promoted without it

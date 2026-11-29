@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/atomdrift-project/hopper/pkgparse"
@@ -73,12 +74,16 @@ type Record struct {
 	Class string
 	// Ruleset is the analyzer judgment the verdict was produced under, and
 	// Engine the scan build. A build can change without the judgment changing.
-	Ruleset  string
-	Engine   string
-	Reason   string
-	Findings []Finding
-	SHA256   []byte
-	ID       int64
+	Ruleset string
+	// RulesetAt is when the ruleset's traits were committed, and Feed the
+	// feed they came from; zero and empty when no upload said.
+	RulesetAt time.Time
+	Feed      string
+	Engine    string
+	Reason    string
+	Findings  []Finding
+	SHA256    []byte
+	ID        int64
 	// Analyzed is false when the bytes are known but nothing has scanned them.
 	Analyzed bool
 }
@@ -101,6 +106,8 @@ type Store struct {
 	// stored and before it locks anything to write: a test's hook for
 	// interleaving two writers. Nil outside tests.
 	afterRead func()
+	// noted holds each ruleset this process has recorded (noteRuleset).
+	noted sync.Map
 }
 
 // New returns a Store that uses pool. The caller owns the pool.
@@ -141,7 +148,10 @@ func (st *Store) Report(ctx context.Context, sha256 []byte) ([]byte, error) {
 const recordColumns = `s.id, s.sha256, coalesce(n.name, ''), coalesce(s.version, ''),
 	coalesce(v.class::text, ''), coalesce(sc.ruleset, v.ruleset, ''),
 	CASE WHEN v.sample_id IS NOT NULL THEN coalesce(sc.scanned_at, v.formed_at) END,
-	coalesce(sc.engine, ''), v.fires_at, v.summary`
+	coalesce(sc.engine, ''), v.fires_at, v.summary, rs.committed_at, coalesce(rs.feed, '')`
+
+// rulesetJoin names when the record's ruleset was committed.
+const rulesetJoin = `LEFT JOIN rulesets rs ON rs.ruleset = coalesce(sc.ruleset, v.ruleset)`
 
 // BySHA256 returns the record for exact bytes.
 func (st *Store) BySHA256(ctx context.Context, sha256 []byte) (*Record, error) {
@@ -150,6 +160,7 @@ func (st *Store) BySHA256(ctx context.Context, sha256 []byte) (*Record, error) {
 		LEFT JOIN names n ON n.id = s.name_id
 		LEFT JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2
 		LEFT JOIN scans sc ON sc.sample_id = s.id
+		`+rulesetJoin+`
 		WHERE s.sha256 = $1`, sha256, atomscan)
 }
 
@@ -168,6 +179,7 @@ func (st *Store) ByRelease(ctx context.Context, name, version string) (*Record, 
 		JOIN samples s ON s.name_id = n.id
 		JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2
 		LEFT JOIN scans sc ON sc.sample_id = s.id
+		` + rulesetJoin + `
 		WHERE n.name = $1 AND s.file_type IS DISTINCT FROM 'registry'`
 	if version == "" {
 		return st.record(ctx, query+` ORDER BY s.id DESC LIMIT 1`, name, atomscan) // samples_name, newest first
@@ -182,13 +194,15 @@ func (st *Store) ByRelease(ctx context.Context, name, version string) (*Record, 
 
 func (st *Store) record(ctx context.Context, query string, args ...any) (*Record, error) {
 	var (
-		r       Record
-		scanned *time.Time
-		engine  string
-		raw     []byte
+		r         Record
+		scanned   *time.Time
+		committed *time.Time
+		engine    string
+		raw       []byte
 	)
 	err := st.pool.QueryRow(ctx, query, args...).Scan(
-		&r.ID, &r.SHA256, &r.Name, &r.Version, &r.Class, &r.Ruleset, &scanned, &engine, &r.FiresAt, &raw)
+		&r.ID, &r.SHA256, &r.Name, &r.Version, &r.Class, &r.Ruleset, &scanned, &engine, &r.FiresAt, &raw,
+		&committed, &r.Feed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -197,6 +211,9 @@ func (st *Store) record(ctx context.Context, query string, args ...any) (*Record
 	}
 	if scanned == nil {
 		return &r, nil // the bytes are known; nothing has scanned them
+	}
+	if committed != nil {
+		r.RulesetAt = committed.UTC()
 	}
 	r.Analyzed, r.ScannedAt, r.Engine = true, scanned.UTC(), engine
 	if len(raw) == 0 {

@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/atomdrift-project/hopper/store"
 )
 
 // mal is a whole-subject malicious claim from one source, spelled as the ledger
@@ -344,5 +346,24 @@ func TestDigestClaimsCoverTheirSubjectWithoutSayingSo(t *testing.T) {
 	}
 	if a.Scoped != 0 {
 		t.Errorf("Scoped = %d, want 0", a.Scoped)
+	}
+}
+
+// Citations tighten the answer's level, never atomscan's own: a reader weighs
+// its own analysis against the latter, and the citations through findings.
+func TestCorroborateLeavesTheOwnLevel(t *testing.T) {
+	level := 20000
+	out := RecordOfStore(&store.Record{SHA256: make([]byte, 32), FiresAt: &level, Analyzed: true})
+	if !Corroborate(out, []Sighting{mal("malext", "malext", BasisReviewed)}, "") {
+		t.Fatal("a reviewed citation did not corroborate")
+	}
+	if out.FiresAt == nil || *out.FiresAt != 25 {
+		t.Errorf("fires_at %v, want the reviewed floor 25", out.FiresAt)
+	}
+	if out.OwnFiresAt == nil || *out.OwnFiresAt != 20000 {
+		t.Errorf("own_fires_at %v, want atomscan's 20000", out.OwnFiresAt)
+	}
+	if out := RecordOfStore(&store.Record{SHA256: make([]byte, 32)}); out.OwnFiresAt != nil {
+		t.Errorf("own_fires_at %v for bytes atomscan never judged", *out.OwnFiresAt)
 	}
 }
