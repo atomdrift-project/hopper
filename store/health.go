@@ -33,6 +33,10 @@ type Health struct {
 	// not the scan queue: a row stuck there is never handed out again, so
 	// its age only grows, and it is counted in Stuck instead.
 	SightedWait time.Duration
+	// SightedStall is how long sighted-pinned has completed no review while
+	// it had files to hand out (see sightedPinnedStall). Unlike SightedWait it
+	// stays near zero on a deep queue that is draining.
+	SightedStall time.Duration
 	// Unfinished counts acquisitions claimed before the time asked for that
 	// never recorded how they ended.
 	Unfinished int64
@@ -76,6 +80,9 @@ func (st *Store) Health(ctx context.Context, since, unfinishedBefore time.Time) 
 		}
 	}
 	if h.SightedWait, err = st.sightedPinnedWait(ctx); err != nil {
+		return nil, err
+	}
+	if h.SightedStall, err = st.sightedPinnedStall(ctx); err != nil {
 		return nil, err
 	}
 	// One pass over the queue for its depths and its arrivals.

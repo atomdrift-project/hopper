@@ -66,7 +66,7 @@ func candidateSample(c *store.Candidate) *hopper.Sample {
 		_ = json.Unmarshal(g.Metadata, &run) //nolint:errcheck // a run without readable rules still names its evidence
 		sample.Gauntlet = &hopper.GauntletEvidence{
 			Key: g.Key, RunID: g.RunID, ObservedAt: g.ObservedAt, Expected: g.Expected, Status: g.Status,
-			Rules: run.Rules["ascan"], Result: g.Payload,
+			Rules: run.Rules[g.Scanner], Result: g.Payload,
 		}
 	}
 	return sample

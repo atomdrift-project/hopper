@@ -62,6 +62,9 @@ func TestLookupCachePrometheusMetrics(t *testing.T) {
 	if !strings.Contains(body, "hopper_sightings_investigation_wait_seconds{") {
 		t.Error("missing investigation wait metric used by the sightings alerts")
 	}
+	if !strings.Contains(body, "hopper_sightings_investigation_stall_seconds{") {
+		t.Error("missing investigation stall metric used by the sightings page alert")
+	}
 	for _, cache := range []string{"sample", "record"} {
 		for _, metric := range []string{"hopper_cache_entries", "hopper_cache_capacity", "hopper_cache_requests_total", "hopper_cache_memory_estimated_bytes", "hopper_cache_memory_sampled_at_seconds"} {
 			if !strings.Contains(body, metric+`{cache="`+cache+`"`) {

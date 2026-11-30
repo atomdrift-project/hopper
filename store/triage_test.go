@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -695,6 +696,43 @@ func TestSightedPinnedWait(t *testing.T) {
 	wait(2*hour, "the bytes came after the claim")
 }
 
+// The stall counts from the last finished review, so a deep queue that keeps
+// completing reviews reads near zero however old its oldest file is.
+func TestSightedPinnedStall(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	stall := func(want time.Duration, why string) {
+		t.Helper()
+		got, err := st.sightedPinnedStall(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got < want-time.Minute || got > want+time.Minute {
+			t.Errorf("stall %v, want %v: %s", got, want, why)
+		}
+	}
+	stall(0, "an empty queue is not stalled")
+
+	rel := func(bytes, pkg string) *fixture {
+		return with(base(bytes, "good"), func(f *fixture) { f.pkg, f.version = pkg, "1" })
+	}
+	world(ctx, t, st, rel("old", "pkg:npm/a"), rel("done", "pkg:npm/b"), rel("done too", "pkg:npm/c"))
+	now := time.Now()
+	for _, s := range []struct{ subject string }{{"pkg:npm/a"}, {"pkg:npm/b"}, {"pkg:npm/c"}} {
+		if _, err := st.pool.Exec(ctx, `INSERT INTO sightings (source, subject, affected, first_seen) VALUES ('feed', $1, '1', $2)`,
+			s.subject, now.Add(-8*hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stall(8*hour, "claimed 8h ago and nothing has finished since")
+
+	report(ctx, t, st, "done", "sighted-pinned", 5*hour)
+	stall(5*hour, "the last review finished 5h ago")
+
+	report(ctx, t, st, "done too", "sighted", 10*time.Minute)
+	stall(10*time.Minute, "a sighted report counts, and the old file's 8h wait does not")
+}
+
 func TestTriageGauntlet(t *testing.T) {
 	st := open(t)
 	ctx := t.Context()
@@ -752,6 +790,71 @@ func TestTriageGauntlet(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].Gauntlet == nil || got[0].Gauntlet.Key != "run2/"+hexOf(digestOf("bad, passed")) ||
 		got[0].Gauntlet.Expected != "bad" || string(got[0].Gauntlet.Metadata) == "" {
 		t.Errorf("first gauntlet candidate %+v, %v: want the newest run's evidence with it", got, err)
+	}
+}
+
+// A miss under any of the three atomscan feed configurations queues the
+// file, once however many arms missed it, and a review under any of the keys
+// drains it.
+func TestTriageGauntletArms(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	names := world(ctx, t, st, base("only supporter", "bad"), base("only zero-day", "good"), base("two arms", "bad"),
+		base("all pass", "bad"), base("other engine", "bad"), base("drained by zero-day", "bad"), base("superseded", "bad"))
+	at := time.Now().Add(-time.Hour).UTC().Format("2006-01-02T15:04:05.000000000Z")
+	insert := func(id, at, sha, label string, results [][2]string) {
+		t.Helper()
+		hash := hexOf(digestOf(sha))
+		if _, err := st.pool.Exec(ctx, `INSERT INTO gauntlet_samples VALUES ($1, $2, $3, true, '{}')`, id, hash, label); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range results {
+			if _, err := st.pool.Exec(ctx, `INSERT INTO gauntlet_results VALUES ($1, $2, $3, $4, $5, '{}')`,
+				id, hash, r[0], r[1], id+"/"+r[0]+"/"+hash); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO gauntlet_runs VALUES ('old', 'gauntlet', '2026-11-01T00:00:00Z', 'test', 'd', '{}'),
+		('new', 'gauntlet', $1, 'test', 'd2', '{"rules":{"ascan-supporter":{"version":"s1"}}}')`, at); err != nil {
+		t.Fatal(err)
+	}
+	insert("new", at, "only supporter", "bad", [][2]string{{"ascan", "detected"}, {"ascan-supporter", "benign"}, {"ascan-zero-day", "detected"}})
+	insert("new", at, "only zero-day", "good", [][2]string{{"ascan", "benign"}, {"ascan-supporter", "benign"}, {"ascan-zero-day", "detected"}})
+	insert("new", at, "two arms", "bad", [][2]string{{"ascan", "benign"}, {"ascan-supporter", "benign"}, {"ascan-zero-day", "detected"}})
+	insert("new", at, "all pass", "bad", [][2]string{{"ascan", "detected"}, {"ascan-supporter", "detected"}, {"ascan-zero-day", "detected"}})
+	insert("new", at, "other engine", "bad", [][2]string{{"malcontent", "benign"}})
+	insert("new", at, "drained by zero-day", "bad", [][2]string{{"ascan", "benign"}, {"ascan-zero-day", "benign"}})
+	insert("old", "2026-11-01T00:00:00Z", "superseded", "bad", [][2]string{{"ascan-zero-day", "benign"}})
+	insert("new", at, "superseded", "bad", [][2]string{{"ascan-zero-day", "detected"}})
+	if _, err := st.pool.Exec(ctx, `INSERT INTO reports (sample_id, report_type, content, evidence_key)
+		SELECT id, 'gauntlet', 'x', 'new/ascan-zero-day/' || encode(sha256, 'hex') FROM samples WHERE sha256 = $1`, digestOf("drained by zero-day")); err != nil {
+		t.Fatal(err)
+	}
+	got := queued(ctx, t, st, "gauntlet-72h", names...)
+	slices.Sort(got)
+	if want := []string{"only supporter", "only zero-day", "two arms"}; !slices.Equal(got, want) {
+		t.Errorf("gauntlet-72h %q, want %q", got, want)
+	}
+	picks, err := st.Triage(ctx, "gauntlet-72h", 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range picks {
+		if c.Gauntlet == nil || !strings.Contains(c.Gauntlet.Key, "/"+c.Gauntlet.Scanner+"/") {
+			t.Errorf("pick %+v: the key must be the picked arm's", c.Gauntlet)
+		}
+		if hexOf(c.SHA256) == hexOf(digestOf("two arms")) && c.Gauntlet.Scanner != "ascan" {
+			t.Errorf("two arms missed it; the miss is attributed to %q, not ascan", c.Gauntlet.Scanner)
+		}
+	}
+	for _, r := range picks {
+		if err := st.FileReport(ctx, TriageReport{Type: "gauntlet", SHA256: r.SHA256, EvidenceKey: r.Gauntlet.Key}); err != nil {
+			t.Errorf("filing under the picked key: %v", err)
+		}
+	}
+	if left := queued(ctx, t, st, "gauntlet-72h", names...); len(left) != 0 {
+		t.Errorf("after review %q, want none", left)
 	}
 }
 

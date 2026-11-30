@@ -53,6 +53,7 @@ type instruments struct {
 	pending, rescan, cleavePending, stuck                        metric.Int64Observable
 	unattemptedAge                                               metric.Int64Observable
 	sightedInvestigationLag                                      metric.Int64Observable
+	sightedStall                                                 metric.Int64Observable
 	retiredNoOutcome                                             metric.Int64Observable
 	sightedPickupLag                                             metric.Int64Observable
 	analyzed                                                     metric.Int64Observable
@@ -498,6 +499,9 @@ func (wd *webDashboard) registerMetrics(meter metric.Meter) error {
 			"Longest wait for judgement in sighted-pinned: available, analyzed, eligible samples with an exact-version"+
 				" malicious or suspicious package claim received in the last 24h; starts when the claim and sample are"+
 				" both present (legacy tables: and the first analysis).", "s"),
+		sightedStall: gauge("hopper.sightings.investigation_stall",
+			"Seconds sighted-pinned has completed no review while it had eligible files; zero when it has none."+
+				" Unlike investigation_wait it stays low on a deep queue that is draining.", "s"),
 		// The counterpart to unattempted_age, and the price of making a claimed
 		// target terminal. A target claimed for recovery and never reporting an
 		// outcome is work the system has permanently given up on and will not
@@ -861,6 +865,7 @@ func (wd *webDashboard) observeStore(ctx context.Context, observer metric.Observ
 	}
 	observer.ObserveInt64(in.unattemptedAge, int64(unacquired.Seconds()))
 	observer.ObserveInt64(in.sightedInvestigationLag, int64(h.SightedWait.Seconds()))
+	observer.ObserveInt64(in.sightedStall, int64(h.SightedStall.Seconds()))
 	observer.ObserveInt64(in.retiredNoOutcome, h.Unfinished)
 	// Absent until the flows span flowMinSpan, as after a restart: a rate
 	// over the first seconds is a burst, and zero is a false "nothing scans".
@@ -906,6 +911,9 @@ func (wd *webDashboard) observeLegacy(cctx context.Context, observer metric.Obse
 		slog.Warn("sighted investigation wait unavailable this scrape", "error", err)
 	} else {
 		observer.ObserveInt64(in.sightedInvestigationLag, int64(lag.Seconds()))
+		// The legacy tables keep no report times to measure a stall from, so
+		// the page alert keeps its old meaning here: the oldest wait.
+		observer.ObserveInt64(in.sightedStall, int64(lag.Seconds()))
 	}
 
 	if lag, err := db.SightedPickupLag(cctx); err != nil {

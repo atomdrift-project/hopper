@@ -96,6 +96,7 @@ type GauntletPick struct {
 	RunID      string
 	Expected   string // the label the run expected
 	Status     string // what atomscan said in the run
+	Scanner    string // the atomscan arm whose miss was picked (see gauntletArms)
 	Key        string // evidence key a review answers, once
 	ObservedAt string
 	Metadata   json.RawMessage
@@ -641,38 +642,79 @@ func (st *Store) sightedPinnedWait(ctx context.Context) (time.Duration, error) {
 	return time.Duration(max(*seconds, 0) * float64(time.Second)), nil
 }
 
+// sightedPinnedStall is how long sighted-pinned has gone without finishing a
+// review while it has files to hand out; zero when it has none.
+//
+// sightedPinnedWait is the wrong thing to page on. The queue runs saturated
+// (about 200 files deep against roughly 18 reviews an hour on 2026-11-30), so
+// its oldest file waits many hours with every worker busy and reports flowing.
+// A stall is the other failure: nothing completing. The clock starts at the
+// later of the last report on any file with a claim of the last day, and the
+// oldest eligible file's own start, so a queue that refilled after a drain is
+// not charged for the idle time before it. A report from sighted counts, as it
+// drains the file from this queue too (see sightedCandidate).
+func (st *Store) sightedPinnedStall(ctx context.Context) (time.Duration, error) {
+	var seconds *float64
+	if err := st.pool.QueryRow(ctx, sightedPinnedFiles+`, done AS (
+			SELECT max(r.created_at) AS at FROM m
+			JOIN reports r ON r.sample_id = m.id AND r.report_type IN ('sighted', 'sighted-pinned')
+		)
+		SELECT extract(epoch FROM now() - greatest(min(greatest(c.sighted, c.created_at)), (SELECT at FROM done))) FROM c`,
+		"sighted-pinned", [][]byte{}).Scan(&seconds); err != nil {
+		return 0, fmt.Errorf("store: sighted-pinned stall: %w", err)
+	}
+	if seconds == nil {
+		return 0, nil
+	}
+	return time.Duration(max(*seconds, 0) * float64(time.Second)), nil
+}
+
+// gauntletArms are the atomscan feed configurations gauntlet publishes, in
+// the order a file's miss is attributed when several arms missed it.
+var gauntletArms = []string{"ascan", "ascan-supporter", "ascan-zero-day"}
+
 // gauntlet returns the files whose newest usable gauntlet observation says
-// atomscan misjudged them: a good file detected, or a bad one passed. The
-// newest observation is chosen before the test, so an old miss does not
-// come back after a newer run shows it fixed. recent keeps the files whose
-// observation is inside gauntletWindow, !recent the ones outside it; the
-// test is on that newest observation, so a file is in exactly one queue. A review answers one
-// observation (its evidence key) for good; a withdrawn good file is left out.
+// atomscan misjudged them under any of its three feed configurations
+// (gauntletArms): a good file detected, or a bad one passed. A file is listed
+// once, whichever arms missed it. The newest observation is chosen before the
+// test, so an old miss does not come back after a newer run shows it fixed.
+// recent keeps the files whose observation is inside gauntletWindow, !recent
+// the ones outside it; the test is on that newest observation, so a file is in
+// exactly one queue. A review answers the file's observation for good, by
+// any of its arms' evidence keys; a withdrawn good file is left out.
 // The newest observations go first: they judge the rules now deployed, so a
 // backfill of old runs cannot bury what the latest runs found.
 func (st *Store) gauntlet(ctx context.Context, n int, recent bool, excluded [][]byte) ([]Candidate, error) {
 	rows, err := st.pool.Query(ctx, `WITH ranked AS (
-			SELECT g.run_id, g.sha256, g.label, v.status, v.evidence_key, v.payload, r.observed_at, r.metadata,
+			SELECT g.run_id, g.sha256, g.label, r.observed_at, r.metadata,
 			       row_number() OVER (PARTITION BY g.sha256 ORDER BY r.observed_at DESC, g.run_id DESC) AS rank
-			FROM gauntlet_results v
-			JOIN gauntlet_samples g ON g.run_id = v.run_id AND g.sha256 = v.sha256
+			FROM gauntlet_samples g
 			JOIN gauntlet_runs r ON r.id = g.run_id
-			WHERE v.scanner = 'ascan' AND v.status IN ('benign', 'detected') AND g.eligible AND r.observed_at <> ''
+			WHERE g.eligible AND r.observed_at <> '' AND EXISTS (
+				SELECT 1 FROM gauntlet_results v WHERE v.run_id = g.run_id AND v.sha256 = g.sha256
+				  AND v.scanner = ANY ($5::text[]) AND v.status IN ('benign', 'detected'))
+		), misses AS (
+			SELECT c.run_id, c.sha256, c.label, c.observed_at, c.metadata, v.scanner, v.status, v.evidence_key, v.payload,
+			       array_agg(v.evidence_key) OVER (PARTITION BY c.sha256) AS keys,
+			       row_number() OVER (PARTITION BY c.sha256 ORDER BY array_position($5::text[], v.scanner)) AS pick
+			FROM ranked c
+			JOIN gauntlet_results v ON v.run_id = c.run_id AND v.sha256 = c.sha256
+			WHERE c.rank = 1 AND v.scanner = ANY ($5::text[])
+			  AND ((c.label = 'good' AND v.status = 'detected') OR (c.label = 'bad' AND v.status = 'benign'))
 		)
-		SELECT s.id, c.run_id, c.label, c.status, c.evidence_key, c.payload, c.observed_at, c.metadata
-		FROM ranked c
+		SELECT s.id, c.run_id, c.label, c.status, c.scanner, c.evidence_key, c.payload, c.observed_at, c.metadata
+		FROM misses c
 		JOIN samples s ON s.sha256 = CASE WHEN c.sha256 ~ '^[0-9a-f]{64}$' THEN decode(c.sha256, 'hex') END
 		LEFT JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = 1
-		WHERE c.rank = 1 AND (a.outcome IS NULL OR a.outcome = 'ok') AND `+triageSettled+`
+		WHERE c.pick = 1 AND (a.outcome IS NULL OR a.outcome = 'ok') AND `+triageSettled+`
 		  AND EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = s.id)
 		  AND (c.label <> 'good' OR NOT EXISTS (SELECT 1 FROM gauntlet_withdrawals w WHERE w.sha256 = c.sha256))
 		  AND s.label NOT IN ('dual-use', 'inconclusive')
-		  AND ((c.label = 'good' AND c.status = 'detected') OR (c.label = 'bad' AND c.status = 'benign'))
 		  AND NOT EXISTS (SELECT 1 FROM reports p WHERE p.sample_id = s.id AND p.report_type = 'gauntlet'
-		                  AND p.evidence_key = c.evidence_key)
+		                  AND p.evidence_key = ANY (c.keys))
 		  AND s.sha256 <> ALL ($1::bytea[])
 		  AND (c.observed_at::timestamptz > now() - $3::interval) = $4
-		ORDER BY c.observed_at DESC, c.sha256 LIMIT $2`, excluded, n, gauntletWindow, recent)
+		ORDER BY c.observed_at DESC, c.sha256 LIMIT $2`, excluded, n, gauntletWindow, recent, gauntletArms)
 	if err != nil {
 		return nil, fmt.Errorf("store: triage gauntlet: %w", err)
 	}
@@ -683,7 +725,7 @@ func (st *Store) gauntlet(ctx context.Context, n int, recent bool, excluded [][]
 		p                 GauntletPick
 		payload, metadata string
 	)
-	_, err = pgx.ForEachRow(rows, []any{&id, &p.RunID, &p.Expected, &p.Status, &p.Key, &payload, &p.ObservedAt, &metadata}, func() error {
+	_, err = pgx.ForEachRow(rows, []any{&id, &p.RunID, &p.Expected, &p.Status, &p.Scanner, &p.Key, &payload, &p.ObservedAt, &metadata}, func() error {
 		pick := p
 		pick.Payload, pick.Metadata = json.RawMessage(payload), json.RawMessage(metadata)
 		ids, picks[id] = append(ids, id), &pick
@@ -762,7 +804,7 @@ func (st *Store) FileReport(ctx context.Context, r TriageReport) error {
 	if r.Type == "gauntlet" {
 		var known bool
 		if err := st.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM gauntlet_results
-			WHERE sha256 = encode($1, 'hex') AND scanner = 'ascan' AND evidence_key = $2)`, r.SHA256, r.EvidenceKey).Scan(&known); err != nil {
+			WHERE sha256 = encode($1, 'hex') AND scanner = ANY ($3::text[]) AND evidence_key = $2)`, r.SHA256, r.EvidenceKey, gauntletArms).Scan(&known); err != nil {
 			return fmt.Errorf("store: report: %w", err)
 		}
 		if !known {
