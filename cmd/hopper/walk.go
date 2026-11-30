@@ -99,6 +99,16 @@ func isStagingPath(path string) bool {
 	return slices.Contains(strings.Split(path, string(filepath.Separator)), stagingDirName)
 }
 
+// notASample reports whether a file the walk finds is known not to be a
+// sample by its name alone: a writer's metadata or scratch, or a reviewer's
+// marker. Such files are never classified, so one that vanishes mid-walk, as
+// forager's in-flight downloads do, cannot trouble a classify run.
+func notASample(path string) bool {
+	name := filepath.Base(path)
+	return isSidecarPath(path) || isDatasetMetadataPath(path) || isStagingPath(path) ||
+		isMarkerFile(name) || isForagerSidecar(name) || isForagerTemp(name)
+}
+
 // enumerationStream carries both streamed paths and the authoritative completion
 // status. Closing the paths channel says only that no more records are coming;
 // callers must also receive a nil error from done before using the walk to infer
@@ -210,7 +220,7 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 			current.Store(&path)
 			return nil
 		}
-		if !d.Type().IsRegular() || isSidecarPath(path) || isDatasetMetadataPath(path) || isStagingPath(path) {
+		if !d.Type().IsRegular() || notASample(path) {
 			return nil
 		}
 		info, err := d.Info()
@@ -251,7 +261,9 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 		unknown.flush(ctx)
 	}
 
-	slog.Info("walked", "dir", dir, "files", seen.Load(), "known", known, "classified", unknown.classified,
+	// A notice, not info: one line per pool per pass, and the only record of
+	// how long walks take on a host that keeps notices and worse.
+	slog.Log(ctx, levelNotice, "walked", "dir", dir, "files", seen.Load(), "known", known, "classified", unknown.classified,
 		"samples", unknown.samples, "unrecognized", unknown.classified-unknown.samples, "unreadable", unreadable,
 		"incremental", !newerThan.IsZero(), "elapsed", time.Since(start).Round(time.Millisecond))
 

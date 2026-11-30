@@ -2571,16 +2571,6 @@ func (p *walkPass) runDir(ctx context.Context, target struct{ dir, label string 
 		if ctx.Err() != nil {
 			break
 		}
-		if isMarkerFile(filepath.Base(lp.path)) {
-			continue
-		}
-		if isForagerSidecar(filepath.Base(lp.path)) {
-			continue
-		}
-		if isForagerTemp(filepath.Base(lp.path)) {
-			slog.Warn("skipping forager download temporary", "path", lp.path)
-			continue
-		}
 		progress.walked.Add(1)
 		storedPath := filepath.ToSlash(relativeSamplePath(filepath.Dir(target.dir), lp.path))
 		lp.label = target.label

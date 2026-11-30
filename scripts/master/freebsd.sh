@@ -371,7 +371,7 @@ EOF
 NEWSYSLOG_TMP=$(mktemp -t hopper.newsyslog.XXXXXX)
 cat >"$NEWSYSLOG_TMP" <<EOF
 # Installed by hopper scripts/master/freebsd.sh -- do not edit by hand.
-# logfilename       [owner:group]  mode count size(KB) when flags [/pid_file]        [sig_num]
+# logfilename       [owner:group]  mode count size     when flags [/pid_file]        [sig_num]
 /var/log/hopper.log root:wheel     600  4     1G       @T00 YC   /var/run/hopper.pid 1
 EOF
 $SUDO install -d -m 0755 -o root -g wheel /usr/local/etc/newsyslog.conf.d

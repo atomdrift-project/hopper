@@ -351,15 +351,13 @@ func TestWalkFilesSkipsMarkers(t *testing.T) {
 	mustWriteFile(t, filepath.Join(dir, "._other.exe.BAD"), nil)
 	mustWriteFile(t, filepath.Join(dir, "legit.bin"), []byte("another sample!"))
 
-	// runDir drops marker files via isMarkerFile; exercise the
-	// same filter here by walking directly.
+	// Markers, forager's metadata sidecars and its in-flight downloads are
+	// dropped by the walk itself, before anything classifies them.
+	mustWriteFile(t, filepath.Join(dir, ".forager-0123456789abcdef0123456789abcdef.tmp"), []byte("partial download"))
+	mustWriteFile(t, filepath.Join(dir, ".abc.sidecar.json"), []byte("{}"))
 	var got []string
 	err := enumerate(t.Context(), dir, time.Time{}, nil, func(lp labeledPath) bool {
-		name := filepath.Base(lp.path)
-		if isMarkerFile(name) {
-			return true
-		}
-		got = append(got, name)
+		got = append(got, filepath.Base(lp.path))
 		return true
 	})
 	if err != nil {
