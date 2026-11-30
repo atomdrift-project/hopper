@@ -70,6 +70,10 @@ type Record struct {
 	// Name is the release's PURL without a version, empty for a loose file.
 	Name    string
 	Version string
+	// Label is the sample's label and LabelSource who set it. Most labels are
+	// a pool's, set as files arrive; [Reviewed] says which are a review's.
+	Label       string
+	LabelSource string
 	// Class is benign, suspicious or hostile; empty when atomscan reached none.
 	Class string
 	// Ruleset is the analyzer judgment the verdict was produced under, and
@@ -87,6 +91,22 @@ type Record struct {
 	// Analyzed is false when the bytes are known but nothing has scanned them.
 	Analyzed bool
 }
+
+// Reviewed reports whether a label set by source is a review's: the triage
+// API's ("triage", or "triage/" and a batch name), not a pool's (harvest,
+// forager, poppy, cyclotron, promoter), which label what they ingest and
+// would clear a compromised release of a popular package as readily as an
+// honest one. A triage best guess is not a review. Only a reviewed label
+// overrides what the scanners measured. reviewedGood is the same rule in SQL.
+func Reviewed(source string) bool {
+	return (source == "triage" || strings.HasPrefix(source, "triage/")) && !strings.HasSuffix(source, "/best_guess")
+}
+
+// reviewedGood is the SQL for a samples row aliased c labelled good by review
+// (Reviewed). It is never null: bool_and skips nulls, so a null here would let
+// an unreviewed file pass for a cleared one.
+const reviewedGood = `(c.label = 'good' AND (coalesce(c.label_source, '') = 'triage'
+	OR (coalesce(c.label_source, '') LIKE 'triage/%' AND coalesce(c.label_source, '') NOT LIKE '%/best\_guess')))`
 
 // summary is the part of atomscan's verdict summary a lookup reads. It is at
 // most 1 KB and stored inline, and recordColumns leave the report out, so
@@ -148,7 +168,8 @@ func (st *Store) Report(ctx context.Context, sha256 []byte) ([]byte, error) {
 const recordColumns = `s.id, s.sha256, coalesce(n.name, ''), coalesce(s.version, ''),
 	coalesce(v.class::text, ''), coalesce(sc.ruleset, v.ruleset, ''),
 	CASE WHEN v.sample_id IS NOT NULL THEN coalesce(sc.scanned_at, v.formed_at) END,
-	coalesce(sc.engine, ''), v.fires_at, v.summary, rs.committed_at, coalesce(rs.feed, '')`
+	coalesce(sc.engine, ''), v.fires_at, v.summary, rs.committed_at, coalesce(rs.feed, ''),
+	s.label::text, coalesce(s.label_source, '')`
 
 // rulesetJoin names when the record's ruleset was committed.
 const rulesetJoin = `LEFT JOIN rulesets rs ON rs.ruleset = coalesce(sc.ruleset, v.ruleset)`
@@ -202,7 +223,7 @@ func (st *Store) record(ctx context.Context, query string, args ...any) (*Record
 	)
 	err := st.pool.QueryRow(ctx, query, args...).Scan(
 		&r.ID, &r.SHA256, &r.Name, &r.Version, &r.Class, &r.Ruleset, &scanned, &engine, &r.FiresAt, &raw,
-		&committed, &r.Feed)
+		&committed, &r.Feed, &r.Label, &r.LabelSource)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

@@ -85,7 +85,8 @@ type LookupRecord struct {
 	// files at which this artifact grades hostile: lower is worse, -1 fires at
 	// no level at all, and null means no level applies to this record. It is
 	// measured, never chosen — a caller's own budget is what it gets compared
-	// against, and that comparison does not happen here.
+	// against, and that comparison does not happen here — except where a
+	// review settled it (Reviewed): cleared is -1, convicted is 0.
 	FiresAt *int `json:"fires_at"`
 	// OwnFiresAt is atomscan's level for these bytes before threat-feed
 	// citations or the artifacts it points at tightened it into FiresAt:
@@ -106,11 +107,13 @@ type LookupRecord struct {
 	// rule feed carrying them: together, whether the rules are newer than a
 	// reader's own. Null when no upload said, which a reader must not take
 	// for newer.
-	TraitsAt   *string         `json:"traits_at"`
-	Feed       *string         `json:"feed"`
-	AnalyzedAt *string         `json:"analyzed_at"`
-	Reason     *string         `json:"reason"`
-	Findings   []LookupFinding `json:"findings"`
+	TraitsAt   *string `json:"traits_at"`
+	Feed       *string `json:"feed"`
+	AnalyzedAt *string `json:"analyzed_at"`
+	Reason     *string `json:"reason"`
+	// Reviewed is the review that settled these bytes, absent when none did.
+	Reviewed *LookupReview   `json:"reviewed,omitempty"`
+	Findings []LookupFinding `json:"findings"`
 	// State is StateAnalyzed, or StatePending when the corpus holds the bytes
 	// but nothing has looked at them yet: an answer is coming for this key.
 	State string `json:"state"`
@@ -122,6 +125,26 @@ type LookupRecord struct {
 	// more existed than were examined or listed.
 	RaisedTruncated bool `json:"raised_truncated,omitempty"`
 }
+
+// LookupReview is a person's ruling on an artifact, which outranks what the
+// scanners measured: ReviewGood sets FiresAt to -1 and ReviewBad to 0, while
+// ReviewDualUse leaves the level as measured — the artifact does what it
+// looks like, and whether that is acceptable is the caller's to say. Reason
+// becomes the review's; OwnFiresAt and RaisedBy still say what was measured
+// and found.
+type LookupReview struct {
+	// Label is ReviewGood, ReviewBad or ReviewDualUse.
+	Label string `json:"label"`
+	// Source names the review, as the label's source spells it.
+	Source string `json:"source"`
+}
+
+// The labels a [LookupReview] carries.
+const (
+	ReviewGood    = "good"
+	ReviewBad     = "bad"
+	ReviewDualUse = "dual-use"
+)
 
 // LookupRaiser is one thing that raised a record.
 type LookupRaiser struct {

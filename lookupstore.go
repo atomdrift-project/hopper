@@ -24,7 +24,9 @@ const lookupRaisers = 32
 //   - then what it points at or holds that is hostile: detected by atomscan,
 //     or convicted by the ledger at a hostile rung (Convicts). The tightest
 //     of their levels and its own is the answer's, and each is listed in
-//     raised_by.
+//     raised_by;
+//   - then a review's ruling on the artifact, which outranks all of it
+//     (applyReview).
 //
 // An artifact nothing stored stands on the ledger alone (FromLedger);
 // ErrNotFound when the ledger says nothing either. hopper's API and the
@@ -90,7 +92,31 @@ func LookupStore(ctx context.Context, st *store.Store, sha, base, version string
 		out.RaisedBy = append(out.RaisedBy, lr)
 	}
 	out.RaisedTruncated = raised.Truncated
+	applyReview(out, rec.Label, rec.LabelSource)
 	return out, nil
+}
+
+// applyReview settles a record a review ruled on (store.Reviewed), on top of
+// everything measured and raised; see [LookupReview]. The reason becomes the
+// review's: a verdict a person overturned is not explained by the analysis
+// they overturned. A pool's label changes nothing.
+func applyReview(out *LookupRecord, label, source string) {
+	if !store.Reviewed(source) {
+		return
+	}
+	var reason string
+	switch label {
+	case ReviewGood:
+		out.FiresAt, reason = new(-1), "Cleared by review: not malicious."
+	case ReviewBad:
+		out.FiresAt, reason = new(0), "Confirmed malicious by review."
+	case ReviewDualUse:
+		reason = "Reviewed as dual-use: legitimate, but capable of misuse."
+	default:
+		return // inconclusive: a review that settled nothing
+	}
+	out.Reason = &reason
+	out.Reviewed = &LookupReview{Label: label, Source: source}
 }
 
 // storeLedger returns what the ledger says about a digest and a package,

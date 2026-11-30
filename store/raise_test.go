@@ -303,3 +303,76 @@ func TestRecordRaiseBy(t *testing.T) {
 		})
 	}
 }
+
+// TestRaiseCitedSkipsReviewed checks that a release or fetched file a review
+// cleared is not handed back as cited, whatever the ledger says of it, while
+// a pool's good label and a partly cleared release still are.
+func TestRaiseCitedSkipsReviewed(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	label := func(bytes, label, source string) {
+		t.Helper()
+		if _, err := st.pool.Exec(ctx, `UPDATE samples SET label = $2, label_source = $3 WHERE sha256 = $1`,
+			digestOf(bytes), label, source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const url = "https://example.com/tool.sh"
+	release(ctx, t, st, "cleared sdist", "pkg:pypi/cleared", "1.0.0", "")
+	label("cleared sdist", "good", "triage")
+	release(ctx, t, st, "pooled sdist", "pkg:pypi/pooled", "1.0.0", "good") // source "pool"
+	release(ctx, t, st, "guessed sdist", "pkg:pypi/guessed", "1.0.0", "")
+	label("guessed sdist", "good", "triage/pool-review-20261029/best_guess")
+	release(ctx, t, st, "half sdist", "pkg:pypi/half", "1.0.0", "")
+	label("half sdist", "good", "triage/batch-1")
+	release(ctx, t, st, "half wheel", "pkg:pypi/half", "1.0.0", "")
+	release(ctx, t, st, "served tool", url, "", "")
+	label("served tool", "good", "triage")
+
+	if _, err := st.pool.Exec(ctx, `INSERT INTO sightings (source, subject, operator, affected, claim, basis)
+		SELECT 'test', s, 'test', '', 'malicious', 'hosted' FROM unnest($1::text[]) s`,
+		[]string{"pkg:pypi/cleared", "pkg:pypi/pooled", "pkg:pypi/guessed", "pkg:pypi/half", sum("served tool")}); err != nil {
+		t.Fatal(err)
+	}
+	judge(ctx, t, st, "declarer", "benign", -1, nil, []map[string]any{
+		{"kind": "dependency", "name": "pkg:pypi/cleared", "version": "1.0.0"},
+		{"kind": "dependency", "name": "pkg:pypi/pooled", "version": "1.0.0"},
+		{"kind": "dependency", "name": "pkg:pypi/guessed", "version": "1.0.0"},
+		{"kind": "dependency", "name": "pkg:pypi/half", "version": "1.0.0"},
+		{"kind": "url_fetch", "name": url, "sha256": sum("served tool")},
+	})
+	_, raised := raise(ctx, t, st, "declarer")
+	var got []string
+	for _, c := range raised.Cited {
+		got = append(got, c.Name)
+	}
+	if want := []string{"pkg:pypi/guessed", "pkg:pypi/half", "pkg:pypi/pooled"}; !slices.Equal(got, want) {
+		t.Errorf("cited %v, want %v", got, want)
+	}
+
+	rec, err := st.BySHA256(ctx, digestOf("cleared sdist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Label != "good" || rec.LabelSource != "triage" {
+		t.Errorf("record label %q from %q, want good from triage", rec.Label, rec.LabelSource)
+	}
+}
+
+func TestReviewed(t *testing.T) {
+	for source, want := range map[string]bool{
+		"triage":                                 true,
+		"triage/pool-review-20261029/reviewed":   true,
+		"triage/python-good-endpoint-20261030":   true,
+		"triage/pool-review-20261029/best_guess": false,
+		"triager":                                false,
+		"harvest":                                false,
+		"poppy:top10000:pypi:rank5999:clean":     false,
+		"cyclotron:good":                         false,
+		"":                                       false,
+	} {
+		if got := Reviewed(source); got != want {
+			t.Errorf("Reviewed(%q) = %v, want %v", source, got, want)
+		}
+	}
+}

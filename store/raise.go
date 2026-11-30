@@ -220,7 +220,7 @@ func (r *Record) RaiseBy(raised *Raised) {
 // cited returns the references of file id and the files in reach that the
 // ledger names, with their rows, leaving out what by already holds: a file
 // atomscan holds hostile raises as it is. A file labelled good is left out,
-// as it is from By.
+// as it is from By, and so is a reference a review cleared.
 func (st *Store) cited(ctx context.Context, id int64, reach []int64, by []Raiser) ([]Cited, error) {
 	raised := map[string]bool{}
 	for _, r := range by {
@@ -248,15 +248,34 @@ func (st *Store) cited(ctx context.Context, id int64, reach []int64, by []Raiser
 	// settle on walked names_name_key end to end for the ORDER BY — 4.2M names,
 	// 7s a lookup against a 5s budget — and /v1/lookup failed 4–10% of the
 	// time from 2026-11-23.
-	rows, err := st.pool.Query(ctx, sightingColumns+`, r.kind::text, n.name, r.version, r.fetched
-		FROM (SELECT f.name_id, f.version, f.kind, f.fetched,
-		             (f.name_id, f.version) IS NOT DISTINCT FROM (s.name_id, s.version) AS own
-		      FROM refs f JOIN samples s ON s.id = f.sample_id
-		      WHERE f.sample_id = $1 AND f.fetched IS DISTINCT FROM s.sha256
-		      ORDER BY f.name_id, f.version, f.kind LIMIT $2) r
-		JOIN names n ON n.id = r.name_id
-		JOIN sightings g ON (g.subject = n.name AND NOT r.own) OR g.subject = encode(r.fetched, 'hex')
-		ORDER BY n.name, r.version, r.kind
+	//
+	// A reference a review cleared is left out too: a URL fetch when the bytes
+	// it served are labelled good by review (Reviewed), a release when every
+	// file of it held is — the ledger convicts a release, not a file, so one
+	// cleared wheel does not acquit the sdist beside it. That is one probe of
+	// samples per reference, so it is asked only of the few the ledger names:
+	// OFFSET 0 keeps the join from being flattened into the filter, which the
+	// planner otherwise pushes down onto every reference (14 ms against 21 ms
+	// for 2,979 references on 2026-11-30).
+	rows, err := st.pool.Query(ctx, sightingColumns+`, g.ref_kind::text, g.ref_name, g.ref_version, g.ref_fetched
+		FROM (SELECT g.first_seen, g.published_at, g.source, g.relayer, g.operator, g.subject, g.affected,
+		             g.url, g.note, g.filename, g.handle, g.claim, g.basis, r.kind AS ref_kind, r.name_id AS ref_name_id, n.name AS ref_name,
+		             r.version AS ref_version, r.fetched AS ref_fetched
+		      FROM (SELECT f.name_id, f.version, f.kind, f.fetched,
+		                   (f.name_id, f.version) IS NOT DISTINCT FROM (s.name_id, s.version) AS own
+		            FROM refs f JOIN samples s ON s.id = f.sample_id
+		            WHERE f.sample_id = $1 AND f.fetched IS DISTINCT FROM s.sha256
+		            ORDER BY f.name_id, f.version, f.kind LIMIT $2) r
+		      JOIN names n ON n.id = r.name_id
+		      JOIN sightings g ON (g.subject = n.name AND NOT r.own) OR g.subject = encode(r.fetched, 'hex')
+		      OFFSET 0) g
+		WHERE (CASE WHEN g.ref_kind = 'url_fetch'
+		            THEN (SELECT bool_and(`+reviewedGood+`) FROM samples c WHERE c.sha256 = g.ref_fetched)
+		            ELSE (SELECT bool_and(`+reviewedGood+`) FROM samples c
+		                  WHERE c.name_id = g.ref_name_id AND c.version = g.ref_version
+		                    AND c.file_type IS DISTINCT FROM 'registry')
+		       END) IS NOT TRUE
+		ORDER BY g.ref_name, g.ref_version, g.ref_kind
 		LIMIT $3`, id, raiseRefs, ledgerRows)
 	if err != nil {
 		return nil, fmt.Errorf("store: raise %d: cited refs: %w", id, err)
