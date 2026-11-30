@@ -27,41 +27,19 @@ func mustWriteFile(t *testing.T, path string, data []byte) {
 	}
 }
 
-// useTestPathLister swaps the package-level pathLister for a pure-Go walker
-// so tests do not depend on a real cleave binary. Each regular file under
-// the given root is streamed to the emit callback with a fake file type.
-// Cleanup restores the original lister.
-func useTestPathLister(t *testing.T) {
+// useTestClassifier stands in for postdoc, so tests need no postdoc binary:
+// every file it is asked about is a sample of type "test".
+func useTestClassifier(t *testing.T) {
 	t.Helper()
-	original := pathLister
-	pathLister = func(_ context.Context, dir string, newerThan time.Time, emit func(labeledPath) bool) error {
-		return filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if entry.IsDir() {
-				if entry.Name() == ".git" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !entry.Type().IsRegular() {
-				return nil
-			}
-			// Mirror cleave's incremental filter: skip files older than the
-			// cutoff before emitting them.
-			if !newerThan.IsZero() {
-				if info, statErr := entry.Info(); statErr == nil && info.ModTime().Before(newerThan) {
-					return nil
-				}
-			}
-			if !emit(labeledPath{path: path, fileType: "test"}) {
-				return filepath.SkipAll
-			}
-			return nil
-		})
+	original := classifyFiles
+	classifyFiles = func(_ context.Context, paths []string) (map[string]string, error) {
+		types := make(map[string]string, len(paths))
+		for _, p := range paths {
+			types[p] = "test"
+		}
+		return types, nil
 	}
-	t.Cleanup(func() { pathLister = original })
+	t.Cleanup(func() { classifyFiles = original })
 }
 
 func TestAttachSidecarProvenance(t *testing.T) {
@@ -121,7 +99,7 @@ func TestAttachSidecarProvenance(t *testing.T) {
 // insert — and expects the row to carry the feed, domain, and url a direct
 // insert of the same sidecar would.
 func TestLoadDirAttributesIncomingCorpus(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 
 	dbPath := filepath.Join(t.TempDir(), "test.db")
@@ -149,7 +127,7 @@ func TestLoadDirAttributesIncomingCorpus(t *testing.T) {
 			`"feed":{"source_id":"virussign","format":"virussign.v1","url":%q,"at":"2026-09-04T05:07:50Z","status":"complete"}}`,
 		sha, url, url))
 
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "unknown"}}, nil, "fs", 1, false, 0, "", nil, 0, false, false)
+	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "unknown"}}, "fs", 1, false, 0, "", nil, 0, false, false)
 
 	got, err := db.SampleBySHA256(ctx, sha)
 	if err != nil {
@@ -167,7 +145,7 @@ func TestLoadDirAttributesIncomingCorpus(t *testing.T) {
 }
 
 func TestStartEnumerationSkipsSidecars(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	dir := t.TempDir()
 	sample := filepath.Join(dir, "pkg-1.0.0.tar.gz")
 	sidecar := sample + sidecarSuffix
@@ -178,7 +156,7 @@ func TestStartEnumerationSkipsSidecars(t *testing.T) {
 	}
 
 	var got []string
-	stream := startEnumeration(context.Background(), dir, time.Time{})
+	stream := startEnumeration(context.Background(), dir, time.Time{}, nil)
 	for lp := range stream.paths {
 		got = append(got, filepath.Base(lp.path))
 	}
@@ -192,7 +170,7 @@ func TestStartEnumerationSkipsSidecars(t *testing.T) {
 }
 
 func TestStartEnumerationSkipsStaging(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	dir := t.TempDir()
 	sample := filepath.Join(dir, "pkg-1.0.0.tgz")
 	staged := filepath.Join(dir, stagingDirName, "pkg-unpkg.tgz")     // in a .tmp staging dir
@@ -206,7 +184,7 @@ func TestStartEnumerationSkipsStaging(t *testing.T) {
 	}
 
 	var got []string
-	stream := startEnumeration(context.Background(), dir, time.Time{})
+	stream := startEnumeration(context.Background(), dir, time.Time{}, nil)
 	for lp := range stream.paths {
 		got = append(got, filepath.Base(lp.path))
 	}
@@ -365,7 +343,7 @@ func TestCheckMarkerSubdirectory(t *testing.T) {
 }
 
 func TestWalkFilesSkipsMarkers(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	dir := t.TempDir()
 	// Create a real sample and a marker file.
 	mustWriteFile(t, filepath.Join(dir, "malware.whl"), []byte("sample content!"))
@@ -374,9 +352,9 @@ func TestWalkFilesSkipsMarkers(t *testing.T) {
 	mustWriteFile(t, filepath.Join(dir, "legit.bin"), []byte("another sample!"))
 
 	// runDir drops marker files via isMarkerFile; exercise the
-	// same filter here by walking the lister directly.
+	// same filter here by walking directly.
 	var got []string
-	err := pathLister(t.Context(), dir, time.Time{}, func(lp labeledPath) bool {
+	err := enumerate(t.Context(), dir, time.Time{}, nil, func(lp labeledPath) bool {
 		name := filepath.Base(lp.path)
 		if isMarkerFile(name) {
 			return true
@@ -385,12 +363,12 @@ func TestWalkFilesSkipsMarkers(t *testing.T) {
 		return true
 	})
 	if err != nil {
-		t.Fatalf("pathLister: %v", err)
+		t.Fatalf("enumerate: %v", err)
 	}
 
 	// Only real samples should appear, not marker files.
 	if len(got) != 2 {
-		t.Fatalf("pathLister returned %d files %v, want 2 (malware.whl, legit.bin)", len(got), got)
+		t.Fatalf("enumerate returned %d files %v, want 2 (malware.whl, legit.bin)", len(got), got)
 	}
 	for _, name := range got {
 		if isMarkerFile(name) {
@@ -407,7 +385,7 @@ func TestHashFileAppliesMarker(t *testing.T) {
 	mustWriteFile(t, samplePath, []byte("sample content!"))
 	mustWriteFile(t, filepath.Join(dir, "._malware.whl.BENIGN"), nil)
 
-	hr, err := hashFile(t.Context(), samplePath, "bad", "", "harvest", nil, nil)
+	hr, err := hashFile(t.Context(), labeledPath{path: samplePath, label: "bad"}, "harvest", nil, nil)
 	if err != nil {
 		t.Fatalf("hashFile: %v", err)
 	}
@@ -451,7 +429,7 @@ func TestHashFileMarkerNoContradiction(t *testing.T) {
 	mustWriteFile(t, samplePath, []byte("sample content!"))
 	mustWriteFile(t, filepath.Join(dir, "._malware.whl.BAD"), nil)
 
-	hr, err := hashFile(t.Context(), samplePath, "bad", "", "harvest", nil, nil)
+	hr, err := hashFile(t.Context(), labeledPath{path: samplePath, label: "bad"}, "harvest", nil, nil)
 	if err != nil {
 		t.Fatalf("hashFile: %v", err)
 	}
@@ -633,13 +611,13 @@ func TestHashFileWithCache(t *testing.T) {
 	mustWriteFile(t, samplePath, []byte("sample content!"))
 
 	// First call: cache miss, computes hash and stores it.
-	hr1, err := hashFile(t.Context(), samplePath, "bad", "", "harvest", c, nil)
+	hr1, err := hashFile(t.Context(), labeledPath{path: samplePath, label: "bad"}, "harvest", c, nil)
 	if err != nil {
 		t.Fatalf("hashFile (miss): %v", err)
 	}
 
 	// Second call: cache hit, should return same hash without re-reading.
-	hr2, err := hashFile(t.Context(), samplePath, "bad", "", "harvest", c, nil)
+	hr2, err := hashFile(t.Context(), labeledPath{path: samplePath, label: "bad"}, "harvest", c, nil)
 	if err != nil {
 		t.Fatalf("hashFile (hit): %v", err)
 	}
@@ -762,7 +740,7 @@ func TestCmdStats(t *testing.T) {
 }
 
 func TestCmdLoadIntegration(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "load-test.db")
 	dir := t.TempDir()
@@ -914,7 +892,7 @@ func TestIngestReportsDir(t *testing.T) {
 }
 
 func TestCmdLoadGood(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "load-good.db")
 	dir := t.TempDir()
@@ -941,7 +919,7 @@ func TestCmdLoadGood(t *testing.T) {
 }
 
 func TestCmdLoadIncoming(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "load-incoming.db")
 	data := t.TempDir()
@@ -968,7 +946,7 @@ func TestCmdLoadIncoming(t *testing.T) {
 }
 
 func TestCmdLoadReviewedPools(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 	root := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "reviewed.db")
@@ -993,7 +971,7 @@ func TestCmdLoadReviewedPools(t *testing.T) {
 }
 
 func TestCmdLoadBothDirs(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "load-both.db")
 	badDir := t.TempDir()
@@ -1149,7 +1127,7 @@ func TestHashFileTooSmall(t *testing.T) {
 	small := filepath.Join(dir, "tiny.bin")
 	mustWriteFile(t, small, []byte("short"))
 
-	_, err := hashFile(t.Context(), small, "bad", "", "test", nil, nil)
+	_, err := hashFile(t.Context(), labeledPath{path: small, label: "bad"}, "test", nil, nil)
 	if !errors.Is(err, errTooSmall) {
 		t.Errorf("expected errTooSmall, got %v", err)
 	}
@@ -1163,23 +1141,23 @@ func TestHashFileTooLarge(t *testing.T) {
 }
 
 func TestWalkFilesSkipsGitDir(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	dir := t.TempDir()
 	mustMkdirAll(t, filepath.Join(dir, ".git", "objects"))
 	mustWriteFile(t, filepath.Join(dir, ".git", "objects", "pack.idx"), []byte("git internal!"))
 	mustWriteFile(t, filepath.Join(dir, "sample.bin"), []byte("real sample!!!"))
 
 	var got []string
-	err := pathLister(t.Context(), dir, time.Time{}, func(lp labeledPath) bool {
+	err := enumerate(t.Context(), dir, time.Time{}, nil, func(lp labeledPath) bool {
 		got = append(got, filepath.Base(lp.path))
 		return true
 	})
 	if err != nil {
-		t.Fatalf("pathLister: %v", err)
+		t.Fatalf("enumerate: %v", err)
 	}
 
 	if len(got) != 1 || got[0] != "sample.bin" {
-		t.Errorf("pathLister returned %v, want just [sample.bin]", got)
+		t.Errorf("enumerate returned %v, want just [sample.bin]", got)
 	}
 }
 
@@ -1225,7 +1203,7 @@ func TestFlagWasSet(t *testing.T) {
 }
 
 func TestLoadDir(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 
 	// Set up a temp SQLite DB.
@@ -1249,7 +1227,7 @@ func TestLoadDir(t *testing.T) {
 
 	shared := &loadProgress{}
 	shared.analyzeDurationMin.Store(math.MaxInt64)
-	n := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, nil, "test", 2, false, 0, "", nil, 0, false, false)
+	n := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, "test", 2, false, 0, "", nil, 0, false, false)
 	// 2 valid files inserted (tiny skipped, .git skipped)
 	if n != 2 {
 		t.Errorf("loadAll returned %d, want 2", n)
@@ -1268,7 +1246,7 @@ func TestLoadDir(t *testing.T) {
 // binary but never the forager metadata sidecars beside it — both the current
 // hidden ".<sha>.sidecar.json" form and the legacy bare "<sha>.json" form.
 func TestLoadDirSkipsForagerSidecars(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 
 	dbPath := filepath.Join(t.TempDir(), "test.db")
@@ -1290,7 +1268,7 @@ func TestLoadDirSkipsForagerSidecars(t *testing.T) {
 	mustWriteFile(t, filepath.Join(host, "."+binSHA+".sidecar.json"), []byte(`{"fetch_url":"https://example/x"}`))
 	mustWriteFile(t, filepath.Join(host, otherSHA+".json"), []byte(`{"fetch_url":"https://example/y"}`))
 
-	n := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "good"}}, nil, "forager", 1, false, 0, "", nil, 0, false, false)
+	n := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "good"}}, "forager", 1, false, 0, "", nil, 0, false, false)
 	if n != 1 {
 		t.Errorf("loadAll returned %d, want 1 (only the binary, sidecars skipped)", n)
 	}
@@ -1312,7 +1290,7 @@ func TestLoadDirSkipsForagerSidecars(t *testing.T) {
 // domain/ecosystem), so vendor provenance is recovered even without forager
 // direct-insert.
 func TestLoadDirReadsVendorSidecar(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 
 	dbPath := filepath.Join(t.TempDir(), "test.db")
@@ -1336,7 +1314,7 @@ func TestLoadDirReadsVendorSidecar(t *testing.T) {
 	mustWriteFile(t, filepath.Join(host, "."+sha+".sidecar.json"),
 		fmt.Appendf(nil, `{"fetch_url":%q,"source":"amass","hostname":"owasp-amass.github.io"}`, url))
 
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "good"}}, nil, "forager", 1, false, 0, "", nil, 0, false, false)
+	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "good"}}, "forager", 1, false, 0, "", nil, 0, false, false)
 
 	got, err := db.SampleBySHA256(ctx, sha)
 	if err != nil {
@@ -1360,7 +1338,7 @@ func TestLoadDirReadsVendorSidecar(t *testing.T) {
 }
 
 func TestLoadDirWithCache(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 
 	dbPath := filepath.Join(t.TempDir(), "test.db")
@@ -1386,7 +1364,7 @@ func TestLoadDirWithCache(t *testing.T) {
 	// First load: cache miss, hashes file.
 	s1 := &loadProgress{}
 	s1.analyzeDurationMin.Store(math.MaxInt64)
-	n1 := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, cache, []struct{ dir, label string }{{dir, "bad"}}, nil, "test", 1, false, 0, "", nil, 0, false, false)
+	n1 := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, cache, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
 	if n1 != 1 {
 		t.Errorf("first load = %d, want 1", n1)
 	}
@@ -1394,7 +1372,7 @@ func TestLoadDirWithCache(t *testing.T) {
 	// Second load: cache hit, same hash → duplicate skipped.
 	s2 := &loadProgress{}
 	s2.analyzeDurationMin.Store(math.MaxInt64)
-	n2 := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, cache, []struct{ dir, label string }{{dir, "bad"}}, nil, "test", 1, false, 0, "", nil, 0, false, false)
+	n2 := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, cache, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
 	if n2 != 1 { // 1 total (0 inserted + 1 skipped)
 		t.Errorf("second load = %d, want 1", n2)
 	}
@@ -1421,14 +1399,17 @@ func TestLoadSkipsReconcileAfterEnumerationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	original := pathLister
-	pathLister = func(context.Context, string, time.Time, func(labeledPath) bool) error {
-		return errors.New("injected listing failure")
+	// A file the cache does not know, which postdoc then fails to classify:
+	// the walk cannot vouch for it, so nothing may be inferred absent.
+	mustWriteFile(t, filepath.Join(good, "new.bin"), []byte("an unclassified sample"))
+	original := classifyFiles
+	classifyFiles = func(context.Context, []string) (map[string]string, error) {
+		return nil, errors.New("injected classify failure")
 	}
-	t.Cleanup(func() { pathLister = original })
+	t.Cleanup(func() { classifyFiles = original })
 
 	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil,
-		[]struct{ dir, label string }{{good, "good"}}, nil,
+		[]struct{ dir, label string }{{good, "good"}},
 		"test", 1, false, 0, "", nil, 0, false, false)
 	got, err := db.SampleBySHA256(ctx, sha)
 	if err != nil {
@@ -1439,24 +1420,32 @@ func TestLoadSkipsReconcileAfterEnumerationFailure(t *testing.T) {
 	}
 }
 
-func TestCleaveEnumerationArguments(t *testing.T) {
+func TestPostdocClassify(t *testing.T) {
 	dir := t.TempDir()
-	binary := filepath.Join(dir, "cleave")
-	// Reject any unexpected flag, just as the real CLI does.
-	script := "#!/bin/sh\n[ \"$1\" = iter-files ] && [ \"$2\" = --json ] && [ \"$3\" = \"$EXPECTED_DIR\" ] && [ \"$4\" = --newer-than ] && [ \"$5\" = 123 ] && [ $# = 5 ] || exit 2\nprintf '%s\\n' '{\"path\":\"sample\",\"type\":\"elf\"}'\n"
+	binary := filepath.Join(dir, "postdoc")
+	// Reject any unexpected argv, just as the real CLI does, and recognize
+	// only the first of the two files.
+	script := "#!/bin/sh\n[ \"$1\" = iter-files ] && [ \"$2\" = -- ] && [ $# = 4 ] || exit 2\n" +
+		"printf '{\"path\":\"%s\",\"type\":\"elf\",\"sz\":1}\\n' \"$3\"\n"
 	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("EXPECTED_DIR", dir)
-	old := cleaveBinary
-	cleaveBinary = binary
-	t.Cleanup(func() { cleaveBinary = old })
-	var paths []string
-	if err := streamCleaveIterFiles(t.Context(), dir, time.Unix(123, 0), func(p labeledPath) bool { paths = append(paths, p.path); return true }); err != nil {
+	old := postdocBinary
+	postdocBinary = binary
+	t.Cleanup(func() { postdocBinary = old })
+
+	sample, other := filepath.Join(dir, "sample"), filepath.Join(dir, "README")
+	got, err := postdocClassify(t.Context(), []string{sample, other})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(paths) != 1 || paths[0] != "sample" {
-		t.Fatalf("paths = %v", paths)
+	if len(got) != 1 || got[sample] != "elf" {
+		t.Fatalf("types = %v, want only %s as elf", got, sample)
+	}
+
+	postdocBinary = filepath.Join(dir, "absent")
+	if _, err := postdocClassify(t.Context(), []string{sample}); err == nil {
+		t.Fatal("a postdoc that cannot run must fail the batch")
 	}
 }
 
@@ -1474,7 +1463,7 @@ func TestValidateRequiredMountsFailsClosed(t *testing.T) {
 }
 
 func TestLoadDirMarkers(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 
 	dbPath := filepath.Join(t.TempDir(), "test.db")
@@ -1493,7 +1482,7 @@ func TestLoadDirMarkers(t *testing.T) {
 
 	sm := &loadProgress{}
 	sm.analyzeDurationMin.Store(math.MaxInt64)
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, nil, "test", 1, false, 0, "", nil, 0, false, false)
+	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
 
 	// The sample should be flipped to "good" with skip="misclassified".
 	samples, err := db.SamplesByLabel(ctx, "good", 10)
@@ -1512,7 +1501,7 @@ func TestLoadDirMarkers(t *testing.T) {
 }
 
 func TestLoadDirMarkersRefreshMarkerMtimeOnDuplicate(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 
 	dbPath := filepath.Join(t.TempDir(), "test.db")
@@ -1539,7 +1528,7 @@ func TestLoadDirMarkersRefreshMarkerMtimeOnDuplicate(t *testing.T) {
 
 	sm := &loadProgress{}
 	sm.analyzeDurationMin.Store(math.MaxInt64)
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, nil, "test", 1, false, 0, "", nil, 0, false, false)
+	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
 
 	samples, err := db.SamplesByLabel(ctx, "good", 10)
 	if err != nil {
@@ -1554,7 +1543,7 @@ func TestLoadDirMarkersRefreshMarkerMtimeOnDuplicate(t *testing.T) {
 	}
 	sm = &loadProgress{}
 	sm.analyzeDurationMin.Store(math.MaxInt64)
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, nil, "test", 1, false, 0, "", nil, 0, false, false)
+	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
 
 	samples, err = db.SamplesByLabel(ctx, "good", 10)
 	if err != nil {
@@ -1573,7 +1562,7 @@ func TestLoadDirMarkersRefreshMarkerMtimeOnDuplicate(t *testing.T) {
 // (skip=misclassified), then the same content is re-observed in bad/ with no
 // marker, which must rehabilitate it into a clean bad training sample.
 func TestLoadRehabilitatesAfterMarkerRemoved(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "rehab.db")
 	db, err := hopper.Open(ctx, dbPath, "hopper-test")
@@ -1591,7 +1580,7 @@ func TestLoadRehabilitatesAfterMarkerRemoved(t *testing.T) {
 	goodDir := t.TempDir()
 	mustWriteFile(t, filepath.Join(goodDir, "x.bin"), content)
 	mustWriteFile(t, filepath.Join(goodDir, "._x.bin.BAD"), nil)
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{goodDir, "good"}}, nil, "test", 1, false, 0, "", nil, 0, false, false)
+	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{goodDir, "good"}}, "test", 1, false, 0, "", nil, 0, false, false)
 
 	flipped, err := db.SamplesByLabel(ctx, "bad", 10)
 	if err != nil {
@@ -1608,7 +1597,7 @@ func TestLoadRehabilitatesAfterMarkerRemoved(t *testing.T) {
 	// Phase 2: same content now in bad/ with no marker → rehabilitate.
 	badDir := t.TempDir()
 	mustWriteFile(t, filepath.Join(badDir, "x.bin"), content)
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{badDir, "bad"}}, nil, "test", 1, false, 0, "", nil, 0, false, false)
+	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{badDir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
 
 	got, err := db.SampleBySHA256(ctx, sha)
 	if err != nil {
@@ -1628,7 +1617,7 @@ func TestHashFileMarkerBadOnGood(t *testing.T) {
 	mustWriteFile(t, samplePath, []byte("sample content!"))
 	mustWriteFile(t, filepath.Join(dir, "._legit.bin.BAD"), nil)
 
-	hr, err := hashFile(t.Context(), samplePath, "good", "", "harvest", nil, nil)
+	hr, err := hashFile(t.Context(), labeledPath{path: samplePath, label: "good"}, "harvest", nil, nil)
 	if err != nil {
 		t.Fatalf("hashFile: %v", err)
 	}
@@ -1857,7 +1846,7 @@ func TestReviewFlushCommands(t *testing.T) {
 }
 
 func TestCmdLoadHarvestMetadata(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "metadata.db")
 	data := t.TempDir()
@@ -2280,7 +2269,7 @@ func TestLoadAllPauseWalk(t *testing.T) {
 	mustWriteFile(t, filepath.Join(dir, "malware2.bin"), []byte("malicious payload two"))
 
 	n := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil,
-		[]struct{ dir, label string }{{dir, "bad"}}, nil, "test", 1, false, 0, "", nil, 0, true, false)
+		[]struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, true, false)
 	if n != 0 {
 		t.Errorf("loadAll with pauseWalk inserted %d samples, want 0", n)
 	}

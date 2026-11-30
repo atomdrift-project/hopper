@@ -135,6 +135,11 @@ func TestSourcePURL(t *testing.T) {
 		{"composer lowercased", "packagist", "", "Symfony/Console", "6.4.0", "", "pkg:composer/symfony/console@6.4.0", true},
 		// huggingface keeps owner/model and is case-sensitive.
 		{"huggingface", "huggingface", "", "microsoft/resnet-50", "main", "", "pkg:huggingface/microsoft/resnet-50@main", true},
+		// ollama keeps namespace/model; library models and deeper paths have none.
+		{"ollama", "ollama", "", "timdedid/qwen3-1.7b-cyber", "8448ae895fa7", "", "pkg:ollama/timdedid/qwen3-1.7b-cyber@8448ae895fa7", true},
+		{"ollama by domain", "", "ollama.com", "timdedid/qwen3-1.7b-cyber", "", "", "pkg:ollama/timdedid/qwen3-1.7b-cyber", true},
+		{"ollama library", "ollama", "", "library/qwen3", "latest", "", "", false},
+		{"ollama bare", "ollama", "", "qwen3", "", "", "", false},
 
 		// Runtime/language aliases resolve to their dominant registry.
 		{"lang ruby", "ruby", "", "rails", "7.1.3", "", "pkg:gem/rails@7.1.3", true},

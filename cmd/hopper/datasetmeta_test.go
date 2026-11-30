@@ -363,12 +363,12 @@ func TestAttachDatasetMetadataUncompressedAndAbsent(t *testing.T) {
 }
 
 func TestStartEnumerationSkipsDatasetMetadata(t *testing.T) {
-	useTestPathLister(t)
+	useTestClassifier(t)
 	artifact := datasetFixture(t, "meta.json.zst", []byte(forgeManifest), `["st-team"]`)
 	root := filepath.Dir(artifact)
 
 	var got []string
-	stream := startEnumeration(context.Background(), root, time.Time{})
+	stream := startEnumeration(context.Background(), root, time.Time{}, nil)
 	for lp := range stream.paths {
 		got = append(got, filepath.Base(lp.path))
 	}

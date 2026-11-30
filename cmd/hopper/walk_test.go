@@ -1,0 +1,195 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// stubClassifier replaces postdoc with recognize, recording every path asked
+// about, one slice per run.
+func stubClassifier(t *testing.T, recognize func(paths []string) (map[string]string, error)) *[][]string {
+	t.Helper()
+	var runs [][]string
+	original := classifyFiles
+	classifyFiles = func(_ context.Context, paths []string) (map[string]string, error) {
+		runs = append(runs, slices.Clone(paths))
+		return recognize(paths)
+	}
+	t.Cleanup(func() { classifyFiles = original })
+	return &runs
+}
+
+// walkAll runs enumerate over dir and returns what it emitted, by base name.
+func walkAll(t *testing.T, dir string, newerThan time.Time, cache *hashCache) (map[string]labeledPath, error) {
+	t.Helper()
+	got := make(map[string]labeledPath)
+	err := enumerate(t.Context(), dir, newerThan, cache, func(lp labeledPath) bool {
+		got[filepath.Base(lp.path)] = lp
+		return true
+	})
+	return got, err
+}
+
+// The point of the walk: a file the hash cache knows is passed on with its
+// digest and never shown to postdoc; a new one is classified, and emitted only
+// if postdoc recognizes it.
+func TestEnumerateClassifiesOnlyUnknownFiles(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	mustMkdirAll(t, filepath.Join(dir, "sub"))
+	known, fresh, junk := filepath.Join(dir, "known.bin"), filepath.Join(dir, "sub", "fresh.bin"), filepath.Join(dir, "junk.txt")
+	for _, p := range []string{known, fresh, junk} {
+		mustWriteFile(t, p, []byte("sixteen bytes!!!"))
+	}
+
+	cache, err := openHashCache(ctx, filepath.Join(t.TempDir(), "hashcache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cache.close(ctx) })
+	info, err := os.Stat(known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, inode := fileStat(info)
+	digest := strings.Repeat("ab", 32)
+	cache.store(ctx, dev, inode, info.Size(), info.ModTime(), digest)
+
+	runs := stubClassifier(t, func([]string) (map[string]string, error) {
+		return map[string]string{fresh: "elf"}, nil
+	})
+	got, err := walkAll(t, dir, time.Time{}, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := [][]string{{junk, fresh}}; len(*runs) != 1 || !slices.Equal((*runs)[0], want[0]) {
+		t.Errorf("postdoc asked about %v, want %v: only files the cache does not know", *runs, want)
+	}
+	if lp := got["known.bin"]; lp.sha256 != digest || lp.info == nil {
+		t.Errorf("known file = %+v, want the cached digest and the walk's stat", lp)
+	}
+	if lp := got["fresh.bin"]; lp.fileType != "elf" || lp.sha256 != "" {
+		t.Errorf("new file = %+v, want postdoc's type and no digest", lp)
+	}
+	if _, ok := got["junk.txt"]; ok || len(got) != 2 {
+		t.Errorf("emitted %v, want known.bin and fresh.bin: an unrecognized file is not a sample", got)
+	}
+}
+
+// Unknown files go to postdoc classifyBatch at a time, and every one is asked
+// about exactly once.
+func TestEnumerateBatchesClassification(t *testing.T) {
+	dir := t.TempDir()
+	const n = classifyBatch + 3
+	for i := range n {
+		mustWriteFile(t, filepath.Join(dir, fmt.Sprintf("f%04d.bin", i)), []byte("sixteen bytes!!!"))
+	}
+	runs := stubClassifier(t, func(paths []string) (map[string]string, error) {
+		types := make(map[string]string, len(paths))
+		for _, p := range paths {
+			types[p] = "elf"
+		}
+		return types, nil
+	})
+	got, err := walkAll(t, dir, time.Time{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(*runs) != 2 || len((*runs)[0]) != classifyBatch || len((*runs)[1]) != 3 {
+		sizes := make([]int, len(*runs))
+		for i, r := range *runs {
+			sizes[i] = len(r)
+		}
+		t.Errorf("batch sizes %v, want [%d 3]", sizes, classifyBatch)
+	}
+	if len(got) != n {
+		t.Errorf("emitted %d files, want %d", len(got), n)
+	}
+}
+
+// An incremental walk skips files older than its cutoff before anything else
+// looks at them, and keeps one written in the cutoff's own second.
+func TestEnumerateNewerThan(t *testing.T) {
+	dir := t.TempDir()
+	old, recent := filepath.Join(dir, "old.bin"), filepath.Join(dir, "recent.bin")
+	cutoff := time.Now().Truncate(time.Second).Add(-time.Hour)
+	for p, mtime := range map[string]time.Time{old: cutoff.Add(-time.Second), recent: cutoff.Add(300 * time.Millisecond)} {
+		mustWriteFile(t, p, []byte("sixteen bytes!!!"))
+		if err := os.Chtimes(p, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	useTestClassifier(t)
+	got, err := walkAll(t, dir, cutoff.Add(500*time.Millisecond), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["recent.bin"]; !ok || len(got) != 1 {
+		t.Errorf("emitted %v, want recent.bin alone", got)
+	}
+}
+
+// A batch postdoc fails on is dropped and fails the walk, so nothing is
+// inferred absent from it; the rest of the walk still goes through.
+func TestEnumerateClassifyFailure(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	known, fresh := filepath.Join(dir, "known.bin"), filepath.Join(dir, "fresh.bin")
+	for _, p := range []string{known, fresh} {
+		mustWriteFile(t, p, []byte("sixteen bytes!!!"))
+	}
+	cache, err := openHashCache(ctx, filepath.Join(t.TempDir(), "hashcache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cache.close(ctx) })
+	info, err := os.Stat(known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, inode := fileStat(info)
+	cache.store(ctx, dev, inode, info.Size(), info.ModTime(), strings.Repeat("cd", 32))
+
+	injected := errors.New("postdoc fell over")
+	stubClassifier(t, func([]string) (map[string]string, error) { return nil, injected })
+	got, err := walkAll(t, dir, time.Time{}, cache)
+	if !errors.Is(err, injected) {
+		t.Errorf("err = %v, want the classify failure", err)
+	}
+	if _, ok := got["known.bin"]; !ok || len(got) != 1 {
+		t.Errorf("emitted %v, want known.bin alone", got)
+	}
+}
+
+// A file outside the size bounds is passed to hashFile, which counts it,
+// without postdoc reading it first.
+func TestEnumerateSkipsClassifyingOutOfBounds(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "tiny"), []byte("x"))
+	runs := stubClassifier(t, func([]string) (map[string]string, error) { return map[string]string{}, nil })
+	got, err := walkAll(t, dir, time.Time{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(*runs) != 0 {
+		t.Errorf("postdoc asked about %v, want nothing", *runs)
+	}
+	if _, ok := got["tiny"]; !ok {
+		t.Errorf("emitted %v, want tiny passed on for hashFile to count", got)
+	}
+}
+
+// A walk whose root cannot be read fails rather than reporting an empty pool.
+func TestEnumerateMissingRoot(t *testing.T) {
+	if _, err := walkAll(t, filepath.Join(t.TempDir(), "absent"), time.Time{}, nil); err == nil {
+		t.Fatal("want an error for a missing root")
+	}
+}

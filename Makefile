@@ -83,8 +83,7 @@ install-precommit:
 # under out/test-pg (scripts/test-pg.sh). The load test runs `hopper load` with
 # a postdoc worker. postdoc is HOPPER_TEST_POSTDOC_BIN, else the one on PATH,
 # else built from the checkout at POSTDOC_DIR (cargo build is incremental, and
-# a binary left there can predate hopper's API); cleave is
-# HOPPER_TEST_CLEAVE_BIN or the one on PATH. Without them the run fails.
+# a binary left there can predate hopper's API). Without it the run fails.
 test:
 	@dsn="$${HOPPER_TEST_PG_DSN:-$$(scripts/test-pg.sh)}" && \
 	postdoc="$${HOPPER_TEST_POSTDOC_BIN:-$$(command -v postdoc || true)}" && \

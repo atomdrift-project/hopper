@@ -28,7 +28,7 @@
 #                 postdoc worker included — read the same path.
 #                                    (default: ~/.tok/hopper)
 #   RULES_TOKEN_SRC zero-day rule-feed token, installed as the service user's
-#                 saved login for cleave and the local postdoc worker. Required.
+#                 saved login for the local postdoc worker. Required.
 #                                    (default: ~/.tok/rules)
 #   WORKERS   --workers              (default: 0 = defer to hopper's built-in
 #                 cap of 40; set non-zero only to override for this host)
@@ -42,7 +42,7 @@
 #   DATASET_INCOMPLETE  --dataset-incomplete  (default: 1) non-authoritative
 #                 posture: never mark locally-absent files skip='missing'.
 #                 Set 0 for a node that owns the full sample tree.
-#   PULL_DISABLE  set to 1 to skip the git pull of ../postdoc and ../cleave and
+#   PULL_DISABLE  set to 1 to skip the git pull of ../postdoc and
 #                 build the current checkouts as-is (e.g. when the remote is down)
 #   OTEL_EXPORTER_OTLP_ENDPOINT  OTLP/HTTP base for metrics (default:
 #                 http://otel:9090/api/v1/otlp)
@@ -69,8 +69,8 @@ DASH_ADDR="${DASH_ADDR:-0.0.0.0:8082}"
 # `TOKEN_SRC-` (no colon) keeps an explicit empty, so an operator can
 # deliberately deploy an unauthenticated API on a host they trust.
 TOKEN_SRC="${TOKEN_SRC-${HOME}/.tok/hopper}"
-# The rule-feed token. Hopper's cleave calls and its local postdoc worker run on
-# the zero-day feed, which needs it; installed as the service user's saved login.
+# The rule-feed token. Hopper's local postdoc worker runs on the zero-day feed,
+# which needs it; installed as the service user's saved login.
 RULES_TOKEN_SRC="${RULES_TOKEN_SRC:-${HOME}/.tok/rules}"
 # Both default to 0 so the generated unit emits no --workers/--max-memory-gb and
 # the local postdoc worker's caps come solely from hopper's built-in defaults
@@ -127,13 +127,10 @@ readonly HEAL_PERMS_TIMER=/etc/systemd/system/hopper-heal-perms.timer
 HEAL_PERMS_INTERVAL_MIN="${HEAL_PERMS_INTERVAL_MIN:-60}"
 case "$HEAL_PERMS_INTERVAL_MIN" in *[!0-9]*|'') die "HEAL_PERMS_INTERVAL_MIN must be an integer" ;; esac
 
-# Sibling repos that ship alongside hopper. `make deploy` updates both,
-# builds them in release mode, and installs the resulting binaries into
-# TOOLS_DIR.
+# The sibling repo that ships alongside hopper. `make deploy` updates it,
+# builds it in release mode, and installs the resulting binary into TOOLS_DIR.
 readonly POSTDOC_SRC=../postdoc
-readonly CLEAVE_SRC=../cleave
 readonly POSTDOC_BIN=${TOOLS_DIR}/postdoc
-readonly CLEAVE_BIN=${TOOLS_DIR}/cleave
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 log() { printf '==> %s\n' "$*"; }
@@ -178,28 +175,26 @@ priv_noninteractive() {
 }
 if priv_noninteractive; then
     declare -a priv_missing=()
-    for c in install systemctl chgrp chmod find pgrep pkill; do
+    for c in install systemctl chgrp chmod find; do
         priv "$c" --version >/dev/null 2>&1 || priv_missing+=("$c")
     done
     if (( ${#priv_missing[@]} > 0 )); then
         die "doas/sudo is configured but not permitted to run: ${priv_missing[*]}
-  the deploy installs units (install, systemctl), reaps the previous run's
-  corpus walkers (pgrep, pkill) and the perms-heal timer runs chgrp/chmod as
-  root. Grant these to $(id -un) — e.g. /etc/doas.conf:
+  the deploy installs units (install, systemctl) and the perms-heal timer
+  runs chgrp/chmod as root. Grant these to $(id -un) — e.g. /etc/doas.conf:
       permit nopass $(id -un)
   (or a cmd-scoped rule covering the above) — or run 'make deploy' as root."
     fi
-    log "doas/sudo capability check passed (install, systemctl, chgrp, chmod, find, pgrep, pkill)"
+    log "doas/sudo capability check passed (install, systemctl, chgrp, chmod, find)"
 else
     log "escalation requires a password; skipping non-interactive doas capability probe"
 fi
 
-# postdoc and cleave are checked out alongside hopper and built in release
-# mode during deploy. Install the artifacts into TOOLS_DIR so the service has
-# a single, hopper-owned location to exec from.
+# postdoc is checked out alongside hopper and built in release mode during
+# deploy. Install the artifact into TOOLS_DIR so the service has a single,
+# hopper-owned location to exec from.
 [[ -d ${POSTDOC_SRC}/.git ]] || die "postdoc source not found at ${POSTDOC_SRC}; check out github.com/atomdrift-project/postdoc there"
-[[ -d ${CLEAVE_SRC}/.git ]] || die "cleave source not found at ${CLEAVE_SRC}; check out github.com/atomdrift-project/cleave there"
-command -v cargo >/dev/null || die "cargo not found on PATH; install the Rust toolchain to build postdoc and cleave"
+command -v cargo >/dev/null || die "cargo not found on PATH; install the Rust toolchain to build postdoc"
 
 # --- Build -------------------------------------------------------------------
 
@@ -230,15 +225,10 @@ update_tool_source() {
 }
 
 update_tool_source postdoc "${POSTDOC_SRC}"
-update_tool_source cleave "${CLEAVE_SRC}"
 
 log "Building postdoc (release)"
 make -C "${POSTDOC_SRC}" release >/dev/null
 [[ -x ${POSTDOC_SRC}/target/release/postdoc ]] || die "postdoc build did not produce ${POSTDOC_SRC}/target/release/postdoc"
-
-log "Building cleave (release)"
-make -C "${CLEAVE_SRC}" release >/dev/null
-[[ -x ${CLEAVE_SRC}/out/cleave ]] || die "cleave build did not produce ${CLEAVE_SRC}/out/cleave"
 
 # --- Service user + directories ---------------------------------------------
 
@@ -297,8 +287,8 @@ else
     binary_changed=1
 fi
 
-# Install postdoc and cleave into the service user's TOOLS_DIR. A change in
-# either counts as a "binary change" so the service is restarted below.
+# Install postdoc into the service user's TOOLS_DIR. A change counts as a
+# "binary change" so the service is restarted below.
 install_tool() {
     local src=$1 dst=$2 name=$3
     if priv cmp -s "${src}" "${dst}" 2>/dev/null; then
@@ -310,7 +300,6 @@ install_tool() {
     binary_changed=1
 }
 install_tool "${POSTDOC_SRC}/target/release/postdoc" "${POSTDOC_BIN}" postdoc
-install_tool "${CLEAVE_SRC}/out/cleave" "${CLEAVE_BIN}" cleave
 
 # --- .pgpass (optional, from the invoking user) -----------------------------
 
@@ -378,7 +367,7 @@ fi
 
 # --- Rules token ---------------------------------------------------------------
 #
-# The zero-day feed needs a token. cleave and postdoc both read the saved login
+# The zero-day feed needs a token. postdoc reads the saved login
 # <config>/atomdrift/isotope13-api.json, so it never reaches argv or the
 # environment. Rendered by awk straight from the file, never through a shell
 # variable; a token outside the plain-token alphabet is refused rather than
@@ -463,7 +452,7 @@ CacheDirectory=${SERVICE_NAME}
 CacheDirectoryMode=0750
 
 WorkingDirectory=%S/${SERVICE_NAME}
-ExecStart=${BIN_PATH} load --data ${DATA_DIR} --db ${DB} --source ${SOURCE} --api-addr ${API_ADDR} --dashboard-addr ${DASH_ADDR}${token_arg} --postdoc ${POSTDOC_BIN} --cleave ${CLEAVE_BIN}${dataset_arg}${workers_arg}${max_mem_arg}${llm_arg}
+ExecStart=${BIN_PATH} load --data ${DATA_DIR} --db ${DB} --source ${SOURCE} --api-addr ${API_ADDR} --dashboard-addr ${DASH_ADDR}${token_arg} --postdoc ${POSTDOC_BIN}${dataset_arg}${workers_arg}${max_mem_arg}${llm_arg}
 Restart=on-failure
 RestartSec=10s
 TimeoutStopSec=60s
@@ -479,7 +468,7 @@ WatchdogSec=180
 NotifyAccess=main
 
 # Delegate the memory controller so hopper can carve its cgroup into
-# master/ (itself, memory.min-protected) and workers/ (litmus + cleave,
+# master/ (itself, memory.min-protected) and workers/ (postdoc and its classify runs,
 # hard-capped, memory.oom.group) — see workercgroup.go. The kernel then
 # accounts and bounds the whole worker tree continuously; worker memory
 # pressure can no longer evict the master's pages. Requires
@@ -672,47 +661,9 @@ fi
 
 priv systemctl enable --now "${SERVICE_NAME}.service" >/dev/null
 
-# Walkers left behind by the process we are about to replace.
-#
-# `cleave iter-files` enumerates the whole sample tree, and hopper moves it into
-# the worker cgroup (see workercgroup.go) so it counts against the workers'
-# memory budget rather than the master's floor. That also moves it out of the
-# unit's own cgroup, so a systemd restart does not necessarily take it with the
-# service — it survives, reading the sample pool for a pass nobody will collect,
-# and another set is left behind on the next restart. Measured 2026-08-24:
-# thirty-six of them from nineteen previous incarnations, the oldest eleven
-# hours old, between them holding the disks that result ingestion, corpus
-# lookups and logical replication all read from.
-#
-# Reaped between stop and start, deliberately. Before the stop, every walker
-# still has a live parent reading it: killing one there is indistinguishable
-# from a cleave crash, so hopper records the enumeration as failed and pages
-# (HopperEnumerationFailed, 2026-11-28). After the start, a walker may belong to
-# the replacement. Between the two, every walker is an orphan.
-reap_walkers() {
-    local pattern='cleave.*iter-files' pids n
-    # Asked once and counted from that answer: a second pgrep can disagree with
-    # the first, and under `set -euo pipefail` a walker that exits between the
-    # two would abort the deploy over its own good news.
-    pids=$(priv pgrep -u "${SERVICE_USER}" -f "${pattern}" || true)
-    [[ -n ${pids} ]] || return 0
-    n=$(printf '%s\n' "${pids}" | wc -l | tr -d ' ')
-    log "Stopping ${n} corpus walker(s) left by the previous run"
-    priv pkill -TERM -u "${SERVICE_USER}" -f "${pattern}" 2>/dev/null || true
-    for _ in {1..10}; do
-        priv pgrep -u "${SERVICE_USER}" -f "${pattern}" >/dev/null 2>&1 || return 0
-        sleep 1
-    done
-    # A walker blocked in a disk read does not act on SIGTERM promptly, and
-    # giving those disks back is the entire point of reaping it.
-    log "Walkers still present after SIGTERM; sending SIGKILL"
-    priv pkill -KILL -u "${SERVICE_USER}" -f "${pattern}" 2>/dev/null || true
-}
-
 if (( binary_changed || unit_changed || token_changed )); then
     log "Stopping ${SERVICE_NAME}"
     priv systemctl stop "${SERVICE_NAME}.service"
-    reap_walkers
     log "Starting ${SERVICE_NAME}"
     if ! priv systemctl start "${SERVICE_NAME}.service"; then
         priv systemctl --no-pager --full status "${SERVICE_NAME}.service" || true
@@ -723,7 +674,6 @@ elif priv systemctl is-active --quiet "${SERVICE_NAME}.service"; then
 else
     # Down is its own reason to act: "nothing new to install" never leaves the
     # queue stopped -- every worker in the fleet claims its work from here.
-    reap_walkers
     log "No changes, but ${SERVICE_NAME} is not running; starting it"
     if ! priv systemctl start "${SERVICE_NAME}.service"; then
         priv systemctl --no-pager --full status "${SERVICE_NAME}.service" || true

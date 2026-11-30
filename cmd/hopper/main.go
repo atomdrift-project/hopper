@@ -3,7 +3,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -331,19 +330,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	logPath, cleanup, err := setupLogging()
-	if err != nil {
-		writeStderrf("failed to setup logging: %v\n", err)
-	} else if logPath != "" {
-		fmt.Fprintf(os.Stderr, "log: %s\n", logPath) //nolint:forbidigo // startup info before slog is configured
-	}
+	setupLogging()
 
 	// SIGTERM is how systemd, rc scripts and a deploy stop hopper; it shuts
 	// down as an interrupt does, so deferred cleanup runs and the local
 	// worker, in a process group of its own, is stopped rather than orphaned.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
-	// Init OTel. DisableSlog so we keep the stderr+file fan-out built by
+	// Init OTel. DisableSlog so we keep the stderr handler built by
 	// setupLogging and just add the OTLP sink as one more handler.
 	// The replica API must not report as the primary: its millisecond replica
 	// lookups pushed under job="hopper" would blend into (and cosmetically
@@ -389,9 +383,6 @@ func main() {
 		slog.Warn("obs shutdown", "error", shutdownErr)
 	}
 	shutdownCancel()
-	if cleanup != nil {
-		cleanup()
-	}
 	if err != nil {
 		// The command name (os.Args[1], validated by run's dispatch) pins which
 		// subcommand failed; the wrapped err carries the operation-level context.
@@ -572,69 +563,33 @@ func hashCachePath() string {
 	return newPath
 }
 
-func setupLogging() (logPath string, cleanup func(), err error) {
+// levelNotice sits between Info and Warn, for the few lines worth keeping
+// where only warnings are: a service starting, listening, stopping.
+const levelNotice = slog.LevelInfo + 2
+
+// setupLogging sends logs to stderr, which hopper's supervisor keeps and
+// rotates: journald under systemd, daemon(8) into a newsyslog-managed file on
+// FreeBSD. The journal bounds itself, so it gets everything from Info up;
+// elsewhere only notices and worse, since nobody reads the Info stream there
+// and at the corpus's scale it ran to tens of gigabytes.
+func setupLogging() {
+	level := levelNotice
 	if runningUnderSystemd() {
-		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
-		return "", func() {}, nil
+		level = slog.LevelInfo
 	}
-
-	dir := xdgLogDir()
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return "", nil, err
-	}
-
-	logPath = filepath.Join(dir, "hopper.log")
-	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return "", nil, err
-	}
-
-	// Use a handler that writes to both stderr and the log file.
-	// Console gets Warn+ only; Info/Debug go to the log file.
-	stderrLevel := &slog.LevelVar{}
-	stderrLevel.Set(slog.LevelWarn)
-	fileLevel := &slog.LevelVar{}
-	h := &multiHandler{
-		h1: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: stderrLevel}),
-		h2: slog.NewJSONHandler(f, &slog.HandlerOptions{Level: fileLevel}),
-	}
-	slog.SetDefault(slog.New(h))
-
-	return logPath, func() { closeFileBestEffort(logPath, f) }, nil
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: level,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if lvl, ok := a.Value.Any().(slog.Level); ok && a.Key == slog.LevelKey && lvl == levelNotice {
+				a.Value = slog.StringValue("NOTICE")
+			}
+			return a
+		},
+	})))
 }
 
 func runningUnderSystemd() bool {
 	return os.Getenv("INVOCATION_ID") != "" || os.Getenv("JOURNAL_STREAM") != ""
-}
-
-type multiHandler struct {
-	h1, h2 slog.Handler
-}
-
-func (m *multiHandler) Enabled(ctx context.Context, l slog.Level) bool {
-	return m.h1.Enabled(ctx, l) || m.h2.Enabled(ctx, l)
-}
-
-func (m *multiHandler) Handle(ctx context.Context, r slog.Record) error { //nolint:gocritic // matches slog.Handler interface
-	var err1, err2 error
-	if m.h1.Enabled(ctx, r.Level) {
-		err1 = m.h1.Handle(ctx, r)
-	}
-	if m.h2.Enabled(ctx, r.Level) {
-		err2 = m.h2.Handle(ctx, r)
-	}
-	if err1 != nil {
-		return err1
-	}
-	return err2
-}
-
-func (m *multiHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &multiHandler{h1: m.h1.WithAttrs(attrs), h2: m.h2.WithAttrs(attrs)}
-}
-
-func (m *multiHandler) WithGroup(name string) slog.Handler {
-	return &multiHandler{h1: m.h1.WithGroup(name), h2: m.h2.WithGroup(name)}
 }
 
 // redactDSN strips the password from a DSN for safe logging.
@@ -825,7 +780,7 @@ func cmdServeReplica(ctx context.Context) error {
 	}
 
 	handler := recoverMiddleware(obs.Middleware(authMiddleware(apiToken, agentMiddleware(mux))))
-	slog.Info("read-only replica API listening",
+	slog.Log(ctx, levelNotice, "read-only replica API listening",
 		"addr", *apiAddr, "authenticated", apiToken != nil, "bytes", api.dataRoot != "",
 		"relay", *relayTo)
 	srv := &http.Server{Addr: *apiAddr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
@@ -1112,8 +1067,10 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	f.Var(&requiredMounts, "require-mount",
 		"pool path below --data that must be an active mountpoint before absence is authoritative; may be repeated or comma-separated")
 	hashWorkers := f.Int("hash-workers", 8, "concurrent hash/insert workers for file walking")
-	cleaveBinFlag := f.String("cleave", "cleave", "path to cleave binary (used for file enumeration)")
-	postdocBin := f.String("postdoc", "postdoc", "path to the postdoc worker binary (pass empty to disable)")
+	f.String("cleave", "", "deprecated and ignored: postdoc enumerates files")
+	postdocBin := f.String("postdoc", "postdoc",
+		"path to the postdoc binary, for the local worker and file enumeration "+
+			"(pass empty to disable the local worker; enumeration then runs postdoc from $PATH)")
 	litmusWorkers := f.Int("workers", 56, "concurrent analysis workers for the local postdoc worker (0 = auto: min(2, cores/2))")
 	// Remote postdoc workers self-register via the pull API.
 	postdocLLM := f.String("postdoc-llm", os.Getenv("SCAN_LLM"),
@@ -1135,15 +1092,12 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	// it at the top of the ladder, on a deadline set by the registry.
 	rescanAge := f.Duration("rescan-age", 90*24*time.Hour, "minimum age since last analysis before a sample is eligible for rescan")
 	noCache := f.Bool("no-cache", false, "disable hash cache (re-read every file)")
-	noCleaveValidate := f.Bool("no-cleave-validate", false,
-		"start the local postdoc worker without first running `cleave validate` over the whole rule set, which takes "+
-			"minutes; for tests and development, never production")
 	rulesFeed := f.String("rules-feed", defaultRulesFeed,
-		"rule feed for cleave and the local postdoc worker: "+strings.Join(rulesFeeds, ", ")+
+		"rule feed for the local postdoc worker: "+strings.Join(rulesFeeds, ", ")+
 			"; the paid feeds need the service user's saved login")
 	noRulesUpdate := f.Bool("no-rules-update", false,
-		"never fetch rules or models: the local postdoc worker runs with --no-update on the installed bundles, "+
-			"and a failed cleave validate is not repaired by update-rules; for offline tests")
+		"never fetch rules or models: the local postdoc worker runs with --no-update on the installed bundles; "+
+			"for offline tests")
 	maxAnalyzed := f.Int("max-analyzed", 0, "stop after N successful analyses (0 = unlimited)")
 	experimentTag := f.String("experiment-tag", "", "label for experiment comparison")
 	// Off by default: --verbose makes the worker log a DEBUG line per analyzed
@@ -1207,7 +1161,9 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		return errors.New("--store-max-conns must be a positive 32-bit integer")
 	}
 	explicitPostdocBin := flagWasSet(f, "postdoc")
-	explicitCleaveBin := flagWasSet(f, "cleave")
+	if flagWasSet(f, "cleave") {
+		slog.Warn("--cleave is deprecated and ignored; postdoc enumerates files")
+	}
 	if flagWasSet(f, "prune-missing-paths") {
 		slog.Warn("--prune-missing-paths is deprecated and ignored; serving no longer prunes — run `hopper prune` instead")
 	}
@@ -1251,7 +1207,9 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		return fmt.Errorf("sample storage is not authoritative: %w", err)
 	}
 
-	cleaveBinary = *cleaveBinFlag
+	if *postdocBin != "" {
+		postdocBinary = *postdocBin
+	}
 
 	// Start the web dashboard first so it's reachable while everything
 	// else is still initializing. configure() is called inside loadAll
@@ -1357,7 +1315,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		if err := startHTTPServer(ctx, *apiAddr, handler); err != nil {
 			return fmt.Errorf("work API: %w", err)
 		}
-		slog.Info("work API listening", "addr", *apiAddr, "authenticated", apiToken != nil)
+		slog.Log(ctx, levelNotice, "work API listening", "addr", *apiAddr, "authenticated", apiToken != nil)
 	}
 
 	// The dashboard listener: no token — a browser cannot present one — so it
@@ -1373,7 +1331,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 			slog.Warn("web dashboard disabled", "error", err)
 			wd = nil
 		} else {
-			slog.Info("web dashboard listening", "addr", *dashAddr)
+			slog.Log(ctx, levelNotice, "web dashboard listening", "addr", *dashAddr)
 			// Publish the dashboard's numerics at /_/metrik. Registered now;
 			// the callback no-ops until the load session is configured.
 			if err := wd.enableMetrics(); err != nil {
@@ -1386,7 +1344,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	// It probes /healthz, which lives on the API listener.
 	go runSDWatchdog(ctx, *apiAddr)
 	// Carve the delegated workers/ cgroup before anything spawns children, so
-	// litmus and cleave land under the kernel-enforced budget from the start.
+	// postdoc's worker and walkers land under the kernel-enforced budget from the start.
 	setupWorkerCgroup(*maxRSSGB)
 	wd.beginStage("discover", "Discovering label directories")
 
@@ -1422,42 +1380,25 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 
 	prepStart := time.Now()
 
-	// Rebuild sibling tools only when Hopper is using the default tool names.
-	// If the caller supplied --postdoc or --cleave, that path is authoritative
-	// and should not be shadowed by `make install` into another location.
-	litmusBuildCh := make(chan struct{}, 1)
-	cleaveBuildCh := make(chan struct{}, 1)
-	go func() {
-		if explicitPostdocBin {
-			slog.Info("skipping postdoc rebuild for explicit binary", "bin", *postdocBin)
-		} else {
-			wd.beginStage("build.postdoc", "Building postdoc worker")
-			updateSiblingTool(ctx, "postdoc", "../postdoc")
-			wd.endStage("build.postdoc")
-		}
-		litmusBuildCh <- struct{}{}
-	}()
-	go func() {
-		if explicitCleaveBin {
-			slog.Info("skipping cleave rebuild for explicit binary", "bin", *cleaveBinFlag)
-		} else {
-			wd.beginStage("build.cleave", "Building cleave")
-			updateSiblingTool(ctx, "cleave", "../cleave")
-			wd.endStage("build.cleave")
-		}
-		cleaveBuildCh <- struct{}{}
-	}()
-	<-litmusBuildCh
-	<-cleaveBuildCh
+	// Rebuild postdoc only when Hopper is using the default tool name. If the
+	// caller supplied --postdoc, that path is authoritative and should not be
+	// shadowed by `make install` into another location.
+	if explicitPostdocBin {
+		slog.Info("skipping postdoc rebuild for explicit binary", "bin", *postdocBin)
+	} else {
+		wd.beginStage("build.postdoc", "Building postdoc")
+		updateSiblingTool(ctx, "postdoc", "../postdoc")
+		wd.endStage("build.postdoc")
+	}
 
 	// Postdoc refreshes scan's rules and models through its worker startup path.
-	// Cleave-traits validation remains a retrying gate in superviseLocalWorker.
+	// Hopper does not validate them: pulsar does, before publishing.
 
 	// Start the local postdoc worker under a supervisor that never gives
-	// up: it waits for cleave traits to validate, starts the worker, and lets
-	// Monitor restart it on every crash — all in the background, so a flaky local
-	// worker never blocks ingestion (remote workers keep running). Failures
-	// surface on the dashboard banner via the server's published health.
+	// up: it starts the worker and lets Monitor restart it on every crash —
+	// all in the background, so a flaky local worker never blocks ingestion
+	// (remote workers keep running). Failures surface on the dashboard banner
+	// via the server's published health.
 	var litmus *litmusServer
 	if *postdocBin != "" {
 		// Local worker always connects to the API over loopback. Replace
@@ -1496,11 +1437,11 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		litmus.workerName = "local"
 		litmus.setHealth(false, "starting", "")
 		defer litmus.Stop()
-		go superviseLocalWorker(ctx, litmus, *cleaveBinFlag, !*noCleaveValidate)
+		go superviseLocalWorker(ctx, litmus)
 	}
 
-	// Run independent startup work in parallel: hash cache load, DB
-	// connect+migrate, and file enumeration alongside litmus startup.
+	// Run independent startup work in parallel: hash cache load and DB
+	// connect+migrate alongside litmus startup.
 	var dirNames []string
 	for _, d := range loadDirs {
 		dirNames = append(dirNames, d.label)
@@ -1515,18 +1456,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		"experiment", *experimentTag,
 	}
 	attrs = append(attrs, runtimeIdentityAttrs()...)
-	slog.Info("load starting", attrs...)
-
-	// Start file enumeration early — cleave iter-files doesn't need the
-	// hash cache or database, so overlap it with those slower init steps.
-	// Not under --pause-walk: loadAll will never consume these, and while a
-	// parked producer is harmless, enumerating a corpus nobody reads isn't.
-	fileChs := make([]enumerationStream, len(loadDirs))
-	if !*pauseWalk {
-		for i, d := range loadDirs {
-			fileChs[i] = startEnumeration(ctx, d.dir, time.Time{}) // full enumeration on startup
-		}
-	}
+	slog.Log(ctx, levelNotice, "load starting", attrs...)
 
 	type cacheResult struct {
 		cache *hashCache
@@ -1631,7 +1561,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	}
 	db := dr.db
 	defer db.Close()
-	slog.Info("database ready", "elapsed", time.Since(dbStart))
+	slog.Log(ctx, levelNotice, "database ready", "elapsed", time.Since(dbStart))
 
 	// Only with a real pool: PoolStats' observable callback calls pool.Stat()
 	// on every scrape, and pgxpool.(*Pool).Stat dereferences a nil receiver. On
@@ -1788,7 +1718,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		"next", "load samples")
 
 	total := loadAll(loadCtx, loadCancel, db, litmus, tracker, api, cache,
-		loadDirs, fileChs, *source, *hashWorkers, *rescan, *maxAnalyzed, *experimentTag, wd, *rescanAge, *pauseWalk, *forceWalk)
+		loadDirs, *source, *hashWorkers, *rescan, *maxAnalyzed, *experimentTag, wd, *rescanAge, *pauseWalk, *forceWalk)
 	if *reportsDir != "" {
 		wd.beginStage("reports.ingest", "Ingesting reports")
 		stats, err := db.IngestReportsDir(ctx, *reportsDir, "re", "cyclotron")
@@ -1824,7 +1754,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 			"serving_api", servingAPI,
 			"local_litmus", litmus != nil)
 		<-ctx.Done()
-		slog.Info("load service shutting down", "reason", ctx.Err())
+		slog.Log(ctx, levelNotice, "load service shutting down", "reason", ctx.Err())
 	} else {
 		slog.Info("load service exiting after file walk",
 			"reason", "no dashboard/API listener and no local litmus worker")
@@ -2120,7 +2050,7 @@ const (
 )
 
 // maxFileSize is the per-file byte cap applied during hashing and analysis.
-// Cleave applies its own ceiling during enumeration. Overridable via the load
+// Enumeration applies no ceiling of its own. Overridable via the load
 // command's --max-file-size flag.
 var maxFileSize int64 = defaultMaxFileSize
 
@@ -2135,7 +2065,7 @@ var (
 )
 
 // loadAll orchestrates a load: analysis workers, a progress dashboard, and
-// one per-directory pipeline goroutine that owns cleave→hash→batch→insert
+// one per-directory pipeline goroutine that owns walk→hash→batch→insert
 // for its directory and queues analysis jobs directly. Everything waits on
 // the directory pipelines; then the analysis queue is closed and drained;
 // then the summary is logged. nworkers bounds how many directory pipelines
@@ -2162,8 +2092,8 @@ type walkPass struct {
 // — only files modified at or after cutoff are considered. When reconcile is
 // true the pass also records a present-set in walk_staging and runs
 // ReconcilePools; otherwise it is a pure ingest pass that never touches the
-// staging table. chs supplies pre-started enumerations; nil starts them here.
-func (p *walkPass) run(ctx context.Context, chs []enumerationStream, cutoff time.Time, reconcile bool) {
+// staging table.
+func (p *walkPass) run(ctx context.Context, cutoff time.Time, reconcile bool) {
 	// Only a reconcile pass touches walk_staging: it records a fresh
 	// present-set that ReconcilePools anti-joins against samples to find
 	// moved/missing files. Ingest passes skip staging entirely, so they
@@ -2195,11 +2125,9 @@ func (p *walkPass) run(ctx context.Context, chs []enumerationStream, cutoff time
 	p.progress.tooLarge.Store(0)
 	p.progress.hashErrors.Store(0)
 
-	if chs == nil {
-		chs = make([]enumerationStream, len(p.dirs))
-		for i, d := range p.dirs {
-			chs[i] = startEnumeration(ctx, d.dir, cutoff)
-		}
+	chs := make([]enumerationStream, len(p.dirs))
+	for i, d := range p.dirs {
+		chs[i] = startEnumeration(ctx, d.dir, cutoff, p.cache)
 	}
 
 	sem := make(chan struct{}, max(1, p.nworkers))
@@ -2266,7 +2194,6 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 	api *apiServer,
 	cache *hashCache,
 	dirs []struct{ dir, label string },
-	fileChs []enumerationStream,
 	source string,
 	nworkers int,
 	_ bool,
@@ -2378,8 +2305,7 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 		experimentTag: experimentTag, start: start, nworkers: nworkers, markMissing: markMissing,
 	}
 
-	// Initial pass: a full walk (pre-started enumeration channels) that also
-	// reconciles pools.
+	// Initial pass: a walk that also reconciles pools when one is due.
 	//
 	// Whether it reconciles is decided by WHEN reconcile last completed, not by
 	// the fact of restarting. It used to run unconditionally, so that a host
@@ -2411,7 +2337,7 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 		} else {
 			slog.Info("startup walk: incremental (reconcile still current)", "since", cutoff)
 		}
-		pass.run(ctx, fileChs, cutoff, reconcile)
+		pass.run(ctx, cutoff, reconcile)
 		if reconcile {
 			recordReconcileDone(ctx, db, initialStart)
 		}
@@ -2436,14 +2362,14 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 					lastStart = time.Now()
 					progress.walkDone.Store(false)
 					slog.Info("starting incremental ingest walk", "since", cutoff)
-					pass.run(ctx, nil, cutoff, false)
+					pass.run(ctx, cutoff, false)
 				case <-recon.C:
 					reconStart := time.Now()
 					lastStart = reconStart
 					progress.walkDone.Store(false)
 					slog.Info("starting full reconcile walk")
 					recordReconcileAttempt(ctx, db, reconStart)
-					pass.run(ctx, nil, time.Time{}, true)
+					pass.run(ctx, time.Time{}, true)
 					recordReconcileDone(ctx, db, reconStart)
 				case <-ctx.Done():
 					return
@@ -2659,7 +2585,7 @@ func (p *walkPass) runDir(ctx context.Context, target struct{ dir, label string 
 		storedPath := filepath.ToSlash(relativeSamplePath(filepath.Dir(target.dir), lp.path))
 		lp.label = target.label
 
-		hr, err := hashFile(ctx, lp.path, lp.label, lp.fileType, source, cache, progress)
+		hr, err := hashFile(ctx, lp, source, cache, progress)
 		if err != nil {
 			switch {
 			case errors.Is(err, errTooSmall):
@@ -3398,236 +3324,6 @@ func markerInfo(path string) (kind string, mtime *time.Time) {
 	return "", nil
 }
 
-// labeledPath is a file path with its classification label and the file type
-// reported by cleave. The file type flows into the Sample row so DB queries
-// can filter by type without waiting for analysis.
-type labeledPath struct {
-	path     string
-	label    string
-	fileType string
-}
-
-// pathLister enumerates recognized files under a directory and invokes emit
-// for each one as cleave produces it. emit returns false when the caller
-// wants to stop (typically because ctx.Done() fired on a blocked send), in
-// which case the lister returns early with a nil error. Tests override this
-// variable with a pure-Go walker that skips the real cleave binary.
-var pathLister = streamCleaveIterFiles
-
-// startEnumeration kicks off pathLister in a goroutine and streams results
-// into a channel so file enumeration can overlap with other startup work
-// (hash cache loading, DB migrations, etc.).
-// sidecarSuffix names forager's per-artifact provenance sidecars (mirrors
-// forager.SidecarSuffix; hopper sits below forager in the module graph and
-// cannot import it). The sidecars live next to samples but are metadata, not
-// samples, so enumeration skips them rather than ingesting one as a sample.
-const sidecarSuffix = ".forage.json"
-
-func isSidecarPath(path string) bool {
-	return strings.HasSuffix(path, sidecarSuffix)
-}
-
-// stagingDirName is the subdirectory cooperating writers (forager, hopper
-// uploads) use to assemble an artifact before atomically renaming the finished
-// file into the sample tree. cleave's iter-files walks into it (it only skips
-// .git), so enumeration must filter it here: a scratch file caught mid-write,
-// or in the window before its rename/cleanup, would otherwise be ingested as a
-// sample and leave a DB row pointing at a path that vanishes when the rename
-// runs. Keep in sync with forager's stagingSubdir.
-const stagingDirName = ".tmp"
-
-// legacyUnpkgScratchSuffix matches the pre-staging scratch name forager wrote
-// directly into the sample dir for unpkg-reconstructed tarballs. A forager that
-// predates the staging-dir change still produces these, so skip them by name
-// too until every forager is redeployed.
-const legacyUnpkgScratchSuffix = "-unpkg-tmp.tgz"
-
-// legacyPartialScratchPrefix matches the pre-staging vendor-fetch scratch name
-// forager used directly in the host directory. Keep this guard for stale files
-// left by an older forager or a crashed download; current forager stages these
-// under .tmp instead.
-const legacyPartialScratchPrefix = ".partial-"
-
-// movePartialPrefixes name unpublished destination files left by interrupted
-// cross-filesystem moves. Keep the old Draino prefix during the transition so
-// stale recovery residue is never ingested as a distinct sample.
-var movePartialPrefixes = []string{".hopper-move-", ".draino-"}
-
-// isStagingPath reports whether path is a transient artifact that enumeration
-// must not ingest: anything inside a stagingDirName component, or a known
-// writer's temporary file sitting beside real samples.
-func isStagingPath(path string) bool {
-	if strings.HasSuffix(path, legacyUnpkgScratchSuffix) {
-		return true
-	}
-	if strings.HasPrefix(filepath.Base(path), legacyPartialScratchPrefix) {
-		return true
-	}
-	for _, prefix := range movePartialPrefixes {
-		if strings.HasPrefix(filepath.Base(path), prefix) {
-			return true
-		}
-	}
-	// Match stagingDirName as a whole path component, not a substring, so a
-	// legitimately-named file like "foo.tmp.tgz" is not skipped.
-	return slices.Contains(strings.Split(path, string(filepath.Separator)), stagingDirName)
-}
-
-// enumerationStream carries both streamed paths and the authoritative completion
-// status. Closing the paths channel says only that no more records are coming;
-// callers must also receive a nil error from done before using the walk to infer
-// absence.
-type enumerationStream struct {
-	started time.Time // when the listing began: what it lists is as of then or later
-	paths   <-chan labeledPath
-	done    <-chan error
-}
-
-// startEnumeration streams files under dir. A non-zero newerThan makes the
-// enumeration incremental: only files modified at or after it are emitted.
-func startEnumeration(ctx context.Context, dir string, newerThan time.Time) enumerationStream {
-	started := time.Now()
-	ch := make(chan labeledPath, 4096)
-	done := make(chan error, 1)
-	go func() {
-		defer close(ch)
-		slog.Info("listing files", "dir", dir, "newer_than", newerThan)
-		err := pathLister(ctx, dir, newerThan, func(lp labeledPath) bool {
-			if isSidecarPath(lp.path) {
-				return true // provenance sidecar, not a sample; keep enumerating
-			}
-			if isDatasetMetadataPath(lp.path) {
-				return true // a dataset's registry document: provenance, not a sample
-			}
-			if isStagingPath(lp.path) {
-				return true // transient staging artifact; not a sample
-			}
-			select {
-			case ch <- lp:
-				return true
-			case <-ctx.Done():
-				return false
-			}
-		})
-		if ctx.Err() == nil {
-			setEnumerationHealth(dir, newerThan.IsZero(), err == nil)
-		}
-		if err != nil {
-			slog.Warn("list files failed", "dir", dir, "error", err)
-		}
-		done <- err
-		close(done)
-	}()
-	return enumerationStream{started: started, paths: ch, done: done}
-}
-
-// cleaveBinary is the path (or name, for $PATH lookup) of the cleave binary
-// used for file enumeration. Set by the load command's --cleave flag.
-var cleaveBinary = "cleave"
-
-// streamCleaveIterFiles invokes `cleave iter-files` against dir and streams
-// each decoded record to emit as cleave produces it. This lets the caller
-// forward entries into the hash pipeline without buffering a whole
-// directory's output first — the reason for the callback shape.
-//
-// Per-record decode errors stop the scan at the first bad record. A nonzero
-// cleave exit caused by context cancellation is surfaced as an error so
-// callers can unwind cleanly. A nonzero exit for any other reason degrades
-// gracefully: whatever records were already emitted stay emitted, and a
-// warn log captures the tail of cleave's stderr for diagnosis.
-//
-// Cleave's stderr is captured to a buffer and only shown on failure so the
-// startup banner doesn't clutter every successful run.
-func streamCleaveIterFiles(ctx context.Context, dir string, newerThan time.Time, emit func(labeledPath) bool) error {
-	// Cleave uses its own directory-scan ceiling; hopper enforces its
-	// configured limit when hashing each emitted file. --json is spelled out:
-	// under any other format cleave opens stdout with its version banner,
-	// which ends the decode below before the first record.
-	args := []string{"iter-files", "--json", dir}
-	// Incremental walk: let cleave skip files older than the cutoff by their
-	// mtime, before it reads each file's magic bytes (the costly step on a cold
-	// cache). --newer-than takes Unix seconds; requires a cleave that supports
-	// the flag (deploy cleave before hopper starts passing it).
-	if !newerThan.IsZero() {
-		args = append(args, "--newer-than", strconv.FormatInt(newerThan.Unix(), 10))
-	}
-
-	start := time.Now()
-	cmd := exec.CommandContext(ctx, cleaveBinary, args...)
-	// Context cancellation stops a walker only while there is a parent alive to
-	// do the cancelling. Ask the kernel to finish the job when there is not.
-	dieWithParent(cmd)
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("cleave iter-files stdout pipe: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("cleave iter-files start: %w", err)
-	}
-	// Walk helpers count against the workers' memory budget, not the
-	// master's protected floor (see workercgroup.go).
-	moveToWorkerCgroup(cmd.Process.Pid)
-	slog.Info("cleave iter-files started", "dir", dir, "pid", cmd.Process.Pid)
-
-	var emitted int
-	var stopped bool
-	var decodeErr error
-	dec := json.NewDecoder(stdout)
-	for dec.More() {
-		var rec struct {
-			Path     string `json:"path"`
-			FileType string `json:"type"`
-			Sz       int64  `json:"sz"`
-		}
-		if err := dec.Decode(&rec); err != nil {
-			slog.Warn("cleave iter-files decode", "dir", dir, "error", err)
-			decodeErr = fmt.Errorf("decode output: %w", err)
-			break
-		}
-		if !emit(labeledPath{path: rec.Path, fileType: rec.FileType}) {
-			stopped = true
-			break
-		}
-		emitted++
-	}
-	// If the caller asked us to stop, drain stdout so cmd.Wait doesn't
-	// block on a full pipe; the CommandContext will kill cleave when the
-	// parent context fires, so any read error here is expected.
-	if stopped {
-		_, _ = io.Copy(io.Discard, stdout) //nolint:errcheck // drained for shutdown, error expected
-	}
-
-	waitErr := cmd.Wait()
-	if waitErr != nil {
-		// Context cancellation is an orderly shutdown, not a cleave crash.
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("cleave iter-files: %w", ctxErr)
-		}
-		stderrTail := tailBytes(stderrBuf.Bytes(), 2048)
-		slog.Warn("cleave iter-files exited with error",
-			"dir", dir, "error", waitErr, "emitted", emitted, "stderr", stderrTail)
-		return errors.Join(decodeErr,
-			fmt.Errorf("cleave iter-files: %w (emitted=%d, stderr: %s)", waitErr, emitted, stderrTail))
-	}
-	if decodeErr != nil {
-		return fmt.Errorf("cleave iter-files: %w", decodeErr)
-	}
-	slog.Info("cleave iter-files complete",
-		"dir", dir, "files", emitted, "elapsed", time.Since(start).Round(time.Millisecond))
-	return nil
-}
-
-// tailBytes returns the last n bytes of b as a string, or all of b if
-// shorter. Used to truncate captured subprocess stderr for log lines.
-func tailBytes(b []byte, n int) string {
-	if len(b) <= n {
-		return string(b)
-	}
-	return string(b[len(b)-n:])
-}
-
 // hashResult bundles a sample with cache metadata so the pipeline can skip
 // DB inserts for files that are both cache hits and already inserted.
 type hashResult struct {
@@ -3636,17 +3332,19 @@ type hashResult struct {
 	inserted bool // true if the hash cache says this SHA256 is already in the DB
 }
 
-// hashFile stats path, enforces size limits, consults the hash cache, and
-// returns a Sample stamped with the cleave-classified file type. The file is
-// only opened for reading on a cache miss. Pass "" for fileType in contexts
-// that don't yet know it (tests, ad-hoc callers). Pass nil for progress when
-// no cache-hit metric is being collected.
-func hashFile(ctx context.Context, path, label, fileType, source string, cache *hashCache, progress *loadProgress) (hashResult, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return hashResult{}, err
+// hashFile enforces size limits and returns lp as a Sample, reading the file
+// only when its digest is not already known: from the walk, which carries the
+// hash cache's answer in lp, or failing that from the cache itself. A zero lp.info
+// makes it stat the path. Pass nil for progress when no cache-hit metric is
+// being collected.
+func hashFile(ctx context.Context, lp labeledPath, source string, cache *hashCache, progress *loadProgress) (hashResult, error) {
+	info := lp.info
+	if info == nil {
+		var err error
+		if info, err = os.Stat(lp.path); err != nil {
+			return hashResult{}, err
+		}
 	}
-
 	if info.Size() < minFileSize {
 		return hashResult{}, errTooSmall
 	}
@@ -3655,74 +3353,48 @@ func hashFile(ctx context.Context, path, label, fileType, source string, cache *
 	}
 
 	dev, inode := fileStat(info)
-
 	ck := cacheKey{dev: dev, inode: inode, size: info.Size(), mtime: info.ModTime().UnixNano()}
-
-	// Check hash cache before reading file contents.
-	if cache != nil {
-		if cached, ins, ok := cache.lookup(ctx, dev, inode, info.Size(), info.ModTime()); ok {
-			if progress != nil {
-				progress.cacheHits.Add(1)
-			}
-			modTime := info.ModTime()
-			s := &hopper.Sample{
-				SHA256:      cached,
-				Source:      source,
-				Filename:    filepath.Base(path),
-				FileType:    fileType,
-				Label:       label,
-				LabelSource: source,
-				SizeBytes:   info.Size(),
-				Path:        path,
-				Mtime:       &modTime,
-			}
-			prov := extractPathProvenance(path, label)
-			fillSampleProvenance(s, prov, filepath.Base(path))
-			attachSidecarProvenance(s, path)
-			attachDatasetMetadata(s, path)
-			return hashResult{
-				cacheKey: ck,
-				sample:   s,
-				inserted: ins,
-			}, nil
+	digest, inserted := lp.sha256, lp.inserted
+	if digest == "" && cache != nil {
+		digest, inserted, _ = cache.lookup(ctx, dev, inode, info.Size(), info.ModTime())
+	}
+	if digest != "" {
+		if progress != nil {
+			progress.cacheHits.Add(1)
 		}
-	}
-
-	// Cache miss — open and read the file to compute SHA256.
-	f, err := os.Open(path)
-	if err != nil {
-		return hashResult{}, err
-	}
-	defer f.Close() //nolint:errcheck // read-only file
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return hashResult{}, err
-	}
-
-	digest := hex.EncodeToString(h.Sum(nil))
-
-	if cache != nil {
-		cache.store(ctx, dev, inode, info.Size(), info.ModTime(), digest)
+	} else {
+		f, err := os.Open(lp.path)
+		if err != nil {
+			return hashResult{}, err
+		}
+		defer f.Close() //nolint:errcheck // read-only file
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return hashResult{}, err
+		}
+		digest = hex.EncodeToString(h.Sum(nil))
+		if cache != nil {
+			cache.store(ctx, dev, inode, info.Size(), info.ModTime(), digest)
+		}
 	}
 
 	mtime := info.ModTime()
 	s := &hopper.Sample{
 		SHA256:      digest,
 		Source:      source,
-		Filename:    filepath.Base(path),
-		FileType:    fileType,
-		Label:       label,
+		Filename:    filepath.Base(lp.path),
+		FileType:    lp.fileType,
+		Label:       lp.label,
 		LabelSource: source,
 		SizeBytes:   info.Size(),
-		Path:        path,
+		Path:        lp.path,
 		Mtime:       &mtime,
 	}
-	prov := extractPathProvenance(path, label)
-	fillSampleProvenance(s, prov, filepath.Base(path))
-	attachSidecarProvenance(s, path)
-	attachDatasetMetadata(s, path)
-	return hashResult{cacheKey: ck, sample: s}, nil
+	prov := extractPathProvenance(lp.path, lp.label)
+	fillSampleProvenance(s, prov, filepath.Base(lp.path))
+	attachSidecarProvenance(s, lp.path)
+	attachDatasetMetadata(s, lp.path)
+	return hashResult{cacheKey: ck, sample: s, inserted: inserted}, nil
 }
 
 // attachSidecarProvenance loads the forager provenance sidecar next to an

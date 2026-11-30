@@ -20,8 +20,8 @@ API_ADDR="${API_ADDR:-0.0.0.0:8081}"
 # to restrict it to an SSH forward.
 DASH_ADDR="${DASH_ADDR:-0.0.0.0:8082}"
 TOKEN_SRC="${TOKEN_SRC-${HOME}/.tok/hopper}"
-# The rule-feed token. Hopper's cleave calls and its local postdoc worker run on
-# the zero-day feed, which needs it; installed as the service user's saved login.
+# The rule-feed token. Hopper's local postdoc worker runs on the zero-day feed,
+# which needs it; installed as the service user's saved login.
 RULES_TOKEN_SRC="${RULES_TOKEN_SRC:-${HOME}/.tok/rules}"
 LLM="${LLM:-http://10.9.8.149:8000/v1}"
 # The third-party scanners the local postdoc runs (clamav,malcontent,guarddog,
@@ -30,7 +30,6 @@ LLM="${LLM:-http://10.9.8.149:8000/v1}"
 # installs it.
 SCANNERS="${SCANNERS:-none}"
 POSTDOC_DIR="${POSTDOC_DIR:-../postdoc}"
-CLEAVE_DIR="${CLEAVE_DIR:-../cleave}"
 SAMPLES_GROUP="${SAMPLES_GROUP:-samples}"
 PULL_DISABLE="${PULL_DISABLE:-0}"
 # The FreeBSD master holds the whole corpus — every pool the Linux host used to
@@ -49,7 +48,6 @@ CF_TUNNEL_TOKEN_FILE="${CF_TUNNEL_TOKEN_FILE:-/usr/local/etc/hopper/cloudflared-
 
 SERVICE_USER=hopper
 HOPPER_BIN=/usr/local/bin/hopper
-CLEAVE_BIN=/usr/local/bin/cleave
 POSTDOC_BIN=/usr/local/bin/postdoc
 POSTDOC_LAUNCHER=/usr/local/sbin/hopper-postdoc
 HOPPER_RCD=/usr/local/etc/rc.d/hopper
@@ -79,7 +77,6 @@ log() {
 [ -d "$DATA_DIR" ] || die "DATA_DIR does not exist: $DATA_DIR"
 [ -f Makefile ] || die "run from the Hopper repository root"
 [ -d "$POSTDOC_DIR" ] || die "postdoc source not found at $POSTDOC_DIR"
-[ -d "$CLEAVE_DIR" ] || die "cleave source not found at $CLEAVE_DIR"
 
 if command -v doas >/dev/null 2>&1; then
 	SUDO=doas
@@ -123,14 +120,9 @@ update_source() {
 
 log "Updating sibling sources"
 update_source postdoc "$POSTDOC_DIR"
-update_source cleave "$CLEAVE_DIR"
 
 log "Building Hopper"
 gmake build
-
-log "Building cleave"
-gmake -C "$CLEAVE_DIR" release >/dev/null
-[ -x "$CLEAVE_DIR/out/cleave" ] || die "cleave build did not produce $CLEAVE_DIR/out/cleave"
 
 log "Building postdoc"
 gmake -C "$POSTDOC_DIR" release >/dev/null
@@ -216,13 +208,7 @@ install_if_changed() {
 	service_changed=1
 }
 
-# cleave is spawned per analysis rather than held open, so a new one is picked
-# up without a restart -- but hopper is what decides when to spawn it, and the
-# two are built from the same rollout. Counted as a change: the conservative
-# answer costs one restart that may not have been needed, and the other way
-# round leaves a fleet talking to the wrong analyzer.
 install_if_changed ./hopper "$HOPPER_BIN" "Hopper binary"
-install_if_changed "$CLEAVE_DIR/out/cleave" "$CLEAVE_BIN" "cleave binary"
 install_if_changed "$POSTDOC_DIR/target/release/postdoc" "$POSTDOC_BIN" "postdoc binary"
 install_if_changed scripts/master/postdoc-cpuset.sh "$POSTDOC_LAUNCHER" "Postdoc launcher"
 
@@ -243,7 +229,7 @@ fi
 
 # --- Rules token ---------------------------------------------------------------
 #
-# The zero-day feed needs a token. cleave and postdoc both read the saved login
+# The zero-day feed needs a token. postdoc reads the saved login
 # <config>/atomdrift/isotope13-api.json, so it never reaches argv or the
 # environment. Rendered by awk straight from the file, never through a shell
 # variable; a token outside the plain-token alphabet is refused rather than
@@ -266,10 +252,6 @@ if [ -s "$RULES_TOKEN_SRC" ]; then
 fi
 $SUDO test -s "$RULES_DST" \
 	|| die "the zero-day feed needs a token in $RULES_TOKEN_SRC"
-
-log "Refreshing cleave rules (zero-day feed)"
-$SUDO su -l "$SERVICE_USER" -c "env CLEAVE_FEED=zero-day $CLEAVE_BIN update-rules" \
-	|| die "cleave update-rules failed"
 
 # The serving command applies required schema migrations before readiness and
 # builds optional indexes in the background. Running the one-shot `init` here
@@ -371,17 +353,18 @@ command="/usr/sbin/daemon"
 # renames the file while daemon keeps writing to the now-unlinked inode: the
 # rotated copies look correct, the disk never frees, and the log grows without
 # bound (this is how hopper.log reached 4.7G).
-command_args="-c -f -r -H -R 10 -P \${pidfile} -o \${hopper_logfile} -u hopper /usr/bin/env HOME=/home/hopper DATABASE_URL=\${hopper_db} POSTDOC_SCANNERS=$SCANNERS HOPPER_POSTDOC_CPUS=\${hopper_postdoc_cpus} $HOPPER_BIN load --data \${hopper_data} --db \${hopper_db} --source \${hopper_source} --api-addr \${hopper_api_bind} --dashboard-addr \${hopper_bind}$token_arg --postdoc $POSTDOC_LAUNCHER$llm_arg --cleave $CLEAVE_BIN\${mount_args}$dataset_arg \${hopper_result_slots:+--result-slots=\$hopper_result_slots} \${hopper_store_max_conns:+--store-max-conns=\$hopper_store_max_conns} \${hopper_max_memory_gb:+--max-memory-gb=\$hopper_max_memory_gb}"
+command_args="-c -f -r -H -R 10 -P \${pidfile} -o \${hopper_logfile} -u hopper /usr/bin/env HOME=/home/hopper DATABASE_URL=\${hopper_db} POSTDOC_SCANNERS=$SCANNERS HOPPER_POSTDOC_CPUS=\${hopper_postdoc_cpus} $HOPPER_BIN load --data \${hopper_data} --db \${hopper_db} --source \${hopper_source} --api-addr \${hopper_api_bind} --dashboard-addr \${hopper_bind}$token_arg --postdoc $POSTDOC_LAUNCHER$llm_arg\${mount_args}$dataset_arg \${hopper_result_slots:+--result-slots=\$hopper_result_slots} \${hopper_store_max_conns:+--store-max-conns=\$hopper_store_max_conns} \${hopper_max_memory_gb:+--max-memory-gb=\$hopper_max_memory_gb}"
 
 run_rc_command "\$1"
 EOF
 
-# Log rotation. hopper logs a line per worker result and per non-fatal analysis
-# error, so an unrotated log is a steady disk leak on the same pool the samples
-# live on. Size-based rather than time-based: the volume tracks ingest activity,
-# not the clock. Signal 1 (SIGHUP) goes to the daemon(8) supervisor named by the
-# pidfile, which reopens the file because of -H above. zstd (Y) keeps the
-# compression cheap on a box whose CPU is already contended.
+# Log rotation. This file is hopper's only log: notices (startups, shutdowns)
+# and worse, which is a few hundred megabytes a week. Rotated at midnight and
+# kept four days, because nobody reads it further back than that; the 1G cap
+# rotates early only on a day something floods it, trading retention for disk
+# when the two conflict. Signal 1 (SIGHUP) goes to the daemon(8) supervisor
+# named by the pidfile, which reopens the file because of -H above. zstd (Y)
+# keeps the compression cheap on a box whose CPU is already contended.
 #
 # Pinned to the default /var/log/hopper.log: an operator who overrides
 # hopper_logfile in rc.conf must move this drop-in to match.
@@ -389,7 +372,7 @@ NEWSYSLOG_TMP=$(mktemp -t hopper.newsyslog.XXXXXX)
 cat >"$NEWSYSLOG_TMP" <<EOF
 # Installed by hopper scripts/master/freebsd.sh -- do not edit by hand.
 # logfilename       [owner:group]  mode count size(KB) when flags [/pid_file]        [sig_num]
-/var/log/hopper.log root:wheel     600  10    512000   *    YC   /var/run/hopper.pid 1
+/var/log/hopper.log root:wheel     600  4     1G       @T00 YC   /var/run/hopper.pid 1
 EOF
 $SUDO install -d -m 0755 -o root -g wheel /usr/local/etc/newsyslog.conf.d
 if ! $SUDO cmp -s "$NEWSYSLOG_TMP" /usr/local/etc/newsyslog.conf.d/hopper.conf 2>/dev/null; then
@@ -429,60 +412,18 @@ if [ -f /usr/local/etc/rc.d/postdoc_worker ]; then
 	$SUDO sysrc -x postdoc_worker_enable >/dev/null 2>&1 || true
 fi
 
-# Walkers left behind by the process we are about to replace.
-#
-# `cleave iter-files` enumerates the whole sample tree. Hopper starts it, but
-# the supervisor does not own it: an abrupt stop leaves it running, reading the
-# sample pool for a pass nobody will ever collect, and each restart leaves
-# another set behind. Measured 2026-08-24: thirty-six of them from nineteen
-# previous incarnations, the oldest eleven hours old, between them holding the
-# disks that result ingestion, corpus lookups and logical replication all read
-# from. Hopper now asks the kernel to kill them with it, but that only covers
-# incarnations started by a build that has it.
-#
-# Reaped between stop and start, deliberately. Before the stop, every walker
-# still has a live parent reading it: killing one there is indistinguishable
-# from a cleave crash, so hopper records the enumeration as failed and pages
-# (HopperEnumerationFailed, 2026-11-28). After the start, a walker may belong to
-# the replacement. Between the two, every walker is an orphan.
-reap_walkers() {
-	pattern='cleave.*iter-files'
-	# Asked once and counted from that answer: a second pgrep can disagree with
-	# the first, and under `set -e` a walker that exits between the two would
-	# abort the deploy over its own good news.
-	pids=$($SUDO pgrep -u "$SERVICE_USER" -f "$pattern" || true)
-	[ -n "$pids" ] || return 0
-	n=$(printf '%s\n' "$pids" | wc -l | tr -d ' ')
-	log "Stopping $n corpus walker(s) left by the previous run"
-	$SUDO pkill -TERM -u "$SERVICE_USER" -f "$pattern" 2>/dev/null || true
-	i=0
-	while [ "$i" -lt 10 ]; do
-		$SUDO pgrep -u "$SERVICE_USER" -f "$pattern" >/dev/null 2>&1 || return 0
-		sleep 1
-		i=$((i + 1))
-	done
-	# A walker blocked in a disk read does not act on SIGTERM promptly, and
-	# giving those disks back is the entire point of reaping it.
-	log "Walkers still present after SIGTERM; sending SIGKILL"
-	$SUDO pkill -KILL -u "$SERVICE_USER" -f "$pattern" 2>/dev/null || true
-}
-
 if $SUDO service hopper status >/dev/null 2>&1; then
 	if [ "$service_changed" -eq 0 ]; then
 		log "No changes; leaving service running"
 	else
 		log "Stopping Hopper"
 		$SUDO service hopper stop
-		reap_walkers
 		log "Starting Hopper"
 		$SUDO service hopper start
 	fi
 else
 	# Down is its own reason to act: "nothing new to install" never leaves the
-	# queue stopped. Nothing is supervising the walkers either, so anything
-	# still walking is orphaned by definition -- a stopped service cannot be
-	# the parent of a running walk.
-	reap_walkers
+	# queue stopped.
 	log "Starting Hopper"
 	$SUDO service hopper start
 fi

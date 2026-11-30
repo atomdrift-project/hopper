@@ -512,6 +512,7 @@ func TestRulingFromStore(t *testing.T) {
 // moved from good/ to bad/ on disk follows its pool, and a deleted file loses
 // its path.
 func TestWalkReconcilesStore(t *testing.T) {
+	useTestClassifier(t)
 	api, st, _ := verdictAPI(t)
 	ctx := t.Context()
 	root := t.TempDir()
@@ -532,7 +533,7 @@ func TestWalkReconcilesStore(t *testing.T) {
 		db: api.db, results: st, progress: &loadProgress{}, source: "walk", nworkers: 2, markMissing: true,
 		dirs: []struct{ dir, label string }{{filepath.Join(root, "good"), "good"}, {filepath.Join(root, "bad"), "bad"}},
 	}
-	pass.run(ctx, nil, time.Time{}, true)
+	pass.run(ctx, time.Time{}, true)
 	for sha, want := range map[string]string{hexSum(a): "good good/a.bin", hexSum(b): "bad bad/b.bin"} {
 		l, err := st.LabelOf(ctx, digestOf(sha))
 		if err != nil || len(l.Paths) != 1 || l.Label+" "+l.Paths[0] != want {
@@ -546,7 +547,7 @@ func TestWalkReconcilesStore(t *testing.T) {
 	if err := os.Remove(filepath.Join(root, "bad", "b.bin")); err != nil {
 		t.Fatal(err)
 	}
-	pass.run(ctx, nil, time.Time{}, true)
+	pass.run(ctx, time.Time{}, true)
 	if l, err := st.LabelOf(ctx, digestOf(hexSum(a))); err != nil || l.Label != "bad" || l.LabelSource != "" ||
 		!slices.Equal(l.Paths, []string{"bad/a.bin"}) {
 		t.Errorf("moved file: %+v, %v; want bad, no longer a conflict, at bad/a.bin alone", l, err)

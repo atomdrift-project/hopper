@@ -32,9 +32,8 @@ import (
 // reports back. A restart with one more file in the root files and scans
 // that file, and only that one.
 //
-// It needs a disposable Postgres (HOPPER_TEST_PG_DSN), a postdoc binary and a
-// cleave binary (HOPPER_TEST_POSTDOC_BIN and HOPPER_TEST_CLEAVE_BIN, or on
-// PATH). Without them it skips, unless HOPPER_TEST_INTEGRATION=require, which
+// It needs a disposable Postgres (HOPPER_TEST_PG_DSN) and a postdoc binary
+// (HOPPER_TEST_POSTDOC_BIN, or on PATH). Without them it skips, unless HOPPER_TEST_INTEGRATION=require, which
 // `make test` sets: there a missing dependency fails the run.
 func TestLoadIngestsAndServesWorker(t *testing.T) {
 	need := func(what string) {
@@ -51,18 +50,14 @@ func TestLoadIngestsAndServesWorker(t *testing.T) {
 	if strings.Contains(dsn, "hopper-db") {
 		t.Fatal("HOPPER_TEST_PG_DSN names the production host; this test writes data")
 	}
-	tool := func(env, name string) string {
-		t.Helper()
-		if p := os.Getenv(env); p != "" {
-			return p
-		}
-		p, err := exec.LookPath(name)
+	postdoc := os.Getenv("HOPPER_TEST_POSTDOC_BIN")
+	if postdoc == "" {
+		p, err := exec.LookPath("postdoc")
 		if err != nil {
-			need(name + " (" + env + " or PATH)")
+			need("postdoc (HOPPER_TEST_POSTDOC_BIN or PATH)")
 		}
-		return p
+		postdoc = p
 	}
-	postdoc, cleave := tool("HOPPER_TEST_POSTDOC_BIN", "postdoc"), tool("HOPPER_TEST_CLEAVE_BIN", "cleave")
 
 	ctx := t.Context()
 	tmp := t.TempDir()
@@ -129,8 +124,8 @@ func TestLoadIngestsAndServesWorker(t *testing.T) {
 		args: []string{
 			"load",
 			"--db", dsn + sep + "search_path=" + legacy, "--store", verdict, "--data", data,
-			"--postdoc", postdoc, "--cleave", cleave, "--workers", "2", "--max-memory-gb", "4",
-			"--postdoc-llm", "", "--api-addr", api, "--dashboard-addr", "", "--pprof-addr", "", "--local", "--no-cache", "--no-cleave-validate",
+			"--postdoc", postdoc, "--workers", "2", "--max-memory-gb", "4",
+			"--postdoc-llm", "", "--api-addr", api, "--dashboard-addr", "", "--pprof-addr", "", "--local", "--no-cache",
 			// Offline: the open feed needs no login, and the worker analyzes
 			// with the installed bundles instead of fetching.
 			"--rules-feed", "oss", "--no-rules-update",
@@ -174,10 +169,8 @@ func TestLoadIngestsAndServesWorker(t *testing.T) {
 	h.stop()
 }
 
-// startupLimit is how long a start may take to scan everything. The test
-// skips hopper's preflight (`cleave validate` over the whole rule set, which
-// takes minutes), so what is left is the walk, the worker's start and six
-// small scans.
+// startupLimit is how long a start may take to scan everything: the walk, the
+// worker's start and six small scans.
 const startupLimit = 5 * time.Minute
 
 // loadProcess is one `hopper load`, started and stopped as a deploy does.

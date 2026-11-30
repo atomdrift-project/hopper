@@ -29,8 +29,8 @@ collectors ──► hopper ──► postdoc workers
 ## Requirements
 
 - Go 1.25.4 or newer and CGO to build hopper
-- `cleave` to enumerate recognized files during ingestion
-- `postdoc` for the default local analysis worker
+- `postdoc` to classify files new to ingestion and for the default local
+  analysis worker
 - PostgreSQL 17 or newer for production; several corpus operations use
   `JSON_TABLE`
 
@@ -156,7 +156,7 @@ make deploy \
   POSTDOC_DIR=../postdoc
 ```
 
-The deploy also builds and installs `cleave` and postdoc, runs Hopper migrations,
+The deploy also builds and installs postdoc, runs Hopper migrations,
 and configures `hopper` to listen on port 8081. The worker is supervised
 independently, so a worker crash or memory failure does not stop the Hopper API.
 

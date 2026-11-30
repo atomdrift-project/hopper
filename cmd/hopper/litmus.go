@@ -507,9 +507,9 @@ func (s *litmusServer) startLocked(ctx context.Context) error {
 	// whole tree (rizin/yara children spawned by the worker) at once. Killing
 	// only the parent leaves orphaned descendants behind.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// Soft trait validation for the worker's own startup gate (see
-	// preflightCleaveValidate): reject a bundle only for load/detection flaws,
-	// not authoring hygiene. Ignored by litmus builds predating soft support.
+	// Soft trait validation for the worker's own startup gate: reject a bundle
+	// only for load/detection flaws, not authoring hygiene. Ignored by worker
+	// builds predating soft support.
 	// SCAN_FEED rather than --feed: postdoc's --feed is a global flag, and the
 	// variable reaches it regardless of argv position.
 	cmd.Env = append(os.Environ(), "TMPDIR="+tmpDir, "CLEAVE_VALIDATE_SOFT=1", "SCAN_FEED="+s.feed)
@@ -903,112 +903,18 @@ func extractCanonicalSHA(sha256 string, raw json.RawMessage) string {
 	return hopper.ParseCleaveResult(sha256, raw).CanonicalSHA
 }
 
-const updateErrorDelay = 30 * time.Second
-
-// defaultRulesFeed is the rule feed hopper's cleave calls and its local postdoc
-// worker run on unless --rules-feed says otherwise: the zero-day feed the fleet
-// analyzes with. Named explicitly, never
-// left to cleave's `auto`, which on a host without a rules login quietly falls
-// back to the oss feed — up to 8 days behind — and then validates a bundle
-// older than the cleave binary judging it. A named feed is insisted on, so a
+// defaultRulesFeed is the rule feed hopper's local postdoc worker runs on
+// unless --rules-feed says otherwise: the zero-day feed the fleet analyzes
+// with. Named explicitly, never left to `auto`, which on a host without a rules
+// login quietly falls back to the oss feed — up to 8 days behind. A named feed is insisted on, so a
 // missing or refused token fails loudly instead. The token itself is the
 // service user's saved login (<config>/atomdrift/isotope13-api.json), which
 // the deploy installs from ~/.tok/rules.
 const defaultRulesFeed = "zero-day"
 
 // rulesFeeds are the feeds --rules-feed accepts. `auto` is left out for the
-// reason above, and because the traits directory it resolves to is unknowable
-// from here.
+// reason above.
 var rulesFeeds = []string{"zero-day", "supporter", "oss"}
-
-// updateRulesTimeout bounds a single `update-rules` run. The subcommand fetches
-// over the network, and binding it only to the process-lifetime context would
-// let one stalled fetch hang forever — wedging both the startup stage and
-// superviseLocalWorker's retry loop, which could then never re-validate. Sized
-// to match preflightCleaveValidate's gate so a cold bundle fetch still fits.
-const updateRulesTimeout = 5 * time.Minute
-
-// refreshToolRules runs `<bin> update-rules` to pull the latest trait/rule and
-// model bundles for one tool; tool names it in logs ("litmus", "cleave").
-//
-// This is the only thing that advances a tool's bundles: both tools resolve
-// them from a data directory that is bootstrap-installed once and then reused
-// as-is forever, so a bundle left stale there is never repaired on its own. The
-// binaries themselves are rebuilt separately (Start's updateSiblingTool).
-//
-// Failure is non-fatal — we log it, pause briefly so a concurrent rebuild or
-// fetch can settle, and leave the retry to the caller.
-func refreshToolRules(ctx context.Context, tool, bin, feed string) {
-	if bin == "" {
-		slog.Warn("skipping update-rules: no binary configured", "tool", tool)
-		return
-	}
-
-	// Bound the command, but pause on the parent context: when the command
-	// itself times out its context is already done, and the pause still has to
-	// hold off the caller's next attempt.
-	cmdCtx, cancel := context.WithTimeout(ctx, updateRulesTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(cmdCtx, bin, "update-rules")
-	cmd.Env = append(os.Environ(), "CLEAVE_FEED="+feed)
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		slog.Info("update-rules succeeded", "tool", tool, "bin", bin, "output", lastLines(out, 5))
-		return
-	}
-
-	attrs := []any{"tool", tool, "error", err, "output", lastLines(out, 30)}
-	if cmdCtx.Err() != nil && ctx.Err() == nil {
-		attrs = append(attrs, "timeout", updateRulesTimeout)
-	}
-	attrs = append(attrs, commandDiagnostics(cmd)...)
-	slog.Warn("update-rules failed (non-fatal)", attrs...)
-	slog.Info("pausing after update-rules error", "tool", tool, "delay", updateErrorDelay)
-	select {
-	case <-time.After(updateErrorDelay):
-	case <-ctx.Done():
-	}
-}
-
-// preflightCleaveValidate runs `cleave validate` synchronously so we discover
-// broken traits once, here. Litmus' own model-benign validation is intentionally
-// not a Hopper startup gate: host-local benign corpora can vary by distro.
-func preflightCleaveValidate(ctx context.Context, bin, feed string) (detail string, err error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "validate")
-	// Soft validation: reject a trait bundle only for flaws that break loading
-	// or lose detections, never for authoring hygiene (taxonomy, size, dedup,
-	// style, precision). Sent as an env toggle rather than a `--soft` flag so a
-	// cleave predating soft support ignores it and validates as before, instead
-	// of hard-failing the gate on an unknown flag.
-	cmd.Env = append(os.Environ(), "CLEAVE_VALIDATE_SOFT=1", "CLEAVE_FEED="+feed)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		attrs := []any{
-			"error", err,
-			"output", lastLines(out, 30),
-		}
-		attrs = append(attrs, commandDiagnostics(cmd)...)
-		slog.Error("cleave validate failed; local postdoc worker startup deferred",
-			attrs...)
-		return lastLines(out, 3), fmt.Errorf("%w: %s", err, lastReasonLine(out))
-	}
-	slog.Info("cleave validate passed", "bin", bin, "output", sanitizeLogString(strings.TrimSpace(string(out))))
-	return "", nil
-}
-
-// lastReasonLine extracts the most informative single line from a tool's output
-// — the trailing non-empty line, e.g. cleave's "Error: Traits not found ..." —
-// for use as a one-line status reason. Sanitized for logs and HTML.
-func lastReasonLine(out []byte) string {
-	s := strings.TrimSpace(string(out))
-	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
-		s = strings.TrimSpace(s[i+1:])
-	}
-	return sanitizeLogString(s)
-}
 
 // lastNLines returns the trailing n lines of s, sanitized — used for the
 // dashboard banner's failure detail.
@@ -1025,39 +931,16 @@ func lastNLines(s string, n int) string {
 }
 
 // superviseLocalWorker keeps the in-process postdoc worker running for the
-// life of ctx and never gives up. It loops: validate cleave traits (retrying —
-// a fresh fetch may still be landing, or may have failed, in which case it
-// re-pulls cleave's traits) unless validate is false, then start the worker
-// and hand off to Monitor,
-// which restarts it on every crash. Every failure is logged and published to the
-// dashboard banner via setHealth; the worker is never permanently disabled and
-// never blocks ingestion — remote workers keep analyzing regardless.
-func superviseLocalWorker(ctx context.Context, litmus *litmusServer, cleaveBin string, validate bool) {
-	preflight := preflightCleaveValidate
-	if !validate {
-		slog.Warn("starting the local postdoc worker without cleave validate (--no-cleave-validate)")
-		preflight = func(context.Context, string, string) (string, error) { return "", nil }
-	}
+// life of ctx and never gives up. It loops: start the worker and hand off to
+// Monitor, which restarts it on every crash. Every failure is logged and
+// published to the dashboard banner via setHealth; the worker is never
+// permanently disabled and never blocks ingestion — remote workers keep
+// analyzing regardless.
+//
+// Hopper does not validate rule bundles itself: pulsar validates them before
+// publishing, and the worker runs its own startup gate on what it fetches.
+func superviseLocalWorker(ctx context.Context, litmus *litmusServer) {
 	for attempt := 1; ctx.Err() == nil; attempt++ {
-		if detail, err := preflight(ctx, cleaveBin, litmus.feed); err != nil {
-			delay := workerRetryDelay(attempt)
-			litmus.setHealth(false, "cleave validate failed: "+err.Error(), detail)
-			slog.Error("local postdoc worker not started: cleave validate failed; retrying",
-				"error", err, "cleave_bin", cleaveBin, "attempt", attempt, "retry_in", delay)
-			// Re-pull cleave's traits — the bundle that just failed to validate.
-			// It must be cleave's own, not litmus': cleave resolves traits from a
-			// data dir it populates once and then never refreshes, so stale traits
-			// there are repaired only by this call. Refreshing any other tool here
-			// would leave the failure untouched and retry forever. Under
-			// --no-rules-update the installed bundle is all there is.
-			if !litmus.noUpdate {
-				refreshToolRules(ctx, "cleave", cleaveBin, litmus.feed)
-			}
-			if !sleepCtx(ctx, delay) {
-				return
-			}
-			continue
-		}
 		if err := litmus.Start(ctx); err != nil {
 			delay := workerRetryDelay(attempt)
 			litmus.setHealth(false, "failed to start: "+err.Error(), litmus.workerLogTail(3))
@@ -1071,9 +954,13 @@ func superviseLocalWorker(ctx context.Context, litmus *litmusServer, cleaveBin s
 		// Started. Monitor publishes crash health itself and restarts the worker
 		// on every crash; it returns only when ctx is cancelled or Stop is called.
 		if err := litmus.Monitor(ctx); err != nil && ctx.Err() == nil {
+			delay := workerRetryDelay(attempt)
 			litmus.setHealth(false, "monitor exited: "+err.Error(), "")
-			slog.Error("local postdoc worker monitor exited unexpectedly; re-validating",
-				"error", err)
+			slog.Error("local postdoc worker monitor exited unexpectedly; restarting",
+				"error", err, "attempt", attempt, "retry_in", delay)
+			if !sleepCtx(ctx, delay) {
+				return
+			}
 			continue
 		}
 		return
@@ -1097,172 +984,6 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-ctx.Done():
 		return false
 	}
-}
-
-func commandDiagnostics(cmd *exec.Cmd) []any {
-	wd := cmd.Dir
-	if wd == "" {
-		if cwd, err := os.Getwd(); err == nil {
-			wd = cwd
-		}
-	}
-	resolved := cmd.Path
-	if lp, err := exec.LookPath(cmd.Path); err == nil {
-		resolved = lp
-	}
-	unsetKeys := []string{
-		"CLEAVE_TRAITS_DIR",
-		"SCAN_MODELS_DIR",
-		"XDG_CONFIG_HOME",
-		"XDG_DATA_HOME",
-	}
-	setKeys := []string{
-		"HOME",
-		"XDG_CACHE_HOME",
-		"PATH",
-		"CLEAVE_FEED",
-		"SCAN_FEED",
-	}
-	attrs := []any{
-		"cwd", wd,
-		"argv", cmd.Args,
-		"command", shellCommand(cmd.Args),
-		"resolved_bin", resolved,
-		"traits_dir", resolvedTraitsDir(cmd),
-		"models_dir", resolvedModelsDir(cmd),
-		"reproduce", reproduceCommand(cmd, wd, unsetKeys, setKeys),
-		"reproduce_as_hopper", "sudo -u hopper " + reproduceCommand(cmd, wd, unsetKeys, setKeys),
-	}
-	for _, key := range append(setKeys, unsetKeys...) {
-		if val, ok := cmdEnvValue(cmd, key); ok && val != "" {
-			attrs = append(attrs, key, val)
-		}
-	}
-	return attrs
-}
-
-func cmdEnvValue(cmd *exec.Cmd, key string) (string, bool) {
-	prefix := key + "="
-	for _, entry := range cmd.Environ() {
-		if val, ok := strings.CutPrefix(entry, prefix); ok {
-			return val, true
-		}
-	}
-	return "", false
-}
-
-// dataHome is the platform data directory the tools resolve their bundles
-// against — Rust's dirs::data_dir, which both cleave and atomscan use:
-// $XDG_DATA_HOME when set, else $HOME/.local/share. Returns "" when neither is
-// known, so callers fall through to a bare relative path exactly as the tools
-// do. Read from the command's own environment so these paths describe the run
-// we are reporting on, not hopper's.
-func dataHome(cmd *exec.Cmd) string {
-	if val, ok := cmdEnvValue(cmd, "XDG_DATA_HOME"); ok && val != "" {
-		return val
-	}
-	if home := cmdHome(cmd); home != "" {
-		return filepath.Join(home, ".local", "share")
-	}
-	return ""
-}
-
-// resolvedTraitsDir mirrors cleave's traits_repo::resolve_and_ensure so the
-// diagnostics name the directory cleave actually reads: explicit override, then
-// a workspace-local "traits" checkout, then <data dir>/atomdrift/cleave/traits-<feed>,
-// the feed read from the command's CLEAVE_FEED.
-// The atomdrift segment is load-bearing — dropping it names a path that does not
-// exist and sends the reader hunting the wrong bundle.
-func resolvedTraitsDir(cmd *exec.Cmd) string {
-	if val, ok := cmdEnvValue(cmd, "CLEAVE_TRAITS_DIR"); ok && val != "" {
-		return val
-	}
-	// cleave probes "traits" relative to its own working directory, so resolve
-	// the probe against cmd.Dir; an empty Dir means it inherits ours, which is
-	// what the bare relative path already means.
-	local := filepath.Join(cmd.Dir, "traits")
-	if info, err := os.Stat(local); err == nil && info.IsDir() {
-		return local
-	}
-	// cleave installs each feed's bundle in its own tree, traits-<feed>.
-	feed := defaultRulesFeed
-	if val, ok := cmdEnvValue(cmd, "CLEAVE_FEED"); ok && val != "" {
-		feed = val
-	}
-	return filepath.Join(dataHome(cmd), "atomdrift", "cleave", "traits-"+feed)
-}
-
-func resolvedModelsDir(cmd *exec.Cmd) string {
-	if val, ok := cmdEnvValue(cmd, "SCAN_MODELS_DIR"); ok && val != "" {
-		return val
-	}
-	return filepath.Join(dataHome(cmd), "atomdrift", "scan", "models")
-}
-
-func cmdHome(cmd *exec.Cmd) string {
-	if val, ok := cmdEnvValue(cmd, "HOME"); ok && val != "" {
-		return val
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		return home
-	}
-	return ""
-}
-
-func reproduceCommand(cmd *exec.Cmd, wd string, unsetKeys, setKeys []string) string {
-	var parts []string
-	if wd != "" {
-		parts = append(parts, "cd", shellQuote(wd), "&&")
-	}
-	parts = append(parts, "env")
-	for _, key := range unsetKeys {
-		if _, ok := cmdEnvValue(cmd, key); !ok {
-			parts = append(parts, "-u", key)
-		}
-	}
-	for _, key := range setKeys {
-		if val, ok := cmdEnvValue(cmd, key); ok {
-			parts = append(parts, key+"="+shellQuote(val))
-		}
-	}
-	parts = append(parts, shellCommand(cmd.Args))
-	return strings.Join(parts, " ")
-}
-
-func shellCommand(argv []string) string {
-	quoted := make([]string, 0, len(argv))
-	for _, arg := range argv {
-		quoted = append(quoted, shellQuote(arg))
-	}
-	return strings.Join(quoted, " ")
-}
-
-func shellQuote(s string) string {
-	if s == "" {
-		return "''"
-	}
-	if strings.IndexFunc(s, func(r rune) bool {
-		return (r < 'A' || r > 'Z') &&
-			(r < 'a' || r > 'z') &&
-			(r < '0' || r > '9') &&
-			!strings.ContainsRune("._/:-", r)
-	}) == -1 {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
-}
-
-// lastLines returns the trailing maxLines of b, sanitized for slog.
-func lastLines(b []byte, maxLines int) string {
-	s := strings.TrimRight(string(b), "\n")
-	if s == "" {
-		return ""
-	}
-	lines := strings.Split(s, "\n")
-	if len(lines) > maxLines {
-		lines = lines[len(lines)-maxLines:]
-	}
-	return sanitizeLogString(strings.Join(lines, "\n"))
 }
 
 // Restarts returns the number of times litmus has been restarted.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -119,10 +120,11 @@ func TestEnumerationFailureMetric(t *testing.T) {
 		delete(enumerationHealth.failed, enumerationKey{dir, false})
 		enumerationHealth.mu.Unlock()
 	})
-	original := pathLister
-	t.Cleanup(func() { pathLister = original })
-	pathLister = func(context.Context, string, time.Time, func(labeledPath) bool) error { return errors.New("failed") }
-	stream := startEnumeration(t.Context(), dir, time.Time{})
+	mustWriteFile(t, filepath.Join(dir, "sample.bin"), []byte("an unclassified sample"))
+	original := classifyFiles
+	t.Cleanup(func() { classifyFiles = original })
+	classifyFiles = func(context.Context, []string) (map[string]string, error) { return nil, errors.New("failed") }
+	stream := startEnumeration(t.Context(), dir, time.Time{}, nil)
 	if err := <-stream.done; err == nil {
 		t.Fatal("expected enumeration failure")
 	}
@@ -136,8 +138,8 @@ func TestEnumerationFailureMetric(t *testing.T) {
 	if body := scrape(); !strings.Contains(metricLines(body, full), "} 1") {
 		t.Fatalf("missing failed full walk: %s", body)
 	}
-	pathLister = func(context.Context, string, time.Time, func(labeledPath) bool) error { return nil }
-	stream = startEnumeration(t.Context(), dir, time.Time{})
+	classifyFiles = func(context.Context, []string) (map[string]string, error) { return map[string]string{}, nil }
+	stream = startEnumeration(t.Context(), dir, time.Time{}, nil)
 	if err := <-stream.done; err != nil {
 		t.Fatal(err)
 	}

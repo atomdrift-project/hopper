@@ -122,7 +122,7 @@ func ecosystemType(eco string) (string, bool) {
 		"hex", "cran", "cpan", "pub", "clojars",
 		"arch", "aur", "debian", "ubuntu", "fedora", "opensuse", "rpmfusion",
 		"alpine", "wolfi", "netbsd", "freebsd", "openbsd", "clawhub", "skills_sh",
-		"terraform", "comfyui", "dify":
+		"terraform", "comfyui", "dify", "ollama":
 		return eco, true
 	// GitHub-hosted code under every label forager and the walker use for it
 	// (release downloads, actions, repo archives, agent plugins pinned to a
@@ -171,6 +171,8 @@ func domainType(dom string) (string, bool) {
 		return "hex", true
 	case "huggingface.co":
 		return "huggingface", true
+	case "ollama.com":
+		return "ollama", true
 	case "open-vsx.org":
 		return "openvsx", true
 	case "visualstudio.com", "vsassets.io":
@@ -269,6 +271,15 @@ func buildTyped(key, name, version, arch string) (string, bool) {
 			return renderPURL(key, owner, model, version, ""), true
 		}
 		return renderPURL(key, "", name, version, ""), true
+	case "ollama":
+		// A community model is namespace/model, exactly; the version is the
+		// hash forager takes of its tags' manifest digests. Official
+		// "library/" models are not foraged and get no identity here.
+		ns, model, found := strings.Cut(name, "/")
+		if !found || ns == "" || model == "" || ns == "library" || strings.Contains(model, "/") {
+			return "", false
+		}
+		return renderPURL(key, ns, model, version, ""), true
 	case "github":
 		// The repository is the identity: exactly owner/repo, lowercased (the
 		// purl-spec github type marks both case-insensitive). A bare name or
@@ -671,7 +682,7 @@ const (
 func purlNamespaceRequirement(typ string) int {
 	switch typ {
 	case "alpm", "apk", "bitbucket", "composer", "deb", "git", "github",
-		"huggingface", "maven", "qpkg", "rpm", "swift", "terraform", "vscode-extension":
+		"huggingface", "maven", "ollama", "qpkg", "rpm", "swift", "terraform", "vscode-extension":
 		return purlNamespaceRequired
 	case "bazel", "bitnami", "cargo", "chrome-extension", "cocoapods", "conda", "cran",
 		"gem", "hackage", "julia", "mlflow", "nuget", "oci", "opam", "otp", "pub",

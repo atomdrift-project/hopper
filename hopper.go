@@ -4159,7 +4159,7 @@ type ResultAttribution struct {
 //
 // If cleave could not classify the file (FileType == ""), the row is tombstoned
 // with skip='unsupported' rather than deleted. The authoritative worker analysis
-// is retracting a row the cheaper ingest-time classifier (cleave iter-files)
+// is retracting a row the cheaper ingest-time classifier (postdoc iter-files)
 // created, but preserving the row is what makes that safe: a non-empty skip
 // drops it from the claim queue and training set (both gate on an empty skip),
 // so it is no longer re-analyzed, while the row staying present lets a concurrent
@@ -4236,7 +4236,7 @@ const cleaveWriteBackAttribution = "cleave-result"
 // If cleave could not classify the file (fi.FileType == ""), the row is
 // deleted instead of updated: an unclassified row carries no analytical
 // value and only pollutes later queries. This is the belt-and-suspenders
-// complement to the ingest-time filter in cleave iter-files.
+// complement to the ingest-time filter in postdoc iter-files.
 func (db *DB) UpdateCleaveResult(ctx context.Context, sha256 string, result []byte, parsed *CleaveParseResult, traitsVersion string) error {
 	var p CleaveParseResult
 	if parsed != nil {

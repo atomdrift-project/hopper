@@ -63,8 +63,10 @@ var runtimeMap = map[string]string{
 	"terraform": "terraform",
 	// ML model hubs and the plugin registries of the apps built on them.
 	"huggingface": "huggingface",
-	"comfyui":     "comfyui",
-	"dify":        "dify",
+	// Ollama's GGUF models run on the same llama.cpp-family runtimes.
+	"ollama":  "huggingface",
+	"comfyui": "comfyui",
+	"dify":    "dify",
 	// Agent skills and plugins.
 	"skills_sh":     "agent",
 	"agent_plugins": "agent",
