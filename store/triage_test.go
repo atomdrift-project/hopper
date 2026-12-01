@@ -802,7 +802,7 @@ func TestTriageGauntletArms(t *testing.T) {
 	names := world(ctx, t, st, base("only supporter", "bad"), base("only zero-day", "good"), base("two arms", "bad"),
 		base("all pass", "bad"), base("other engine", "bad"), base("drained by zero-day", "bad"), base("superseded", "bad"))
 	at := time.Now().Add(-time.Hour).UTC().Format("2006-01-02T15:04:05.000000000Z")
-	insert := func(id, at, sha, label string, results [][2]string) {
+	insert := func(id, sha, label string, results [][2]string) {
 		t.Helper()
 		hash := hexOf(digestOf(sha))
 		if _, err := st.pool.Exec(ctx, `INSERT INTO gauntlet_samples VALUES ($1, $2, $3, true, '{}')`, id, hash, label); err != nil {
@@ -819,14 +819,14 @@ func TestTriageGauntletArms(t *testing.T) {
 		('new', 'gauntlet', $1, 'test', 'd2', '{"rules":{"ascan-supporter":{"version":"s1"}}}')`, at); err != nil {
 		t.Fatal(err)
 	}
-	insert("new", at, "only supporter", "bad", [][2]string{{"ascan", "detected"}, {"ascan-supporter", "benign"}, {"ascan-zero-day", "detected"}})
-	insert("new", at, "only zero-day", "good", [][2]string{{"ascan", "benign"}, {"ascan-supporter", "benign"}, {"ascan-zero-day", "detected"}})
-	insert("new", at, "two arms", "bad", [][2]string{{"ascan", "benign"}, {"ascan-supporter", "benign"}, {"ascan-zero-day", "detected"}})
-	insert("new", at, "all pass", "bad", [][2]string{{"ascan", "detected"}, {"ascan-supporter", "detected"}, {"ascan-zero-day", "detected"}})
-	insert("new", at, "other engine", "bad", [][2]string{{"malcontent", "benign"}})
-	insert("new", at, "drained by zero-day", "bad", [][2]string{{"ascan", "benign"}, {"ascan-zero-day", "benign"}})
-	insert("old", "2026-11-01T00:00:00Z", "superseded", "bad", [][2]string{{"ascan-zero-day", "benign"}})
-	insert("new", at, "superseded", "bad", [][2]string{{"ascan-zero-day", "detected"}})
+	insert("new", "only supporter", "bad", [][2]string{{"ascan", "detected"}, {"ascan-supporter", "benign"}, {"ascan-zero-day", "detected"}})
+	insert("new", "only zero-day", "good", [][2]string{{"ascan", "benign"}, {"ascan-supporter", "benign"}, {"ascan-zero-day", "detected"}})
+	insert("new", "two arms", "bad", [][2]string{{"ascan", "benign"}, {"ascan-supporter", "benign"}, {"ascan-zero-day", "detected"}})
+	insert("new", "all pass", "bad", [][2]string{{"ascan", "detected"}, {"ascan-supporter", "detected"}, {"ascan-zero-day", "detected"}})
+	insert("new", "other engine", "bad", [][2]string{{"malcontent", "benign"}})
+	insert("new", "drained by zero-day", "bad", [][2]string{{"ascan", "benign"}, {"ascan-zero-day", "benign"}})
+	insert("old", "superseded", "bad", [][2]string{{"ascan-zero-day", "benign"}})
+	insert("new", "superseded", "bad", [][2]string{{"ascan-zero-day", "detected"}})
 	if _, err := st.pool.Exec(ctx, `INSERT INTO reports (sample_id, report_type, content, evidence_key)
 		SELECT id, 'gauntlet', 'x', 'new/ascan-zero-day/' || encode(sha256, 'hex') FROM samples WHERE sha256 = $1`, digestOf("drained by zero-day")); err != nil {
 		t.Fatal(err)

@@ -804,7 +804,8 @@ func (st *Store) FileReport(ctx context.Context, r TriageReport) error {
 	if r.Type == "gauntlet" {
 		var known bool
 		if err := st.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM gauntlet_results
-			WHERE sha256 = encode($1, 'hex') AND scanner = ANY ($3::text[]) AND evidence_key = $2)`, r.SHA256, r.EvidenceKey, gauntletArms).Scan(&known); err != nil {
+			WHERE sha256 = encode($1, 'hex') AND scanner = ANY ($3::text[]) AND evidence_key = $2)`,
+			r.SHA256, r.EvidenceKey, gauntletArms).Scan(&known); err != nil {
 			return fmt.Errorf("store: report: %w", err)
 		}
 		if !known {
