@@ -97,25 +97,23 @@ func LookupStore(ctx context.Context, st *store.Store, sha, base, version string
 }
 
 // applyReview settles a record a review ruled on (store.Reviewed), on top of
-// everything measured and raised; see [LookupReview]. The reason becomes the
-// review's: a verdict a person overturned is not explained by the analysis
-// they overturned. A pool's label changes nothing.
+// everything measured and raised; see [LookupReview]. The ruling travels as
+// its label, which a reader renders in its own words; the reason stays the
+// analysis's, which is what describes the artifact. A pool's label changes
+// nothing.
 func applyReview(out *LookupRecord, label, source string) {
 	if !store.Reviewed(source) {
 		return
 	}
-	var reason string
 	switch label {
 	case ReviewGood:
-		out.FiresAt, reason = new(-1), "Cleared by review: not malicious."
+		out.FiresAt = new(-1)
 	case ReviewBad:
-		out.FiresAt, reason = new(0), "Confirmed malicious by review."
+		out.FiresAt = new(0)
 	case ReviewDualUse:
-		reason = "Reviewed as dual-use: legitimate, but capable of misuse."
 	default:
 		return // inconclusive: a review that settled nothing
 	}
-	out.Reason = &reason
 	out.Reviewed = &LookupReview{Label: label, Source: source}
 }
 

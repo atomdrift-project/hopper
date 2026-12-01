@@ -30,8 +30,8 @@ func TestApplyReview(t *testing.T) {
 			if *out.OwnFiresAt != 25 {
 				t.Errorf("own_fires_at %d, want the measured 25", *out.OwnFiresAt)
 			}
-			if changed := *out.Reason != measured; changed != tc.reviewed {
-				t.Errorf("reason %q, want it replaced only by a review", *out.Reason)
+			if *out.Reason != measured {
+				t.Errorf("reason %q, want the analysis's %q", *out.Reason, measured)
 			}
 			switch {
 			case tc.reviewed && (out.Reviewed == nil || out.Reviewed.Label != tc.label || out.Reviewed.Source != tc.source):

@@ -129,9 +129,10 @@ type LookupRecord struct {
 // LookupReview is a person's ruling on an artifact, which outranks what the
 // scanners measured: ReviewGood sets FiresAt to -1 and ReviewBad to 0, while
 // ReviewDualUse leaves the level as measured — the artifact does what it
-// looks like, and whether that is acceptable is the caller's to say. Reason
-// becomes the review's; OwnFiresAt and RaisedBy still say what was measured
-// and found.
+// looks like, and whether that is acceptable is the caller's to say. Reason,
+// OwnFiresAt and RaisedBy still say what the analysis measured and found, so
+// a reader can tell a ruling that confirms the analysis from one that
+// overturns it.
 type LookupReview struct {
 	// Label is ReviewGood, ReviewBad or ReviewDualUse.
 	Label string `json:"label"`
