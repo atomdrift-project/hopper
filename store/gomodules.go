@@ -31,7 +31,7 @@ import (
 var GoModuleRollout = time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
 
 // goZips selects the scanned samples published under a Go module name and
-// typed zip.
+// typed zip, with label $2 unless $2 is empty.
 //
 // One samples_name probe per Go name (~314k of ~4.3M names, 2.6M samples).
 // OFFSET 0 keeps the subquery from being flattened: flattened, the planner
@@ -41,13 +41,16 @@ var GoModuleRollout = time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
 // a full count takes 40-95s.
 const goZips = `FROM names n
 	CROSS JOIN LATERAL (SELECT s.id FROM samples s
-		WHERE s.name_id = n.id AND s.file_type = 'zip' OFFSET 0) s
+		WHERE s.name_id = n.id AND s.file_type = 'zip'
+		  AND ($2 = '' OR s.label::text = $2) OFFSET 0) s
 	JOIN scans sc ON sc.sample_id = s.id
 	WHERE starts_with(n.name, 'pkg:golang/')`
 
 // QueueGoModules queues as QueueRequested up to limit Go-named files still
 // typed "zip" whose last scan predates before, newest first, and returns how
-// many it queued. With dryRun it queues nothing and returns how many files
+// many it queued. A non-empty label narrows it to files so labelled: the bad
+// ones are worth rescanning first, since a verdict reached under the wrong
+// type is likeliest to be wrong. With dryRun it queues nothing and returns how many files
 // match in total, ignoring limit.
 //
 // QueueRequested, the priority of a rescan an operator asked for, because
@@ -60,7 +63,7 @@ const goZips = `FROM names n
 // Selection is by name, not by bytes, so a zip that is not a module costs
 // one rescan, after which its scan is past the cutoff and it never matches
 // again; and a module zip that arrived under no Go name is not found.
-func (st *Store) QueueGoModules(ctx context.Context, before time.Time, limit int, dryRun bool) (int64, error) {
+func (st *Store) QueueGoModules(ctx context.Context, before time.Time, label string, limit int, dryRun bool) (int64, error) {
 	if before.IsZero() {
 		return 0, errors.New("store: queue go modules: no cutoff")
 	}
@@ -70,7 +73,7 @@ func (st *Store) QueueGoModules(ctx context.Context, before time.Time, limit int
 		AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.sample_id = s.id)`
 	if dryRun {
 		var n int64
-		if err := st.pool.QueryRow(ctx, `SELECT count(*) `+candidates, before).Scan(&n); err != nil {
+		if err := st.pool.QueryRow(ctx, `SELECT count(*) `+candidates, before, label).Scan(&n); err != nil {
 			return 0, fmt.Errorf("store: queue go modules: count: %w", err)
 		}
 		return n, nil
@@ -96,11 +99,11 @@ func (st *Store) QueueGoModules(ctx context.Context, before time.Time, limit int
 	// Inserted in id order, as QueueSiblings does, so concurrent enqueues
 	// take their key locks in one order.
 	tag, err := st.pool.Exec(ctx, `INSERT INTO queue (sample_id, priority)
-		SELECT x.id, $3 FROM (
+		SELECT x.id, $4 FROM (
 			SELECT s.id `+candidates+`
-			ORDER BY s.id DESC LIMIT $2) x
+			ORDER BY s.id DESC LIMIT $3) x
 		ORDER BY x.id
-		ON CONFLICT (sample_id) DO NOTHING`, before, limit, int16(QueueRequested))
+		ON CONFLICT (sample_id) DO NOTHING`, before, label, limit, int16(QueueRequested))
 	if err != nil {
 		return 0, fmt.Errorf("store: queue go modules: %w", err)
 	}

@@ -32,12 +32,12 @@ func TestQueueGoModules(t *testing.T) {
 	enqueue(ctx, t, st, QueueNew, digestOf("already queued"))
 
 	start := time.Now().Add(-30 * hour) // the cutoff
-	matched, err := st.QueueGoModules(ctx, start, 0, true)
+	matched, err := st.QueueGoModules(ctx, start, "", 0, true)
 	if err != nil || matched != 3 {
 		t.Fatalf("dry run matched %d, %v; want oldest, middle and newest", matched, err)
 	}
 
-	n, err := st.QueueGoModules(ctx, start, 2, false)
+	n, err := st.QueueGoModules(ctx, start, "", 2, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,11 +50,35 @@ func TestQueueGoModules(t *testing.T) {
 		t.Fatalf("queued %d: %v, want the two newest at QueueRequested: %v", n, got, want)
 	}
 
-	if n, err = st.QueueGoModules(ctx, start, 10, false); err != nil || n != 1 {
+	if n, err = st.QueueGoModules(ctx, start, "", 10, false); err != nil || n != 1 {
 		t.Fatalf("second run queued %d, %v; want only oldest", n, err)
 	}
-	if n, err = st.QueueGoModules(ctx, start, 10, false); err != nil || n != 0 {
+	if n, err = st.QueueGoModules(ctx, start, "", 10, false); err != nil || n != 0 {
 		t.Errorf("rerun queued %d, %v; want 0", n, err)
+	}
+}
+
+// A label narrows the backfill to files so labelled.
+func TestQueueGoModulesByLabel(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	goZip := func(bytes, label string) *fixture {
+		return with(base(bytes, label), func(f *fixture) {
+			f.fileType, f.pkg, f.scanned = "zip", "pkg:golang/example.com/"+bytes, 48*hour
+		})
+	}
+	world(ctx, t, st, goZip("bad one", "bad"), goZip("unknown one", "unknown"), goZip("good one", "good"))
+	cutoff := time.Now().Add(-30 * hour)
+	if n, err := st.QueueGoModules(ctx, cutoff, "bad", 0, true); err != nil || n != 1 {
+		t.Fatalf("dry run for bad matched %d, %v; want 1", n, err)
+	}
+	n, err := st.QueueGoModules(ctx, cutoff, "bad", 10, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]Priority{hexOf(digestOf("bad one")): QueueRequested}
+	if got := priorities(ctx, t, st); n != 1 || !maps.Equal(got, want) {
+		t.Fatalf("queued %d: %v, want %v", n, got, want)
 	}
 }
 
@@ -92,16 +116,16 @@ func TestQueueGoModulesRefusesUnspacedQueue(t *testing.T) {
 	)
 	enqueue(ctx, t, st, Priority(4), digestOf("first scan")) // the old QueueNew
 	cutoff := time.Now().Add(-30 * hour)
-	if n, err := st.QueueGoModules(ctx, cutoff, 10, false); err == nil || n != 0 {
+	if n, err := st.QueueGoModules(ctx, cutoff, "", 10, false); err == nil || n != 0 {
 		t.Fatalf("queued %d, err %v; want a refusal", n, err)
 	}
-	if n, err := st.QueueGoModules(ctx, cutoff, 10, true); err != nil || n != 1 {
+	if n, err := st.QueueGoModules(ctx, cutoff, "", 10, true); err != nil || n != 1 {
 		t.Fatalf("dry run %d, %v; want it to count regardless", n, err)
 	}
 	if err := st.respace(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := st.QueueGoModules(ctx, cutoff, 10, false); err != nil || n != 1 {
+	if n, err := st.QueueGoModules(ctx, cutoff, "", 10, false); err != nil || n != 1 {
 		t.Fatalf("after respace queued %d, %v; want 1", n, err)
 	}
 }

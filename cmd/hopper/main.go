@@ -4590,6 +4590,7 @@ func cmdRescan(ctx context.Context) error {
 	before := f.String("before", store.GoModuleRollout.Format(time.DateOnly),
 		"with --go-modules: queue only files last scanned before this, RFC3339 or YYYY-MM-DD "+
 			"(default: when the fleet came to recognize go_module); keep it fixed across runs")
+	label := f.String("label", "", "with --go-modules: only files with this label, e.g. bad (default: any)")
 	storeSchema := f.String("store", "verdict", "with --go-modules: schema holding the verdict tables")
 	dryRun := f.Bool("dry-run", false, "with --pre-ident or --go-modules: count matching rows without queueing them")
 	parseFlags(f, os.Args[2:])
@@ -4600,7 +4601,7 @@ func cmdRescan(ctx context.Context) error {
 			return err
 		}
 		defer pool.Close()
-		return rescanGoModules(ctx, st, *before, *limit, *dryRun)
+		return rescanGoModules(ctx, st, *before, *label, *limit, *dryRun)
 	}
 
 	db, err := openDB(ctx, *dsn)
@@ -4668,7 +4669,7 @@ func cmdRescan(ctx context.Context) error {
 // rescanGoModules runs rescan --go-modules. The cutoff must not move between
 // runs: a zip that is not a module is rescanned once, and its new scan keeps it
 // out of later runs only while it is later than the cutoff (store.GoModuleRollout).
-func rescanGoModules(ctx context.Context, st *store.Store, before string, limit int, dryRun bool) error {
+func rescanGoModules(ctx context.Context, st *store.Store, before, label string, limit int, dryRun bool) error {
 	cutoff, err := time.Parse(time.RFC3339, before)
 	if err != nil {
 		if cutoff, err = time.Parse(time.DateOnly, before); err != nil {
@@ -4681,15 +4682,15 @@ func rescanGoModules(ctx context.Context, st *store.Store, before string, limit 
 	if !dryRun && limit <= 0 {
 		return fmt.Errorf("rescan: --limit must be positive, got %d", limit)
 	}
-	n, err := st.QueueGoModules(ctx, cutoff, limit, dryRun)
+	n, err := st.QueueGoModules(ctx, cutoff, label, limit, dryRun)
 	if err != nil {
 		return err
 	}
 	if dryRun {
-		slog.Info("go-module rescan dry-run", "matched", n, "before", cutoff.Format(time.RFC3339))
+		slog.Info("go-module rescan dry-run", "matched", n, "label", label, "before", cutoff.Format(time.RFC3339))
 		return nil
 	}
-	slog.Info("queued go-module candidates as operator rescans", "queued", n, "limit", limit, "before", cutoff.Format(time.RFC3339))
+	slog.Info("queued go-module candidates as operator rescans", "queued", n, "limit", limit, "label", label, "before", cutoff.Format(time.RFC3339))
 	return nil
 }
 
