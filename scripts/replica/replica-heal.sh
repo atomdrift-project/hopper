@@ -20,6 +20,18 @@
 # This script restores LIVENESS by reconciling exactly those cases, then
 # re-enables (and, for case 3, REFRESHes) the subscription.
 #
+# Before any of that it keeps the publication itself current: the publisher's
+# publication is reconciled to the replicated set (replicated-tables.sh: every
+# logged table in REPLICA_SCHEMA but UNREPLICATED_TABLES), so a table hopper
+# creates there reaches the replica through case 3 on the next run, with no
+# deploy step. Logical replication carries no DDL; this is what carries it.
+# A table case 3 creates is owned by its schema's owner, as setup.sh's
+# schema.sql tables are, so the readers that log in as that role can read it.
+#
+# HEAL_MODE=setup is setup.sh's call: reconcile the publication and the schema,
+# and leave the subscription, which setup.sh holds disabled under its
+# maintenance flag, to setup.sh.
+#
 # Design / scope (read before extending):
 #   * LIVENESS, not parity. The job is "every published column exists locally
 #     with a compatible type, in a table apply can write" so the worker can run.
@@ -50,9 +62,25 @@
 #
 # Overridable via env: REMOTE_HOST, REMOTE_USER, REMOTE_DB, LOCAL_DB,
 # PUBLICATION, SUBSCRIPTION (auto-detected when unset), PGPASSFILE,
-# HEAL_STATE_DIR, HEAL_ALERT_CMD, HEAL_LOCK_TIMEOUT.
+# HEAL_STATE_DIR, HEAL_ALERT_CMD, HEAL_LOCK_TIMEOUT, HEAL_MODE, REPLICA_SCHEMA.
 
 set -eu
+
+# The replicated set: replicated-tables.sh in a checkout, or the copy
+# install-heal.sh puts beside the installed healer.
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+for tables_sh in "$SCRIPT_DIR/replicated-tables.sh" "$SCRIPT_DIR/hopper-replicated-tables.sh" ""; do
+    [ -r "$tables_sh" ] && break
+done
+[ -n "$tables_sh" ] || { echo "replica-heal: replicated-tables.sh not found beside $0; re-run install-heal.sh" >&2; exit 1; }
+# shellcheck disable=SC1090
+. "$tables_sh"
+
+HEAL_MODE="${HEAL_MODE:-}"
+case "$HEAL_MODE" in
+    ""|setup) ;;
+    *) echo "replica-heal: HEAL_MODE must be empty or 'setup', got '$HEAL_MODE'" >&2; exit 1 ;;
+esac
 
 REMOTE_HOST="${REMOTE_HOST:-hopper-db}"
 REMOTE_USER="${REMOTE_USER:-hopper}"
@@ -87,8 +115,9 @@ mkdir -p "$HEAL_STATE_DIR" 2>/dev/null || die "cannot create state dir $HEAL_STA
 
 # --- Maintenance gate ------------------------------------------------------
 # setup.sh / rebuild.sh create this flag while they deliberately disable the
-# subscription; healing through a rebuild would fight them. Bail quietly.
-if [ -e "$HEAL_STATE_DIR/maintenance" ]; then
+# subscription; healing through a rebuild would fight them. Bail quietly. The
+# flag is setup.sh's own when it calls with HEAL_MODE=setup.
+if [ -z "$HEAL_MODE" ] && [ -e "$HEAL_STATE_DIR/maintenance" ]; then
     log "maintenance flag present ($HEAL_STATE_DIR/maintenance) — skipping"
     exit 0
 fi
@@ -143,28 +172,98 @@ else
     die "no admin access to local postgres (tried 'psql -U postgres', doas, sudo)"
 fi
 
-# Publisher reads are read-only catalog lookups; credentials come from .pgpass.
+# Publisher access: catalog reads, plus the publication's membership below.
+# Credentials come from .pgpass.
 [ -f "$PGPASS" ] && export PGPASSFILE="$PGPASS"
 remote() { PGCONNECT_TIMEOUT=5 psql -w -h "$REMOTE_HOST" -U "$REMOTE_USER" -d "$REMOTE_DB" "$@"; }
 
 # --- Resolve the subscription ----------------------------------------------
-if [ -z "$SUBSCRIPTION" ]; then
-    SUBSCRIPTION=$(admin -d "$LOCAL_DB" -tA <<'SQL' | head -n1
+# setup.sh manages its own subscription, which may not exist yet. Otherwise a
+# database with no subscription is no replica (a promoted one, say), and
+# nothing here — the publisher's publication least of all — is its business.
+enabled=""
+if [ -z "$HEAL_MODE" ]; then
+    if [ -z "$SUBSCRIPTION" ]; then
+        SUBSCRIPTION=$(admin -d "$LOCAL_DB" -tA <<'SQL' | head -n1
 SELECT subname FROM pg_subscription
  WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
  ORDER BY subname;
 SQL
 )
-    [ -n "$SUBSCRIPTION" ] || { log "no subscription in '$LOCAL_DB' — nothing to heal"; exit 0; }
+        [ -n "$SUBSCRIPTION" ] || { log "no subscription in '$LOCAL_DB' — nothing to heal"; exit 0; }
+    fi
+    validate_ident SUBSCRIPTION "$SUBSCRIPTION"
+    enabled=$(admin -d "$LOCAL_DB" -tAc \
+        "SELECT subenabled FROM pg_subscription WHERE subname = '$SUBSCRIPTION'" | tr -d '[:space:]')
+    [ -n "$enabled" ] || die "subscription '$SUBSCRIPTION' not found in '$LOCAL_DB'"
 fi
-validate_ident SUBSCRIPTION "$SUBSCRIPTION"
 
-sub_enabled() {
-    admin -d "$LOCAL_DB" -tAc \
-        "SELECT subenabled FROM pg_subscription WHERE subname = '$SUBSCRIPTION'" | tr -d '[:space:]'
-}
-enabled=$(sub_enabled)
-[ -n "$enabled" ] || die "subscription '$SUBSCRIPTION' not found in '$LOCAL_DB'"
+# --- Publication membership ------------------------------------------------
+# The publication carries exactly the replicated set as the publisher's catalog
+# has it now, so a table hopper's Upgrade creates is published on the next run
+# and case 3 below brings it here. SET TABLE also drops what the set no longer
+# names; a subscriber forgets a dropped table on its next REFRESH and keeps its
+# rows. Issued only when the membership differs, so a steady-state run takes no
+# lock on the publisher. An empty set means REPLICA_SCHEMA is wrong for this
+# publisher, never that every table should stop replicating: refuse it.
+# Every replica sharing the publication reconciles it the same way.
+pub_warn=""
+if ! pub_out=$(remote -X -q -v ON_ERROR_STOP=1 2>&1 <<SQL
+SET lock_timeout = '$HEAL_LOCK_TIMEOUT';
+DO \$\$
+DECLARE
+    pub  text   := '$PUBLICATION';
+    want text[] := ARRAY($(replicated_tables_sql));
+    have text[] := ARRAY(SELECT format('%I.%I', schemaname, tablename)
+                           FROM pg_publication_tables WHERE pubname = pub ORDER BY 1);
+BEGIN
+    IF cardinality(want) = 0 THEN
+        RAISE EXCEPTION 'schema % has no replicable tables on the publisher', '$REPLICA_SCHEMA';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = pub) THEN
+        EXECUTE format('CREATE PUBLICATION %I', pub);
+    END IF;
+    IF have IS DISTINCT FROM want THEN
+        EXECUTE format('ALTER PUBLICATION %I SET TABLE %s', pub, array_to_string(want, ', '));
+        RAISE NOTICE 'publication % now publishes %; it published %', pub, want, have;
+    END IF;
+END \$\$;
+SQL
+); then
+    [ -n "$HEAL_MODE" ] && die "could not reconcile publication '$PUBLICATION' on '$REMOTE_HOST': $pub_out"
+    # Not fatal: the column heals and a disabled subscription's recovery below
+    # do not depend on it. Remembered so this run never reports parity.
+    pub_warn="could not reconcile publication '$PUBLICATION' on '$REMOTE_HOST' (retried next run): $(printf '%s' "$pub_out" | tr '\n' ' ')"
+    alert warn "$pub_warn"
+elif [ -n "$pub_out" ]; then
+    log "$(printf '%s' "$pub_out" | sed 's/^NOTICE: *//' | tr '\n' ' ')"
+fi
+
+# --- Ownership -------------------------------------------------------------
+# This script runs as a superuser, so a table it creates is the superuser's,
+# and the readers, which log in as the schema's owner (setup.sh makes the
+# schema that role's), are denied it (2026-12-01: prism failed every lookup on
+# "permission denied for table rulesets"). Hand every table this role owns in
+# REPLICA_SCHEMA to the schema's owner. Run each time, so a table an older
+# heal created is fixed too; a no-op SELECT when there is nothing to hand over.
+own_do="DO \$\$
+DECLARE r record;
+BEGIN
+    FOR r IN SELECT c.oid::regclass AS rel, n.nspowner::regrole AS owner
+               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = '$REPLICA_SCHEMA' AND c.relkind = 'r'
+                AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)
+                AND c.relowner <> n.nspowner
+    LOOP
+        EXECUTE format('ALTER TABLE %s OWNER TO %s', r.rel, r.owner);
+        RAISE NOTICE 'gave % to its schema owner %', r.rel, r.owner;
+    END LOOP;
+END \$\$;"
+if own_out=$(printf "SET lock_timeout = '%s';\n%s\n" "$HEAL_LOCK_TIMEOUT" "$own_do" | admin -d "$LOCAL_DB" -X -q -v ON_ERROR_STOP=1 2>&1); then
+    [ -n "$own_out" ] && log "$(printf '%s' "$own_out" | sed 's/^NOTICE: *//' | tr '\n' ' ')"
+else
+    alert warn "could not give $REPLICA_SCHEMA tables to the schema owner (lock busy? retried next run): $(printf '%s' "$own_out" | tr '\n' ' ')"
+fi
 
 # --- Parity diff: which published columns is the local schema missing? -------
 # Publisher emits ready-to-run, fully-quoted ADD COLUMN DDL per published column
@@ -221,6 +320,21 @@ SELECT format('%I.%I', n.nspname, c.relname),
 SQL
 )
 
+# Per published table: its other indexes, as "qt|CREATE INDEX ...". A table
+# case 3 creates is empty, so building them with it costs nothing, and the
+# replica's readers get the plans the publisher's schema was written for
+# instead of sequential scans until someone notices.
+published_idx=$(remote -tAF '|' -v pub="$PUBLICATION" <<'SQL' 2>/dev/null || true
+SELECT format('%I.%I', n.nspname, c.relname), pg_get_indexdef(i.indexrelid)
+  FROM pg_publication_tables pt
+  JOIN pg_namespace n ON n.nspname = pt.schemaname
+  JOIN pg_class c     ON c.relname = pt.tablename AND c.relnamespace = n.oid
+  JOIN pg_index i     ON i.indrelid = c.oid AND NOT i.indisprimary
+ WHERE pt.pubname = :'pub'
+ ORDER BY 1, 2;
+SQL
+)
+
 # Local table.column set (and which tables exist locally at all).
 local_cols=$(admin -d "$LOCAL_DB" -tAF '|' <<'SQL'
 SELECT format('%I.%I', n.nspname, c.relname), a.attname
@@ -271,15 +385,16 @@ for line in $published; do
         # published columns is added below (they read as "missing"); the PK is
         # appended after the columns exist (see "Decide & act"). The per-column
         # ADD COLUMN is not listed as column drift — it is implied by the table.
+        # The table is empty, so a NOT NULL with no default holds as it is.
         case " $created_tables " in
             *" $qt "*) ;;
             *)  create_ddl="${create_ddl}CREATE TABLE IF NOT EXISTS ${qt} ();
 "
                 created_tables="$created_tables $qt" ;;
         esac
+        [ "$flag" = "notnull_unenforced" ] && ddl="$ddl NOT NULL"
         missing_ddl="${missing_ddl}${ddl};
 "
-        [ "$flag" = "notnull_unenforced" ] && notnull_unenforced="$notnull_unenforced $qt.$col"
         continue
     fi
     if ! printf '%s\n' "$local_cols" | grep -qxF "$qt|$col"; then
@@ -392,6 +507,7 @@ fi
 # (pk_missing) so a human sets a replica identity rather than us silently
 # creating a table that will re-break apply on the first UPDATE.
 pk_ddl=""
+idx_ddl=""
 pk_missing=""
 for qt in $created_tables; do
     pkline=$(printf '%s\n' "$published_pk" | grep -F "$qt|" | head -n1)
@@ -401,16 +517,71 @@ for qt in $created_tables; do
     else
         pk_missing="$pk_missing $qt"
     fi
+    idx_ddl="${idx_ddl}$(printf '%s\n' "$published_idx" | awk -v t="$qt" '
+        index($0, t "|") == 1 { print substr($0, length(t) + 2) ";" }')
+"
 done
 
-# Order matters: CREATE TABLE -> ADD COLUMN -> ADD PRIMARY KEY -> DROP EXPRESSION.
-heal_ddl="${create_ddl}${missing_ddl}${pk_ddl}${generated_ddl}"
+# Order matters: CREATE TABLE -> ADD COLUMN -> ADD PRIMARY KEY -> CREATE INDEX
+# -> DROP EXPRESSION -> ownership of the created tables.
+heal_ddl="${create_ddl}${missing_ddl}${pk_ddl}${idx_ddl}${generated_ddl}"
+heal_ddl=$(printf '%s' "$heal_ddl" | sed '/^[[:space:]]*$/d')
+[ -n "$created_tables" ] && heal_ddl="${heal_ddl}
+${own_do}"
 heal_names="${missing_names}${generated_names}"
 [ -n "$created_tables" ] && heal_names="$heal_names (created tables:$created_tables)"
 
+# --- Published but not subscribed ------------------------------------------
+# A published table this subscription has not taken up streams nothing until a
+# REFRESH adds it: one an earlier run created whose REFRESH failed, or one
+# setup.sh made from a schema.sql newer than the subscription. REFRESH copies
+# only the tables it adds, and COPY appends, so an empty table is refreshed and
+# one already holding rows is left for a human: TRUNCATE it, and the next run
+# refreshes it.
+need_refresh=""
+unsubscribed_rows=""
+if [ -z "$HEAL_MODE" ]; then
+    subscribed=$(admin -d "$LOCAL_DB" -tAc \
+        "SELECT format('%I.%I', n.nspname, c.relname)
+           FROM pg_subscription_rel r
+           JOIN pg_subscription s ON s.oid = r.srsubid
+           JOIN pg_class c ON c.oid = r.srrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE s.subname = '$SUBSCRIPTION'")
+    for qt in $(printf '%s\n' "$published" | cut -d'|' -f1 | sort -u); do
+        printf '%s\n' "$subscribed" | grep -qxF "$qt" && continue
+        case " $created_tables " in
+            *" $qt "*) need_refresh="$need_refresh $qt"; continue ;;
+        esac
+        if [ "$(admin -d "$LOCAL_DB" -tAc "SELECT EXISTS (SELECT 1 FROM $qt)" | tr -d '[:space:]')" = "f" ]; then
+            need_refresh="$need_refresh $qt"
+        else
+            unsubscribed_rows="$unsubscribed_rows $qt"
+        fi
+    done
+fi
+refresh() {
+    if [ -n "$unsubscribed_rows" ]; then
+        alert warn "published table(s) missing from subscription '$SUBSCRIPTION' already hold rows here:$unsubscribed_rows — a REFRESH would COPY onto them and stop apply on duplicate keys. TRUNCATE them; the next run refreshes."
+        return 1
+    fi
+    [ -n "$need_refresh" ] || return 0
+    log "refreshing subscription '$SUBSCRIPTION' to take up:$need_refresh"
+    admin -d "$LOCAL_DB" -v ON_ERROR_STOP=1 \
+        -c "ALTER SUBSCRIPTION $SUBSCRIPTION REFRESH PUBLICATION WITH (copy_data = true);" \
+        || { alert warn "REFRESH PUBLICATION failed on '$SUBSCRIPTION' for$need_refresh (retried next run)"; return 1; }
+}
+
 if [ -z "$heal_ddl" ]; then
     # No healable drift (no missing column, no generated-vs-published mismatch).
+    if [ -n "$HEAL_MODE" ]; then
+        log "ok: schema '$REPLICA_SCHEMA' in parity with publication '$PUBLICATION'"
+        exit 0
+    fi
     if [ "$enabled" = "t" ]; then
+        # REFRESH needs an enabled subscription; a disabled one is refreshed
+        # on the run after the recovery below re-enables it.
+        refresh || exit 1
         # Schema parity is necessary but not sufficient: an enabled, schema-
         # clean subscription can still be arbitrarily far behind (2026-07-13:
         # ~1 TB of WAL backlog while every run here logged "in parity"). Check
@@ -427,6 +598,7 @@ if [ -z "$heal_ddl" ]; then
             alert warn "subscription '$SUBSCRIPTION' schema is in parity but replication is ~${bucket}+ GB behind the publisher (threshold ${threshold} GB) — apply is not keeping up; check apply throughput / replica IO (RUNBOOK: replication lag)"
             exit 1
         fi
+        [ -z "$pub_warn" ] || exit 1
         clear_alert
         log "ok: '$SUBSCRIPTION' enabled, schema in parity with publisher${lag_gb:+, lag ${lag_gb} GB}"
         exit 0
@@ -466,9 +638,9 @@ if [ -z "$heal_ddl" ]; then
 fi
 
 # Healable drift confirmed → heal.
-[ -n "$created_tables" ]  && log "new published table(s) on '$SUBSCRIPTION': creating locally from publisher catalog:$created_tables"
-[ -n "$missing_names" ]   && log "additive drift on '$SUBSCRIPTION': adding missing column(s):$missing_names"
-[ -n "$generated_names" ] && log "generated/plain drift on '$SUBSCRIPTION': converting to plain (DROP EXPRESSION):$generated_names"
+[ -n "$created_tables" ]  && log "new published table(s) on '${SUBSCRIPTION:-$LOCAL_DB}': creating locally from publisher catalog:$created_tables"
+[ -n "$missing_names" ]   && log "additive drift on '${SUBSCRIPTION:-$LOCAL_DB}': adding missing column(s):$missing_names"
+[ -n "$generated_names" ] && log "generated/plain drift on '${SUBSCRIPTION:-$LOCAL_DB}': converting to plain (DROP EXPRESSION):$generated_names"
 [ -n "$pk_missing" ]      && alert warn "created table(s) have NO primary key on the publisher:$pk_missing — apply of UPDATE/DELETE will fail until a REPLICA IDENTITY is set by hand."
 
 # Disable during DDL so the apply worker's locks don't fight it. (If it was
@@ -483,7 +655,7 @@ fi
 # ... DROP EXPRESSION are all metadata-only fast, transactional ops — wrapping
 # them in one transaction means a mid-sequence failure rolls back cleanly rather
 # than leaving, say, a new table with columns but no PK for the next run to miss.
-printf "BEGIN;\nSET LOCAL lock_timeout = '%s';\n%sCOMMIT;\n" "$HEAL_LOCK_TIMEOUT" "$heal_ddl" \
+printf "BEGIN;\nSET LOCAL lock_timeout = '%s';\n%s\nCOMMIT;\n" "$HEAL_LOCK_TIMEOUT" "$heal_ddl" \
     | admin -d "$LOCAL_DB" -v ON_ERROR_STOP=1 \
     || { alert warn "failed to apply heal DDL on '$LOCAL_DB' (lock contention or bad type?); subscription left DISABLED. DDL targeted:$heal_names"; exit 1; }
 
@@ -513,26 +685,25 @@ if [ -n "$unhealed" ]; then
     exit 1
 fi
 
+if [ -n "$HEAL_MODE" ]; then
+    log "healed schema drift —$heal_names; the subscription is setup.sh's to resume"
+    exit 0
+fi
+
 log "re-enabling subscription '$SUBSCRIPTION'"
 rm -f "$HEAL_STATE_DIR/retry-$SUBSCRIPTION"
 admin -d "$LOCAL_DB" -v ON_ERROR_STOP=1 -c "ALTER SUBSCRIPTION $SUBSCRIPTION ENABLE;"
 
-# A table we just created is in the publication but not yet in this
+# A table just created is in the publication but not yet in this
 # subscription's relation set — REFRESH adds it and copy_data backfills the
-# existing rows, after which it streams. Only needed when a table was created;
-# column heals don't change the rel set, and REFRESH is cheap for tables already
-# in sync (only newly added rels are copied). Run after ENABLE so tablesync
-# starts immediately.
-if [ -n "$created_tables" ]; then
-    log "refreshing subscription to pick up new table(s):$created_tables"
-    admin -d "$LOCAL_DB" -v ON_ERROR_STOP=1 \
-        -c "ALTER SUBSCRIPTION $SUBSCRIPTION REFRESH PUBLICATION WITH (copy_data = true);" \
-        || { alert warn "created table(s)$created_tables locally but REFRESH PUBLICATION failed on '$SUBSCRIPTION' — run 'ALTER SUBSCRIPTION $SUBSCRIPTION REFRESH PUBLICATION' by hand to start the backfill."; exit 1; }
-fi
+# existing rows, after which it streams. Column heals don't change the rel set.
+# Run after ENABLE so tablesync starts immediately; a failure is retried by the
+# next run, which finds the table published but not subscribed.
+refresh || exit 1
 
 if [ -n "$notnull_unenforced" ]; then
     alert warn "healed drift, but added these NULLABLE despite publisher NOT NULL (no reproducible default):$notnull_unenforced — apply the publisher's NOT NULL by hand once the column is filled."
-elif [ -z "$pk_missing" ]; then
+elif [ -z "$pk_missing" ] && [ -z "$pub_warn" ]; then
     clear_alert
 fi
 alert info "healed drift on '$SUBSCRIPTION' —$heal_names; subscription re-enabled${created_tables:+ & refreshed}"

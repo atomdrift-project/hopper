@@ -602,7 +602,7 @@ var TriageQueues = map[string]Queue{
 	// re-analysis makes the question worth asking again.
 	//
 	// popular_packages must be present for this queue to return anything. On a
-	// logical replica that means the table has to be in REPLICATED_TABLES —
+	// logical replica that means the table must stay out of UNREPLICATED_TABLES —
 	// migration creates it empty either way, so an unpublished table reads as a
 	// permanently drained queue rather than as an error.
 	"popular": {Name: "popular", Select: func(ctx context.Context, db *DB, n int, excluded ...[]string) ([]*Sample, error) {

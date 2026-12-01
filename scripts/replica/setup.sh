@@ -6,8 +6,8 @@
 # interrupted mid-COPY (truncate those tables, then tablesync again).
 # Lost replication slots still need rebuild-replica.
 #
-# The replicated set is REPLICATED_TABLES in schema REPLICA_SCHEMA
-# (replicated-tables.sh). A replica without that schema gets it from
+# The replicated set is every logged table in schema REPLICA_SCHEMA but
+# UNREPLICATED_TABLES (replicated-tables.sh). A replica without that schema gets it from
 # store/schema.sql, the same DDL hopper runs on an empty database, owned by
 # LOCAL_USER; its secondary indexes are dropped for the initial copy and rebuilt
 # after it (bulkload.sh), so the replica ends with every index schema.sql
@@ -540,9 +540,9 @@ fi
 # rather than a hopper subcommand: no command creates the schema without also
 # starting a server, and this keeps the replica free of a hopper build.
 #
-# A schema that exists is never altered here: a column the publisher gained
-# since is added by replica-heal.sh, and the parity gate below refuses to
-# subscribe while one is missing.
+# A schema that exists is never altered here: a table or column the publisher
+# gained since is added by replica-heal.sh, below, and the parity gate refuses
+# to subscribe while one is still missing.
 schema_ready=$(admin -d "$LOCAL_DB" -tAc \
     "SELECT to_regclass('$REPLICA_SCHEMA.samples') IS NOT NULL" | tr -d '[:space:]')
 if [ "$schema_ready" = "t" ]; then
@@ -560,40 +560,19 @@ else
         || die "could not create schema '$REPLICA_SCHEMA' from $SCHEMA_SQL"
 fi
 
-# --- Remote publication ----------------------------------------------------
-# Reconcile the publisher before creating or refreshing the local
-# subscription: the publication carries exactly REPLICATED_TABLES. A
-# subscription can have a healthy apply worker even when its publication has no
-# tables, so make the membership explicit. SET TABLE also drops what the list
-# no longer names (the legacy public tables, retired 2026-11-15); a subscriber
-# forgets a dropped table on its next REFRESH and keeps its rows. Only issued
-# when the membership differs, so a steady-state run takes no DDL lock on the
-# publisher.
-log "Ensuring remote publication '$PUBLICATION' publishes exactly $REPLICA_SCHEMA.{$(printf '%s' "$REPLICATED_TABLES" | tr ' ' ',')}"
-psql -h "$REMOTE_HOST" -U "$REMOTE_USER" -d "$REMOTE_DB" \
-    -v ON_ERROR_STOP=1 <<SQL
-DO \$\$
-DECLARE
-    target_pub text   := '$PUBLICATION';
-    want       text[] := ARRAY(SELECT format('%I.%I', '$REPLICA_SCHEMA', t)
-                                 FROM unnest(regexp_split_to_array(trim('$REPLICATED_TABLES'), '\s+')) t
-                                ORDER BY 1);
-    have       text[];
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = target_pub) THEN
-        EXECUTE format('CREATE PUBLICATION %I', target_pub);
-        RAISE NOTICE 'created publication %', target_pub;
-    END IF;
-    have := ARRAY(SELECT format('%I.%I', schemaname, tablename)
-                    FROM pg_publication_tables
-                   WHERE pubname = target_pub
-                   ORDER BY 1);
-    IF have IS DISTINCT FROM want THEN
-        EXECUTE format('ALTER PUBLICATION %I SET TABLE %s', target_pub, array_to_string(want, ', '));
-        RAISE NOTICE 'publication % was % and now publishes %', target_pub, have, want;
-    END IF;
-END \$\$;
-SQL
+# --- Publication & schema reconcile ----------------------------------------
+# replica-heal.sh owns both, so make replica and the healer's timer converge
+# the same way: the publication carries the replicated set (replicated-tables.sh)
+# as the publisher's catalog has it, and a published table or column this
+# schema lacks is made from that catalog (2026-12-01: a table the publisher
+# gained stopped this script here, with the subscription already disabled).
+# HEAL_MODE=setup leaves the subscription to the steps below and runs under
+# this script's maintenance flag.
+log "Reconciling publication '$PUBLICATION' and schema '$REPLICA_SCHEMA' with the publisher"
+HEAL_MODE=setup REMOTE_HOST="$REMOTE_HOST" REMOTE_USER="$REMOTE_USER" REMOTE_DB="$REMOTE_DB" \
+LOCAL_DB="$LOCAL_DB" PUBLICATION="$PUBLICATION" REPLICA_SCHEMA="$REPLICA_SCHEMA" PGPASSFILE="$PGPASS" \
+    "$SCRIPT_DIR/replica-heal.sh" \
+    || die "could not reconcile the publication and schema with the publisher (above)"
 
 # --- Schema parity gate ----------------------------------------------------
 # A logical subscriber must have every column on every table the publisher
@@ -644,14 +623,10 @@ $published_tables
 EOF
 
 if [ -n "$missing" ]; then
-    die "local published table(s) are missing replicated column(s):$missing
-       The local schema '$REPLICA_SCHEMA' is behind the publisher: it was made
-       from an older store/schema.sql than the publisher runs. With a
-       subscription, scripts/replica/replica-heal.sh adds published columns from
-       the publisher's catalog; otherwise update this checkout, drop the empty
-       schema (DROP SCHEMA $REPLICA_SCHEMA CASCADE) and re-run make replica.
-       Skipping CREATE/REFRESH SUBSCRIPTION: subscribing now would crash-loop
-       the apply worker and retain WAL on the publisher without bound."
+    die "local published table(s) are missing replicated column(s) after replica-heal.sh:$missing
+       Compare them with the publisher's by hand. Skipping CREATE/REFRESH
+       SUBSCRIPTION: subscribing now would crash-loop the apply worker and
+       retain WAL on the publisher without bound."
 fi
 
 # Column parity is not sufficient: a subscriber-side key that is narrower than

@@ -16,8 +16,10 @@ import (
 // beyond a read. It runs before hopper serves, because the remap rewrites
 // every queued row and hopper is the queue's only writer.
 //
-// A read-only session is left alone: a replica's tables take the
-// publisher's upgrade by replication, and a replica hands out no work.
+// A read-only session is left alone: a replica hands out no work, and a
+// logical replica receives no DDL by replication. Its tables come from
+// scripts/replica/replica-heal.sh, which publishes every table this creates
+// and makes it on the replica from the publisher's catalog.
 func (st *Store) Upgrade(ctx context.Context) error {
 	var readOnly bool
 	if err := st.pool.QueryRow(ctx, `SELECT current_setting('transaction_read_only') = 'on'`).Scan(&readOnly); err != nil {

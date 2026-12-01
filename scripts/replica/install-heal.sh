@@ -286,6 +286,15 @@ if [ "$HEAL" != "$INSTALL_PATH" ]; then
     fi
 fi
 
+# The healer sources the replicated set from beside itself.
+TABLES_SRC="$SCRIPT_DIR/replicated-tables.sh"
+TABLES_DEST="$(dirname -- "$HEAL")/hopper-replicated-tables.sh"
+if [ "$HEAL" != "$SCRIPT_DIR/replica-heal.sh" ]; then
+    as_root install -D -m 0644 "$TABLES_SRC" "$TABLES_DEST" 2>/dev/null \
+        || { warn "could not copy replicated-tables.sh to $TABLES_DEST; the healer will not run"; exit 1; }
+    log "installed replicated set -> $TABLES_DEST"
+fi
+
 # The emitter travels with the healer, to the same postgres-readable place.
 TEXTFILE_EXEC="${REPLICA_TEXTFILE_INSTALL_PATH:-/usr/local/bin/hopper-replica-textfile.sh}"
 if [ -f "$TEXTFILE_SRC" ]; then

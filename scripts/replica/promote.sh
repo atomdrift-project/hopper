@@ -129,15 +129,11 @@ fi
 
 # --- 4. Make this database publishable ------------------------------------
 
-log "Ensuring local publication '$SUBSCRIPTION' publishes $REPLICA_SCHEMA: $REPLICATED_TABLES"
-published=''
-for table in $REPLICATED_TABLES; do
-    table_exists=$(admin -d "$LOCAL_DB" -tAc \
-        "SELECT to_regclass('$REPLICA_SCHEMA.$table') IS NOT NULL" | tr -d '[:space:]')
-    [ "$table_exists" = "t" ] || die "expected replicated table $REPLICA_SCHEMA.$table is missing; this is not a complete replica"
-    published="$published, $REPLICA_SCHEMA.$table"
-done
-published=${published#, }
+# The replicated set as this database holds it (replicated-tables.sh), so
+# replicas of the promoted primary carry what replicas of the old one did.
+published=$(admin -d "$LOCAL_DB" -tA -c "$(replicated_tables_sql)" | paste -sd, - | sed 's/,/, /g')
+[ -n "$published" ] || die "no replicable tables in schema '$REPLICA_SCHEMA'; this is not a replica"
+log "Ensuring local publication '$SUBSCRIPTION' publishes $published"
 pub_exists=$(admin -d "$LOCAL_DB" -tAc \
     "SELECT 1 FROM pg_publication WHERE pubname = '$SUBSCRIPTION'" | tr -d '[:space:]')
 if [ "$pub_exists" = "1" ]; then

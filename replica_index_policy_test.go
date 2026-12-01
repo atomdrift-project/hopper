@@ -7,42 +7,23 @@ import (
 	"testing"
 )
 
-// TestReplicatedTablesAreTheVerdictSchema fails when store/schema.sql gains a
-// table that scripts/replica/replicated-tables.sh neither publishes nor
-// names as unreplicated, or a list names one schema.sql no longer creates. A
-// replica carries every verdict table except the unlogged ones, which a
-// publication cannot carry, and those UNREPLICATED_TABLES names; a table left
-// off both lists would be silently absent on the replica, and setup.sh
-// reconciles the publication to exactly REPLICATED_TABLES.
-func TestReplicatedTablesAreTheVerdictSchema(t *testing.T) {
+// TestUnreplicatedTablesAreLoggedVerdictTables fails when UNREPLICATED_TABLES
+// in scripts/replica/replicated-tables.sh names a table store/schema.sql does
+// not create as a logged table. A replica carries every other logged verdict
+// table by rule, so a stale name there would read as an exclusion that keeps
+// nothing out, and a misspelled one would let the table it meant replicate.
+func TestUnreplicatedTablesAreLoggedVerdictTables(t *testing.T) {
 	src, err := os.ReadFile("scripts/replica/replicated-tables.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tables := func(variable string) map[string]bool {
-		t.Helper()
-		_, rest, found := strings.Cut(string(src), "\n"+variable+"='")
-		if !found {
-			t.Fatalf("%s='...' not found in replicated-tables.sh", variable)
-		}
-		list, _, found := strings.Cut(rest, "'")
-		if !found {
-			t.Fatalf("%s is not closed by a single quote", variable)
-		}
-		names := map[string]bool{}
-		for name := range strings.FieldsSeq(list) {
-			if names[name] {
-				t.Errorf("%s names %s twice", variable, name)
-			}
-			names[name] = true
-		}
-		return names
+	_, rest, found := strings.Cut(string(src), "\nUNREPLICATED_TABLES='")
+	if !found {
+		t.Fatal("UNREPLICATED_TABLES='...' not found in replicated-tables.sh")
 	}
-	published, unpublished := tables("REPLICATED_TABLES"), tables("UNREPLICATED_TABLES")
-	for name := range unpublished {
-		if published[name] {
-			t.Errorf("%s is both replicated and unreplicated", name)
-		}
+	list, _, found := strings.Cut(rest, "'")
+	if !found {
+		t.Fatal("UNREPLICATED_TABLES is not closed by a single quote")
 	}
 
 	schema, err := os.ReadFile("store/schema.sql")
@@ -51,26 +32,17 @@ func TestReplicatedTablesAreTheVerdictSchema(t *testing.T) {
 	}
 	logged := map[string]bool{}
 	for _, m := range regexp.MustCompile(`(?m)^CREATE (UNLOGGED )?TABLE ([a-z0-9_]+)`).FindAllStringSubmatch(string(schema), -1) {
-		if m[1] == "" {
-			logged[m[2]] = true
-		} else if published[m[2]] {
-			t.Errorf("REPLICATED_TABLES names %s, which is UNLOGGED: a publication cannot carry it", m[2])
-		}
+		logged[m[2]] = m[1] == ""
 	}
 	if len(logged) == 0 {
 		t.Fatal("parsed no CREATE TABLE from store/schema.sql — its shape changed")
 	}
-	for name := range logged {
-		if !published[name] && !unpublished[name] {
-			t.Errorf("store/schema.sql creates %s but REPLICATED_TABLES does not publish it, nor UNREPLICATED_TABLES leave it out", name)
+	seen := map[string]bool{}
+	for name := range strings.FieldsSeq(list) {
+		if seen[name] {
+			t.Errorf("UNREPLICATED_TABLES names %s twice", name)
 		}
-	}
-	for name := range published {
-		if !logged[name] {
-			t.Errorf("REPLICATED_TABLES names %s, which store/schema.sql does not create", name)
-		}
-	}
-	for name := range unpublished {
+		seen[name] = true
 		if !logged[name] {
 			t.Errorf("UNREPLICATED_TABLES names %s, which store/schema.sql does not create as a logged table", name)
 		}

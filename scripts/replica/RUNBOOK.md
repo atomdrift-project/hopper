@@ -12,18 +12,24 @@ which have been frozen since the 2026-11-15 migration and are no longer
 published. The rules and procedures below were learned on the legacy `samples`
 table; they apply to any large published table.
 
-- **The set:** `REPLICATED_TABLES` in schema `REPLICA_SCHEMA` (`verdict`), in
-  `scripts/replica/replicated-tables.sh` — every table `store/schema.sql`
-  creates except the UNLOGGED `walk_staging`, which a publication cannot carry.
-  `TestReplicatedTablesAreTheVerdictSchema` fails when the two disagree.
-- **The publication:** `setup.sh` reconciles `hopper_replica` on the publisher
-  to exactly that list (`ALTER PUBLICATION … SET TABLE`, only when it differs).
+- **The set:** every logged table in schema `REPLICA_SCHEMA` (`verdict`)
+  except `UNREPLICATED_TABLES` (`llm_inputs`), by rule, in
+  `scripts/replica/replicated-tables.sh`. UNLOGGED tables are left out because
+  a publication cannot carry them. A table hopper adds replicates without being
+  named anywhere; to keep one off replicas, add it to `UNREPLICATED_TABLES`.
+- **The publication:** `replica-heal.sh` reconciles `hopper_replica` on the
+  publisher to that set on every run (`ALTER PUBLICATION … SET TABLE`, only when
+  it differs), then creates a newly published table on the replica from the
+  publisher's catalog (columns, `NOT NULL`, primary key, indexes, owned by the
+  schema owner) and REFRESHes the subscription to backfill it. So a table
+  hopper's `Upgrade` creates on the primary reaches every replica within a heal
+  interval (1 min), with no deploy step. `setup.sh` runs the same reconcile.
 - **The schema:** on a replica without `verdict.samples`, `setup.sh` runs
   `store/schema.sql` with psql into schema `verdict` owned by `hopper`, in one
   transaction — what hopper's `openStore` does on an empty database. The schema
-  has no migrations: an existing one is never altered by `setup.sh`. A column
-  the publisher gains is added by `replica-heal.sh`; an index or constraint
-  change is applied by hand, as on the publisher.
+  has no migrations: an existing one is never altered by `setup.sh`. A table or
+  column the publisher gains is added by `replica-heal.sh`; an index or
+  constraint change to an existing table is applied by hand, as on the publisher.
 - **The indexes:** every index `store/schema.sql` defines. The legacy
   slim-index policy (`slim-indexes.sh`, `REPLICA_KEEP_INDEXES`) is gone. A fresh
   copy drops the secondary indexes first and rebuilds them as each table
