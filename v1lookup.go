@@ -183,13 +183,12 @@ const (
 // actually reads.
 type LookupFinding struct {
 	ID string `json:"id"`
-	// Desc is a sentence a person reads, and is empty for a trait the analyzer
-	// fired: those are described by the trait id, and the record's Reason
-	// already carries the sentence for the verdict as a whole.
-	//
-	// It exists for findings that are not the analyzer's, where Reason is
-	// either taken by a measured verdict or would be the only place the
-	// evidence could go. See [feedFinding].
+	// Desc is a sentence a person reads: the rule's own line for a trait the
+	// analyzer fired, when the stored verdict carries one (older verdicts
+	// name the trait by id alone), and the evidence itself for a finding that
+	// is not the analyzer's, where Reason is either taken by a measured
+	// verdict or would be the only place the evidence could go. See
+	// [feedFinding].
 	Desc string `json:"desc,omitempty"`
 	Crit int    `json:"crit"`
 }
@@ -202,7 +201,8 @@ type cachedRecord struct {
 	expires time.Time
 }
 
-// LookupRecord returns the corpus's record for an artifact. sha256 wins when
+// LookupRecord returns the corpus's record for an artifact, settled by its
+// review when it has one, as [LookupStore] settles its own. sha256 wins when
 // both keys are given: it names exact bytes, where a PURL names whatever
 // release the corpus holds for that version — usually the same artifact, not
 // necessarily the one being asked about.
@@ -230,6 +230,7 @@ func (db *DB) LookupRecord(ctx context.Context, sha256, base, version string) (*
 				return nil, 0, err
 			}
 			rec, ttl := db.corroborate(ctx, recordOf(sample), sample.Corroborated, sample.Version, sample.SHA256, sample.PURLBase)
+			applyReview(rec, sample.Label, sample.LabelSource)
 			return rec, ttl, nil
 		})
 		if err == nil {
@@ -251,6 +252,7 @@ func (db *DB) LookupRecord(ctx context.Context, sha256, base, version string) (*
 			return nil, 0, err
 		}
 		rec, ttl := db.corroborate(ctx, recordOf(sample), sample.Corroborated, sample.Version, sample.SHA256, sample.PURLBase)
+		applyReview(rec, sample.Label, sample.LabelSource)
 		return rec, ttl, nil
 	})
 }
@@ -465,15 +467,16 @@ func (ix *recordIndex) pruneLocked(pool *fido.Cache[string, *cachedRecord]) {
 	ix.pruneAt = max(2*ix.n, 2*recordCacheSize)
 }
 
-// recordSampleCols is every column [recordOf] and [DB.corroborate] read, and
-// nothing else. The record path used to load the full sample row, cleave_result
+// recordSampleCols is every column [recordOf], [DB.corroborate] and
+// [applyReview] read, and nothing else. The record path used to load the full sample row, cleave_result
 // included — 34 kB average compressed on a package row (2026-09-24), detoasted
 // and shipped to hopper on every record-cache miss only to test that it was
 // non-empty. Its presence is the one fact needed, and is selected as such.
 // Shared by both backends: every expression here is portable.
 const recordSampleCols = `sha256, ecosystem, domain, package, version, purl_base,
 	litmus_result, llm_result, traits_version, analyzed_at,
-	COALESCE(top_traits, ''), corroborated, cleave_result IS NOT NULL`
+	COALESCE(top_traits, ''), corroborated, cleave_result IS NOT NULL,
+	COALESCE(label, ''), COALESCE(label_source, '')`
 
 // recordSampleBySHA256 loads the record projection for one digest. It bypasses
 // the sample pool on purpose: the record pool above it already caches the
@@ -558,7 +561,7 @@ func (db *DB) recordSample(ctx context.Context, query string, args ...any) (*Sam
 		err = db.pool.QueryRow(ctx, query, args...).Scan(
 			&s.SHA256, &s.Ecosystem, &s.Domain, &s.Package, &s.Version, &s.PURLBase,
 			&s.LitmusResult, &s.LLMResult, &s.TraitsVersion, &s.AnalyzedAt,
-			&s.TopTraits, &s.Corroborated, &hasCleave)
+			&s.TopTraits, &s.Corroborated, &hasCleave, &s.Label, &s.LabelSource)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -568,7 +571,7 @@ func (db *DB) recordSample(ctx context.Context, query string, args ...any) (*Sam
 		err = db.lite.QueryRowContext(ctx, query, args...).Scan(
 			&s.SHA256, &s.Ecosystem, &s.Domain, &s.Package, &s.Version, &s.PURLBase,
 			&litmus, &llm, &s.TraitsVersion, &analyzedAt,
-			&s.TopTraits, &s.Corroborated, &hasCleave)
+			&s.TopTraits, &s.Corroborated, &hasCleave, &s.Label, &s.LabelSource)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -605,7 +608,7 @@ func RecordOfStore(r *store.Record) *LookupRecord {
 		out.State = StateAnalyzed
 	}
 	for _, f := range r.Findings {
-		out.Findings = append(out.Findings, LookupFinding{ID: f.ID, Crit: f.Crit})
+		out.Findings = append(out.Findings, LookupFinding{ID: f.ID, Desc: f.Desc, Crit: f.Crit})
 	}
 	if strings.HasPrefix(r.Name, "pkg:") {
 		// The version goes before any qualifier, as a PURL spells it.

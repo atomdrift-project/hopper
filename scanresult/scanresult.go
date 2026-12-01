@@ -431,9 +431,12 @@ func opinion(obj json.RawMessage) (ok bool, err error) {
 }
 
 // Finding is one of a file's strongest traits, as a verdict's top lists
-// them: crit 4 is suspicious, 5 hostile.
+// them: crit 4 is suspicious, 5 hostile. Desc is the rule's one line, when
+// the scanner had room for it: a reader of the verdict need not hold the
+// rules to say what the id means.
 type Finding struct {
 	ID   string `json:"id"`
+	Desc string `json:"desc,omitempty"`
 	Crit int    `json:"crit"`
 }
 

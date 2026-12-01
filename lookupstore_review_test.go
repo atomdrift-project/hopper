@@ -1,6 +1,13 @@
 package hopper
 
-import "testing"
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/atomdrift-project/hopper/store"
+)
 
 func TestApplyReview(t *testing.T) {
 	for _, tc := range []struct {
@@ -40,5 +47,62 @@ func TestApplyReview(t *testing.T) {
 				t.Errorf("reviewed %+v, want none", out.Reviewed)
 			}
 		})
+	}
+}
+
+// The legacy tables answer with the review as the verdict store does: one
+// artifact reads the same whichever path serves it.
+func TestLookupRecordAppliesAReview(t *testing.T) {
+	ctx := context.Background()
+	db := mustTestDB(t, ctx)
+
+	for _, tc := range []struct {
+		sha, label, source string
+		want               int
+		reviewed           bool
+	}{
+		{strings.Repeat("1", 64), ReviewGood, "triage", -1, true},
+		{strings.Repeat("2", 64), ReviewDualUse, "triage/batch-1", 3, true},
+		{strings.Repeat("3", 64), ReviewGood, "harvest", 3, false},
+	} {
+		if err := db.InsertSample(ctx, &Sample{
+			SHA256: tc.sha, Path: "incoming/" + tc.sha + ".tgz", Source: "forager",
+			Label: tc.label, LabelSource: tc.source,
+		}); err != nil {
+			t.Fatalf("InsertSample: %v", err)
+		}
+		if err := db.UpdateLitmusResult(ctx, tc.sha, []byte(`{"v":"7","lvl":3,"eng":"2.8.0"}`)); err != nil {
+			t.Fatalf("UpdateLitmusResult: %v", err)
+		}
+		rec, err := db.LookupRecord(ctx, tc.sha, "", "")
+		if err != nil {
+			t.Fatalf("LookupRecord: %v", err)
+		}
+		if rec.FiresAt == nil || *rec.FiresAt != tc.want {
+			t.Errorf("%s from %s: fires_at %v, want %d", tc.label, tc.source, rec.FiresAt, tc.want)
+		}
+		if got := rec.Reviewed != nil && rec.Reviewed.Label == tc.label; got != tc.reviewed {
+			t.Errorf("%s from %s: reviewed %+v", tc.label, tc.source, rec.Reviewed)
+		}
+	}
+}
+
+// A stored finding's description reaches the lookup, so a reader without the
+// rules can say what the id means; one stored without it is named by id.
+func TestRecordOfStoreRelaysAFindingsDescription(t *testing.T) {
+	level := 0
+	out := RecordOfStore(&store.Record{
+		SHA256: make([]byte, 32), FiresAt: &level, Analyzed: true,
+		Findings: []store.Finding{
+			{ID: "objectives/c2/shell::reverse", Crit: 5, Desc: "Builds a reverse shell"},
+			{ID: "objectives/exfil/creds::post", Crit: 4},
+		},
+	})
+	want := []LookupFinding{
+		{ID: "objectives/c2/shell::reverse", Crit: 5, Desc: "Builds a reverse shell"},
+		{ID: "objectives/exfil/creds::post", Crit: 4},
+	}
+	if !slices.Equal(out.Findings, want) {
+		t.Errorf("findings %+v, want %+v", out.Findings, want)
 	}
 }
