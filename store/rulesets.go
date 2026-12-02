@@ -41,3 +41,41 @@ func (st *Store) noteRuleset(ctx context.Context, s scanresult.Stamp) {
 	}
 	st.noted.Store(s.Ruleset, struct{}{})
 }
+
+// RulesetDate is when a ruleset's traits were committed, and the feed that
+// carried them.
+type RulesetDate struct {
+	Committed time.Time
+	Feed      string
+}
+
+// RulesetDates dates the rulesets that workers name by a prefix of the
+// commit: older workers report five characters, newer ones the whole commit.
+// A prefix no recorded ruleset starts with is absent from the result. One
+// that several start with takes the newest, so a collision can hide a stale
+// worker but never page for a current one; whole commits do not collide.
+// Callers pass only hex prefixes.
+func (st *Store) RulesetDates(ctx context.Context, prefixes []string) (map[string]RulesetDate, error) {
+	out := map[string]RulesetDate{}
+	if len(prefixes) == 0 {
+		return out, nil
+	}
+	rows, err := st.pool.Query(ctx, `SELECT DISTINCT ON (p) p, r.committed_at, r.feed
+		FROM unnest($1::text[]) AS p
+		JOIN rulesets r ON left(r.ruleset, length(p)) = p
+		ORDER BY p, r.committed_at DESC`, prefixes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var prefix string
+		var d RulesetDate
+		if err := rows.Scan(&prefix, &d.Committed, &d.Feed); err != nil {
+			return nil, err
+		}
+		d.Committed = d.Committed.UTC()
+		out[prefix] = d
+	}
+	return out, rows.Err()
+}

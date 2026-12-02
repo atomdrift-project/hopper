@@ -85,6 +85,7 @@ type webDashboard struct {
 	newestATCache    *fido.Cache[string, time.Time]
 	metrics          *metricsStore
 	litmus           *litmusServer
+	rulesets         rulesetDater // dates workers' rules for the rules-age gauges
 	traitsVersion    string
 	samples          []throughputSample
 	stages           []*startupStage

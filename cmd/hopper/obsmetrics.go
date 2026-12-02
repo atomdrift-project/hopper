@@ -67,6 +67,8 @@ type instruments struct {
 	wAnalyzed, wErrors, wErrorsRecent                            metric.Int64Observable
 	wClaimed, wReleased                                          metric.Int64Observable
 	wInfo                                                        metric.Int64Observable
+	wRulesAge                                                    metric.Float64Observable
+	wRulesDated                                                  metric.Int64Observable
 	localUp, localRestarts                                       metric.Int64Observable
 	localMem, localMemBudget                                     metric.Int64Observable
 	extractInUse, extractMax                                     metric.Int64Observable
@@ -570,6 +572,15 @@ func (wd *webDashboard) registerMetrics(meter metric.Meter) error {
 		// every worker's slot count and /analyze latency rose thirtyfold; the
 		// only record of when each box picked it up was a systemd journal.
 		wInfo: gauge("hopper.worker.info", "1 for every known worker, carrying the scan version it last reported as a label.", ""),
+		// How old the rules each worker analyzes with are, from the commit
+		// time uploads recorded for the ruleset it names. A worker the
+		// rulesets table cannot date is rules_dated 0 and has no age: a build
+		// from before uploads carried the commit time, or one naming rules no
+		// upload has. Both are worth a page, since a worker that never
+		// updates its rules looks perfectly healthy everywhere else: on
+		// 2026-12-01 three hosts on an old postdoc were on 8-day-old rules.
+		wRulesAge:   fgauge("hopper.worker.rules_age", "Seconds since the rules the worker analyzes with were committed, by feed.", "s"),
+		wRulesDated: gauge("hopper.worker.rules_dated", "1 when the worker's rules have a known commit time, 0 when they do not.", ""),
 
 		// Local scan (litmus) worker liveness. up is the signal for the
 		// "local worker down" alert; restarts trends supervisor churn.
@@ -730,6 +741,11 @@ func (wd *webDashboard) observe(ctx context.Context, observer metric.Observer, i
 			observer.ObserveInt64(in.wInfo, 1, metric.WithAttributes(
 				attribute.String("worker", ws.Name),
 				attribute.String("version", cmp.Or(ws.Version, "unknown"))))
+		}
+		// Only with the verdict store, which holds the rulesets table: in
+		// legacy mode every worker would read undated.
+		if api != nil && api.results != nil {
+			wd.observeRulesAges(ctx, observer, in, api.results, workers, now)
 		}
 	}
 
@@ -947,4 +963,95 @@ func (wd *webDashboard) observeLegacy(cctx context.Context, observer metric.Obse
 			observer.ObserveFloat64(in.readyLag, max(h.LatestAdded.Sub(h.LatestReady).Seconds(), 0))
 		}
 	}
+}
+
+// observeRulesAges records each worker's rules age, or that it has none.
+func (wd *webDashboard) observeRulesAges(
+	ctx context.Context, observer metric.Observer, in *instruments,
+	st *store.Store, workers []namedWorkerStats, now time.Time,
+) {
+	prefixes := make([]string, 0, len(workers))
+	for i := range workers {
+		if isCommitPrefix(workers[i].Traits) {
+			prefixes = append(prefixes, workers[i].Traits)
+		}
+	}
+	cctx, cancel := context.WithTimeout(ctx, metricsCollectTimeout)
+	defer cancel()
+	dates := wd.rulesets.dates(cctx, st, prefixes, now)
+	for i := range workers {
+		ws := &workers[i]
+		d, ok := dates[ws.Traits]
+		var dated int64
+		if ok {
+			dated = 1
+			observer.ObserveFloat64(in.wRulesAge, now.Sub(d.Committed).Seconds(), metric.WithAttributes(
+				attribute.String("worker", ws.Name), attribute.String("feed", d.Feed)))
+		}
+		observer.ObserveInt64(in.wRulesDated, dated, metric.WithAttributes(attribute.String("worker", ws.Name)))
+	}
+}
+
+// isCommitPrefix reports whether s can name a ruleset: 5 to 40 lowercase hex
+// characters. Workers report it as an unvalidated query parameter.
+func isCommitPrefix(s string) bool {
+	if len(s) < 5 || len(s) > 40 {
+		return false
+	}
+	for _, c := range []byte(s) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// rulesetDater dates the rulesets workers name, for the rules-age gauges. A
+// ruleset's commit time never changes, so a date found is kept while some
+// worker still names it; a prefix with none is asked again at most once per
+// [rulesetRetry], since a new ruleset is dated by the first upload under it.
+type rulesetDater struct {
+	known map[string]store.RulesetDate
+	asked map[string]time.Time
+	mu    sync.Mutex
+}
+
+// rulesetRetry is how long an undated prefix waits before the table is asked
+// about it again.
+const rulesetRetry = time.Minute
+
+// dates returns the dates known for prefixes, asking the store about those
+// not yet known and not asked within [rulesetRetry]. A failed query leaves
+// them undated until the next try; it is logged, never fatal to a scrape.
+func (d *rulesetDater) dates(ctx context.Context, st *store.Store, prefixes []string, now time.Time) map[string]store.RulesetDate {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	known := make(map[string]store.RulesetDate, len(prefixes))
+	asked := make(map[string]time.Time, len(prefixes))
+	var ask []string
+	for _, p := range prefixes {
+		if date, ok := d.known[p]; ok {
+			known[p] = date
+			continue
+		}
+		if at, ok := d.asked[p]; ok && now.Sub(at) < rulesetRetry {
+			asked[p] = at
+			continue
+		}
+		ask = append(ask, p)
+		asked[p] = now
+	}
+	if len(ask) > 0 {
+		found, err := st.RulesetDates(ctx, ask)
+		if err != nil {
+			slog.WarnContext(ctx, "metrics: worker rulesets not dated", "prefixes", len(ask), "error", err)
+		}
+		for p, date := range found {
+			known[p] = date
+			delete(asked, p)
+		}
+	}
+	// Only what current workers name is kept, so neither map outgrows them.
+	d.known, d.asked = known, asked
+	return known
 }

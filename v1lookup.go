@@ -103,12 +103,12 @@ type LookupRecord struct {
 	// thousands of dependency re-scans per hour whose stores all logged
 	// "re-analysis learned nothing").
 	TraitsVersion *string `json:"traits_version"`
-	// TraitsAt is when that ruleset's traits were committed, and Feed the
-	// rule feed carrying them: together, whether the rules are newer than a
-	// reader's own. Null when no upload said, which a reader must not take
-	// for newer.
+	// TraitsAt is when that ruleset's traits were written: later than a
+	// reader's own means newer rules, on whichever feed, since every feed
+	// dates a ruleset by its rules (the open-source roll-up by the commit it
+	// promotes). Null when no upload said, which a reader must not take for
+	// newer.
 	TraitsAt   *string `json:"traits_at"`
-	Feed       *string `json:"feed"`
 	AnalyzedAt *string `json:"analyzed_at"`
 	Reason     *string `json:"reason"`
 	// Reviewed is the review that settled these bytes, absent when none did.
@@ -627,9 +627,9 @@ func RecordOfStore(r *store.Record) *LookupRecord {
 		at := r.ScannedAt.UTC().Format(time.RFC3339)
 		out.AnalyzedAt = &at
 	}
-	if !r.RulesetAt.IsZero() && r.Feed != "" {
-		at, feed := r.RulesetAt.UTC().Format(time.RFC3339), r.Feed
-		out.TraitsAt, out.Feed = &at, &feed
+	if !r.RulesetAt.IsZero() {
+		at := r.RulesetAt.UTC().Format(time.RFC3339)
+		out.TraitsAt = &at
 	}
 	return out
 }

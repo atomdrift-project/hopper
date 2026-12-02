@@ -73,3 +73,49 @@ func TestRulesets(t *testing.T) {
 		})
 	}
 }
+
+// Workers name their ruleset by a prefix, five characters from older builds
+// and the whole commit from newer ones; either finds its date, a prefix
+// nothing starts with finds nothing, and a prefix several rulesets share
+// takes the newest.
+func TestRulesetDates(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	for _, row := range []struct {
+		ruleset string
+		at      time.Time
+		feed    string
+	}{
+		{"b8b45d723ac354d11a4cbfceadd154e204eda804", time.Date(2026, 12, 1, 17, 30, 48, 0, time.UTC), "zero-day"},
+		{"d16ff354d6f29a44385873833cb83c3ff30c6120", time.Date(2026, 11, 23, 12, 10, 38, 0, time.UTC), "zero-day"},
+		{"d16ff999999999999999999999999999999999aa", time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC), "oss"},
+	} {
+		if _, err := st.pool.Exec(ctx, `INSERT INTO rulesets (ruleset, committed_at, feed) VALUES ($1, $2, $3)`,
+			row.ruleset, row.at, row.feed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := st.RulesetDates(ctx, []string{
+		"b8b45", "b8b45d723ac354d11a4cbfceadd154e204eda804", "d16ff354d6f", "d16ff", "7926e",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]RulesetDate{
+		"b8b45": {time.Date(2026, 12, 1, 17, 30, 48, 0, time.UTC), "zero-day"},
+		"b8b45d723ac354d11a4cbfceadd154e204eda804": {time.Date(2026, 12, 1, 17, 30, 48, 0, time.UTC), "zero-day"},
+		"d16ff354d6f": {time.Date(2026, 11, 23, 12, 10, 38, 0, time.UTC), "zero-day"},
+		"d16ff":       {time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC), "oss"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("dated %d prefixes, want %d: %v", len(got), len(want), got)
+	}
+	for prefix, w := range want {
+		if g, ok := got[prefix]; !ok || !g.Committed.Equal(w.Committed) || g.Feed != w.Feed {
+			t.Errorf("%s = %+v, want %+v", prefix, g, w)
+		}
+	}
+	if empty, err := st.RulesetDates(ctx, nil); err != nil || len(empty) != 0 {
+		t.Errorf("no prefixes: %v %v", empty, err)
+	}
+}
