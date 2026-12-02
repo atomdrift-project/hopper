@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Enumeration finds the files a pass must consider, reading as little as it
@@ -129,7 +130,7 @@ func startEnumeration(ctx context.Context, dir string, newerThan time.Time, cach
 	done := make(chan error, 1)
 	go func() {
 		defer close(ch)
-		err := enumerate(ctx, dir, newerThan, cache, func(lp labeledPath) bool {
+		skips, err := enumerate(ctx, dir, newerThan, cache, func(lp labeledPath) bool {
 			select {
 			case ch <- lp:
 				return true
@@ -139,6 +140,9 @@ func startEnumeration(ctx context.Context, dir string, newerThan time.Time, cach
 		})
 		if ctx.Err() == nil {
 			setEnumerationHealth(dir, newerThan.IsZero(), err == nil)
+			if err == nil {
+				setWalkSkips(dir, newerThan.IsZero(), skips)
+			}
 		}
 		if err != nil {
 			slog.Warn("list files failed", "dir", dir, "error", err)
@@ -155,22 +159,37 @@ func startEnumeration(ctx context.Context, dir string, newerThan time.Time, cach
 // something worth naming.
 const walkStallReport = 30 * time.Minute
 
+// walkSkips counts what one enumeration skipped, by reason.
+type walkSkips struct {
+	unreadable   int64 // entries the walk could not list or stat
+	unclassified int64 // files in batches postdoc failed to classify
+	nonUTF8      int64 // files whose path is not UTF-8
+}
+
 // enumerate walks dir, emitting known files at once and unknown ones once
-// postdoc has classified them. It returns an error when the walk cannot vouch
-// for having seen every file: an unreadable directory or entry, or a batch
-// postdoc failed to classify. Ingestion of what was emitted stands either way;
-// only reconciliation, which infers absence, needs the walk to be whole.
-func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hashCache, emit func(labeledPath) bool) error {
+// postdoc has classified them. It fails only when dir itself cannot be walked
+// or ctx ends. A file it cannot vouch for — an unreadable entry, a batch
+// postdoc failed to classify, a path that is not UTF-8 — is skipped, counted
+// in what it returns and logged, and the next walk tries it again. Skipping one does not
+// mislead reconciliation, which retires an unseen path only once it is gone
+// from disk.
+//
+// A path that is not UTF-8 is skipped before postdoc sees it: postdoc refuses
+// such an argument, failing the whole batch it rides in, and the store keeps
+// paths as text and refuses it anyway.
+func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hashCache, emit func(labeledPath) bool) (walkSkips, error) {
 	start := time.Now()
 	// cleave's --newer-than compared whole seconds; keep its boundary so a file
 	// written in the cutoff's second is never skipped.
 	newerThan = newerThan.Truncate(time.Second)
 	unknown := &classifier{emit: emit}
 	var (
-		known, unreadable int64
-		firstUnreadable   error
-		current           atomic.Pointer[string]
-		seen              atomic.Int64 // read by the stall report
+		known           int64
+		skips           walkSkips
+		firstUnreadable error
+		firstNonUTF8    string
+		current         atomic.Pointer[string]
+		seen            atomic.Int64 // read by the stall report
 	)
 
 	stop := make(chan struct{})
@@ -191,7 +210,7 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 	current.Store(&dir)
 
 	unreadableEntry := func(path string, err error) {
-		unreadable++
+		skips.unreadable++
 		if firstUnreadable == nil {
 			firstUnreadable = err
 		}
@@ -221,6 +240,14 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 			return nil
 		}
 		if !d.Type().IsRegular() || notASample(path) {
+			return nil
+		}
+		if !utf8.ValidString(path) {
+			skips.nonUTF8++
+			if firstNonUTF8 == "" {
+				firstNonUTF8 = path
+			}
+			slog.Debug("path is not UTF-8; skipped", "path", path)
 			return nil
 		}
 		info, err := d.Info()
@@ -260,18 +287,22 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 	if walkErr == nil {
 		unknown.flush(ctx)
 	}
+	skips.unclassified = unknown.failed
 
 	// A notice, not info: one line per pool per pass, and the only record of
 	// how long walks take on a host that keeps notices and worse.
 	slog.Log(ctx, levelNotice, "walked", "dir", dir, "files", seen.Load(), "known", known, "classified", unknown.classified,
-		"samples", unknown.samples, "unrecognized", unknown.classified-unknown.samples, "unreadable", unreadable,
-		"incremental", !newerThan.IsZero(), "elapsed", time.Since(start).Round(time.Millisecond))
-
-	var unreadableErr error
-	if unreadable > 0 {
-		unreadableErr = fmt.Errorf("%d unreadable entries under %s, first: %w", unreadable, dir, firstUnreadable)
+		"samples", unknown.samples, "unrecognized", unknown.classified-unknown.samples, "unclassified", skips.unclassified,
+		"unreadable", skips.unreadable, "non_utf8", skips.nonUTF8, "incremental", !newerThan.IsZero(),
+		"elapsed", time.Since(start).Round(time.Millisecond))
+	if skips.unreadable > 0 {
+		slog.Warn("entries skipped: unreadable", "dir", dir, "entries", skips.unreadable, "first", firstUnreadable)
 	}
-	return errors.Join(walkErr, unreadableErr, unknown.err)
+	if skips.nonUTF8 > 0 {
+		// Renaming such a file to UTF-8 lets the next walk ingest it.
+		slog.Warn("files skipped: path is not UTF-8", "dir", dir, "files", skips.nonUTF8, "first", firstNonUTF8)
+	}
+	return skips, walkErr
 }
 
 // classifyBatch is how many unknown files one postdoc run classifies: enough to
@@ -282,10 +313,9 @@ const classifyBatch = 256
 // classifier gathers files the hash cache does not know and emits those
 // postdoc recognizes as samples, a batch at a time.
 type classifier struct {
-	emit                func(labeledPath) bool
-	err                 error // every batch postdoc failed to classify
-	batch               []labeledPath
-	classified, samples int64
+	emit                        func(labeledPath) bool
+	batch                       []labeledPath
+	classified, samples, failed int64 // failed: files in batches postdoc could not classify
 }
 
 // add queues lp, classifying the batch once it is full. It reports false when
@@ -299,8 +329,7 @@ func (c *classifier) add(ctx context.Context, lp labeledPath) bool {
 }
 
 // flush classifies the queued files and emits the samples among them. A batch
-// postdoc cannot classify is dropped and recorded in c.err: its files are
-// retried by the next walk, and this one cannot vouch for them.
+// postdoc cannot classify is skipped and counted; the next walk retries it.
 func (c *classifier) flush(ctx context.Context) bool {
 	if len(c.batch) == 0 {
 		return true
@@ -315,7 +344,7 @@ func (c *classifier) flush(ctx context.Context) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		c.err = errors.Join(c.err, err)
+		c.failed += int64(len(paths))
 		slog.Warn("classify failed; these files wait for the next walk",
 			"files", len(paths), "first", paths[0], "error", err)
 		return true

@@ -156,6 +156,9 @@ type LookupRaiser struct {
 	Kind    string `json:"kind"`
 	Name    string `json:"name,omitempty"`
 	Version string `json:"version,omitempty"`
+	// Path is where a member sits inside the artifact: its path in each
+	// archive on the way down, joined by "!!". Empty for a reference.
+	Path string `json:"path,omitempty"`
 	// Why is RaisedDetected when atomscan holds it hostile, RaisedCorroborated
 	// when the ledger convicts it.
 	Why string `json:"why"`
@@ -176,13 +179,18 @@ const (
 // LookupFinding is one of the artifact's strongest traits. crit is 4
 // suspicious, 5 hostile; id is stable and descriptive enough to show someone.
 //
-// Sourced from the top_traits column, which a trigger maintains on every result
-// write as the worst three traits at crit >= 4. That means no file, offset or
-// line: those live in cleave_result, the largest column hopper holds and the
-// one this path exists to avoid reading. Reason carries the sentence a person
-// actually reads.
+// Sourced from the stored verdict's summary, the worst three traits at
+// crit >= 4. Where each matched comes from atomscan's stored report, read
+// only for an answer that has such a trait (see [placeFindings]); the legacy
+// tables answer without it. Reason carries the sentence a person actually
+// reads.
 type LookupFinding struct {
 	ID string `json:"id"`
+	// Off is the byte in the artifact where the trait first matched, and Line
+	// its 1-based line in a text file (0 in a binary). Both are absent where
+	// the stored report kept no context around the match: nothing there a
+	// reader could be shown.
+	Off *int64 `json:"off,omitempty"`
 	// Desc is a sentence a person reads: the rule's own line for a trait the
 	// analyzer fired, when the stored verdict carries one (older verdicts
 	// name the trait by id alone), and the evidence itself for a finding that
@@ -191,6 +199,7 @@ type LookupFinding struct {
 	// [feedFinding].
 	Desc string `json:"desc,omitempty"`
 	Crit int    `json:"crit"`
+	Line int64  `json:"line,omitempty"`
 }
 
 // cachedRecord is a record and, for an absent one, when to stop believing it.

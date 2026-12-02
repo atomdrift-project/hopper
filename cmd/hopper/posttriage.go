@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/atomdrift-project/hopper"
+	"github.com/atomdrift-project/hopper/store"
 )
 
 // post-triage closes the triage loop. After an operator (or an /xtriage-*
@@ -444,20 +445,18 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 	}
 	res.OldPath = oldRel
 
-	if verdict.OldPath == "" {
-		// Stateless clients omit old_path and can use the terminal label/tree as
-		// their idempotency key. Exact-location clients retain the old row until
-		// source cleanup, so they must proceed through MoveLocation on retries.
-		switch {
-		case verdict.Verdict != "" && samp.Label == verdict.Verdict,
-			verdict.Ruling == "good" && samp.Label == "good",
-			verdict.Ruling == "bad" && samp.Label == "bad",
-			verdict.Ruling == "sighted" && samp.Label == "sighted" && strings.HasPrefix(oldRel, sightedTree+"/"),
-			verdict.Ruling == "inconclusive" && samp.Label == "inconclusive" && strings.HasPrefix(oldRel, inconclusiveTree+"/"),
-			verdict.Ruling == "dual-use" && samp.Label == "dual-use" && strings.HasPrefix(oldRel, dualUseTree+"/"):
-			res.Status = "noop"
-			return res
-		}
+	// An operator's verdict that agrees with a label a pool set (harvest,
+	// forager, a feed) is still a review. It is recorded in place, so
+	// lookups serve the label as reviewed (store.Reviewed), rather than
+	// dropped as a no-op that leaves the pool's word standing.
+	confirms := verdict.Verdict != "" && samp.Label == verdict.Verdict && !store.Reviewed(samp.LabelSource)
+
+	// Stateless clients omit old_path and can use the terminal label/tree as
+	// their idempotency key. Exact-location clients retain the old row until
+	// source cleanup, so they must proceed through MoveLocation on retries.
+	if verdict.OldPath == "" && !confirms && alreadyRuled(samp.Label, oldRel, verdict) {
+		res.Status = "noop"
+		return res
 	}
 
 	plan, err := s.triagePlan(samp, oldRel, verdict)
@@ -466,7 +465,7 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 		return res
 	}
 	res.NewPath = plan.newRel
-	if oldRel == plan.newRel && (plan.label == "" || plan.label == samp.Label) {
+	if oldRel == plan.newRel && (plan.label == "" || plan.label == samp.Label) && !confirms {
 		res.Status = "noop"
 		return res
 	}
@@ -545,7 +544,7 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 	// overwrite the attribution of whoever actually made the call: a sample
 	// cyclotron judged would come back reading "promoter" purely because
 	// something moved its bytes off a full disk.
-	if plan.label != "" && plan.label != samp.Label {
+	if plan.label != "" && (plan.label != samp.Label || confirms) {
 		relabel = &hopper.LocationRelabel{Label: plan.label, Source: plan.source}
 	}
 	result, err := hopper.MoveLocation(ctx, s.catalog(), hopper.MoveLocationOptions{
@@ -567,6 +566,25 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 	res.SourceRemoved = result.SourceRemoved
 	res.Status = "moved"
 	return res
+}
+
+// alreadyRuled reports whether a sample labelled label at oldRel already
+// carries what verdict asks for: the label, and for the rulings whose pools
+// are trees of their own, a place in that tree.
+func alreadyRuled(label, oldRel string, verdict triageVerdict) bool {
+	switch {
+	case verdict.Verdict != "":
+		return label == verdict.Verdict
+	case verdict.Ruling == "good", verdict.Ruling == "bad":
+		return label == verdict.Ruling
+	case verdict.Ruling == "sighted":
+		return label == "sighted" && strings.HasPrefix(oldRel, sightedTree+"/")
+	case verdict.Ruling == "inconclusive":
+		return label == "inconclusive" && strings.HasPrefix(oldRel, inconclusiveTree+"/")
+	case verdict.Ruling == "dual-use":
+		return label == "dual-use" && strings.HasPrefix(oldRel, dualUseTree+"/")
+	}
+	return false
 }
 
 // recoverAbsent looks for a file whose recorded path is empty where file
@@ -661,6 +679,11 @@ func (*apiServer) triagePlan(samp *hopper.Sample, oldRel string, v triageVerdict
 	case "good", "bad":
 	default:
 		return placement{}, errors.New(`verdict must be "good" or "bad"`)
+	}
+	// A verdict that agrees with the label is not a rescue from a wrong one:
+	// the file stays where it is, and only the attribution becomes triage's.
+	if v.Verdict == samp.Label {
+		return placement{newRel: oldRel, label: v.Verdict, source: "triage"}, nil
 	}
 	// Bucket records the wrong label the file is being rescued from, so a
 	// good→bad correction lands in bad/mislabeled-good and bad→good in

@@ -356,7 +356,7 @@ func TestWalkFilesSkipsMarkers(t *testing.T) {
 	mustWriteFile(t, filepath.Join(dir, ".forager-0123456789abcdef0123456789abcdef.tmp"), []byte("partial download"))
 	mustWriteFile(t, filepath.Join(dir, ".abc.sidecar.json"), []byte("{}"))
 	var got []string
-	err := enumerate(t.Context(), dir, time.Time{}, nil, func(lp labeledPath) bool {
+	_, err := enumerate(t.Context(), dir, time.Time{}, nil, func(lp labeledPath) bool {
 		got = append(got, filepath.Base(lp.path))
 		return true
 	})
@@ -1146,7 +1146,7 @@ func TestWalkFilesSkipsGitDir(t *testing.T) {
 	mustWriteFile(t, filepath.Join(dir, "sample.bin"), []byte("real sample!!!"))
 
 	var got []string
-	err := enumerate(t.Context(), dir, time.Time{}, nil, func(lp labeledPath) bool {
+	_, err := enumerate(t.Context(), dir, time.Time{}, nil, func(lp labeledPath) bool {
 		got = append(got, filepath.Base(lp.path))
 		return true
 	})
@@ -1376,7 +1376,9 @@ func TestLoadDirWithCache(t *testing.T) {
 	}
 }
 
-func TestLoadSkipsReconcileAfterEnumerationFailure(t *testing.T) {
+// A batch postdoc cannot classify is skipped, not fatal: reconciliation still
+// runs and retires a file that is really gone.
+func TestLoadReconcilesPastClassifyFailure(t *testing.T) {
 	ctx := t.Context()
 	db, err := hopper.Open(ctx, filepath.Join(t.TempDir(), "test.db"), "hopper-test")
 	if err != nil {
@@ -1397,8 +1399,7 @@ func TestLoadSkipsReconcileAfterEnumerationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A file the cache does not know, which postdoc then fails to classify:
-	// the walk cannot vouch for it, so nothing may be inferred absent.
+	// A file the cache does not know, which postdoc then fails to classify.
 	mustWriteFile(t, filepath.Join(good, "new.bin"), []byte("an unclassified sample"))
 	original := classifyFiles
 	classifyFiles = func(context.Context, []string) (map[string]string, error) {
@@ -1413,8 +1414,8 @@ func TestLoadSkipsReconcileAfterEnumerationFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Skip != "" {
-		t.Fatalf("skip = %q after failed enumeration, want unchanged", got.Skip)
+	if got.Skip != "missing" {
+		t.Fatalf("skip = %q after a skipped classify batch, want missing: reconcile must still run", got.Skip)
 	}
 }
 

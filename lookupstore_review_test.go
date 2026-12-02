@@ -22,6 +22,9 @@ func TestApplyReview(t *testing.T) {
 		{ReviewGood, "harvest", nil, false},
 		{ReviewGood, "triage/pool-review-20261029/best_guess", nil, false},
 		{ReviewBad, "poppy:top10000:npm:rank4404:clean", nil, false},
+		{ReviewBad, "cyclotron:unconvicted-hostile", new(0), true},
+		{ReviewGood, "promoter", new(-1), true},
+		{ReviewBad, "forager", nil, false},
 	} {
 		t.Run(tc.label+" from "+tc.source, func(t *testing.T) {
 			measured := "Typosquatted malicious package"

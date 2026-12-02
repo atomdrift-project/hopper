@@ -3,9 +3,11 @@ package hopper
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/atomdrift-project/hopper/store"
@@ -57,6 +59,18 @@ func LookupStore(ctx context.Context, st *store.Store, sha, base, version string
 
 	out := RecordOfStore(rec)
 	Corroborate(out, storeLedger(ctx, st, hex.EncodeToString(rec.SHA256), rec.Name), rec.Version)
+	// Where the traits matched, for an answer a reader will be shown: one
+	// with a suspicious or hostile trait. Best-effort: a report that cannot be
+	// read leaves the findings unplaced, never the answer unanswered.
+	if slices.ContainsFunc(out.Findings, func(f LookupFinding) bool { return f.Crit >= 4 }) {
+		report, err := st.Report(ctx, rec.SHA256)
+		if err == nil {
+			placeFindings(out.Findings, report)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			slog.WarnContext(ctx, "lookup: report read failed",
+				"sha256", hex.EncodeToString(rec.SHA256), "error", err)
+		}
+	}
 
 	raised, err := st.Raise(ctx, rec.ID)
 	if err != nil {
@@ -84,7 +98,7 @@ func LookupStore(ctx context.Context, st *store.Store, sha, base, version string
 	rec.RaiseBy(raised)
 	out.FiresAt = rec.FiresAt
 	for i, r := range raised.By {
-		lr := LookupRaiser{FiresAt: r.FiresAt, Kind: r.Kind, Name: r.Name, Version: r.Version, Why: why[i]}
+		lr := LookupRaiser{FiresAt: r.FiresAt, Kind: r.Kind, Name: r.Name, Version: r.Version, Path: r.Path, Why: why[i]}
 		if len(r.SHA256) > 0 {
 			d := hex.EncodeToString(r.SHA256)
 			lr.SHA256 = &d
@@ -94,6 +108,60 @@ func LookupStore(ctx context.Context, st *store.Store, sha, base, version string
 	out.RaisedTruncated = raised.Truncated
 	applyReview(out, rec.Label, rec.LabelSource)
 	return out, nil
+}
+
+// storedReport is what [placeFindings] reads of atomscan's stored report:
+// each trait's spans, and the context windows kept around them, whose bytes
+// are byte text (one code point per byte, U+0100 for NUL).
+type storedReport struct {
+	Ctx    []storedWindow `json:"ctx"`
+	Traits []storedTrait  `json:"traits"`
+}
+
+// storedWindow is a context window: the bytes from offset Ln, which start on
+// line Line of a text file (nil in a binary).
+type storedWindow struct {
+	Line *int64 `json:"line"`
+	S    string `json:"s"`
+	Ln   int64  `json:"ln"`
+}
+
+// storedTrait is a trait that fired, and the [offset, length] spans it matched.
+type storedTrait struct {
+	ID    string     `json:"id"`
+	Spans [][2]int64 `json:"spans"`
+}
+
+// placeFindings says where each finding matched, from report: the first span
+// of its trait, and the line that byte falls on. A place is given only where
+// a context window holds it, which is the evidence a reader is shown; a span
+// with none (an archive's own bytes, a whole-file fact) is left unplaced. A
+// window in a binary has no lines, so its place is the offset alone.
+func placeFindings(findings []LookupFinding, report []byte) {
+	var r storedReport
+	if err := json.Unmarshal(report, &r); err != nil {
+		return
+	}
+	for i := range findings {
+		f := &findings[i]
+		t := slices.IndexFunc(r.Traits, func(t storedTrait) bool { return t.ID == f.ID })
+		if t < 0 || len(r.Traits[t].Spans) == 0 {
+			continue
+		}
+		off := r.Traits[t].Spans[0][0]
+		for _, w := range r.Ctx {
+			at := off - w.Ln
+			bytes := []rune(w.S)
+			if at < 0 || at >= int64(len(bytes)) {
+				continue
+			}
+			f.Off = &off
+			if w.Line != nil {
+				f.Line = *w.Line + int64(strings.Count(string(bytes[:at]), "\n"))
+			}
+			break
+		}
+	}
 }
 
 // applyReview settles a record a review ruled on (store.Reviewed), on top of

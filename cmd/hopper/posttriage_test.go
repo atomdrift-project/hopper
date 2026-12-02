@@ -1055,3 +1055,73 @@ func TestTriageMovesLegacyLongArtifact(t *testing.T) {
 		t.Fatalf("sample=%+v, content=%q, error=%v", sample, got, err)
 	}
 }
+
+// An operator's verdict that agrees with a pool's label is a review all the
+// same: the file stays put and the label becomes triage's, which lookups serve
+// as reviewed. Confirming a review again, or an automated reviewer's label,
+// changes nothing.
+func TestHandleTriageVerdictConfirmsPoolLabel(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	db := mustOpenDB(t, ctx, filepath.Join(root, "hopper.db"))
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	content := []byte("labelled by a pool")
+	sha := testSHA256(content)
+	rel := filepath.Join("bad", "harvest", "need.exe")
+	abs := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, content, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InsertSample(ctx, &hopper.Sample{
+		SHA256: sha, Source: "harvest", Path: rel, Label: "bad", LabelSource: "harvest",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reviewedRel := filepath.Join("bad", "foraged-quarantine", "other.exe")
+	reviewed := []byte("quarantined by promoter")
+	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(reviewedRel)), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, reviewedRel), reviewed, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InsertSample(ctx, &hopper.Sample{
+		SHA256: testSHA256(reviewed), Source: "forager", Path: reviewedRel, Label: "bad", LabelSource: "promoter",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	api := &apiServer{db: db, dataRoot: root, tracker: newWorkerTracker()}
+	if resp := callTriage(t, api, triageRequest{Verdicts: []triageVerdict{
+		{SHA256: testSHA256(reviewed), Verdict: "bad"},
+	}}); resp.Noop != 1 {
+		t.Fatalf("confirming promoter's review = %+v, want a no-op", resp)
+	}
+	confirm := triageRequest{Verdicts: []triageVerdict{{SHA256: sha, Verdict: "bad"}}}
+	resp := callTriage(t, api, confirm)
+	if resp.Moved != 1 || resp.Failed != 0 {
+		t.Fatalf("confirmation = %+v", resp)
+	}
+	sample, err := db.SampleBySHA256(ctx, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sample.Label != "bad" || sample.LabelSource != "triage" || sample.Path != rel {
+		t.Fatalf("label=%q source=%q path=%q, want bad by triage at %s",
+			sample.Label, sample.LabelSource, sample.Path, rel)
+	}
+	if data, err := os.ReadFile(abs); err != nil || !bytes.Equal(data, content) {
+		t.Fatalf("artifact changed: %q %v", data, err)
+	}
+
+	if again := callTriage(t, api, confirm); again.Noop != 1 || again.Moved != 0 {
+		t.Fatalf("re-confirmation = %+v", again)
+	}
+}

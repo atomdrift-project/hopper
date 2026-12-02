@@ -29,11 +29,14 @@ const meterName = "github.com/atomdrift-project/hopper"
 const metricsCollectTimeout = 8 * time.Second
 
 // Keep failures visible until a successful walk of the same kind and directory.
-// An incremental walk cannot repair a failed full walk.
+// An incremental walk cannot repair a failed full walk. skipped holds what the
+// latest successful walk of each kind and directory skipped; a failed walk
+// leaves it as it was.
 var enumerationHealth = struct {
-	failed map[enumerationKey]bool
-	mu     sync.RWMutex
-}{failed: make(map[enumerationKey]bool)}
+	failed  map[enumerationKey]bool
+	skipped map[enumerationKey]walkSkips
+	mu      sync.RWMutex
+}{failed: make(map[enumerationKey]bool), skipped: make(map[enumerationKey]walkSkips)}
 
 type enumerationKey struct {
 	dir  string
@@ -44,6 +47,19 @@ func setEnumerationHealth(dir string, full, healthy bool) {
 	enumerationHealth.mu.Lock()
 	defer enumerationHealth.mu.Unlock()
 	enumerationHealth.failed[enumerationKey{dir, full}] = !healthy
+}
+
+func setWalkSkips(dir string, full bool, s walkSkips) {
+	enumerationHealth.mu.Lock()
+	defer enumerationHealth.mu.Unlock()
+	enumerationHealth.skipped[enumerationKey{dir, full}] = s
+}
+
+func (k enumerationKey) kind() string {
+	if k.full {
+		return "full"
+	}
+	return "incremental"
 }
 
 // instruments holds the observable handles enableMetrics creates and observe
@@ -60,7 +76,7 @@ type instruments struct {
 	analysisRate, filesRate                                      metric.Float64Observable
 	addedAge, analyzedAge, readyLag                              metric.Float64Observable
 	walked, inserted, cacheHits, filtered, errors                metric.Int64Observable
-	enumerationFailed                                            metric.Int64Observable
+	enumerationFailed, walkSkipped                               metric.Int64Observable
 	insertFails                                                  metric.Int64Observable
 	wLastSeen, wLoad, wFilesRate                                 metric.Float64Observable
 	wActive, wSlots, wQueue, wRSS                                metric.Int64Observable
@@ -536,7 +552,9 @@ func (wd *webDashboard) registerMetrics(meter metric.Meter) error {
 		// Walk / ingest. Process-lifetime counters; reset to zero on restart.
 		walked: counter("hopper.walk.files", "Files enumerated by the filesystem walk this process lifetime.", "{file}"),
 		enumerationFailed: gauge("hopper.walk.enumeration_failed",
-			"Whether the latest completed enumeration failed, by directory and walk kind.", ""),
+			"Whether the latest completed enumeration could not walk its pool's root, by directory and walk kind.", ""),
+		walkSkipped: gauge("hopper.walk.skipped_files",
+			"Files the latest successful enumeration skipped, by directory, walk kind and reason (unreadable, unclassified, non_utf8).", ""),
 		inserted:  counter("hopper.walk.inserted", "New samples inserted this process lifetime.", "{sample}"),
 		cacheHits: counter("hopper.walk.cache_hits", "Walked files already known (hash cache hits) this process lifetime.", "{file}"),
 		filtered:  counter("hopper.walk.filtered", "Walked files skipped for being too small or too large this process lifetime.", "{file}"),
@@ -639,11 +657,13 @@ func (wd *webDashboard) registerMetrics(meter metric.Meter) error {
 			if failed {
 				value = 1
 			}
-			kind := "incremental"
-			if key.full {
-				kind = "full"
+			o.ObserveInt64(in.enumerationFailed, value, metric.WithAttributes(attribute.String("dir", key.dir), attribute.String("kind", key.kind())))
+		}
+		for key, s := range enumerationHealth.skipped {
+			for reason, n := range map[string]int64{"unreadable": s.unreadable, "unclassified": s.unclassified, "non_utf8": s.nonUTF8} {
+				o.ObserveInt64(in.walkSkipped, n, metric.WithAttributes(
+					attribute.String("dir", key.dir), attribute.String("kind", key.kind()), attribute.String("reason", reason)))
 			}
-			o.ObserveInt64(in.enumerationFailed, value, metric.WithAttributes(attribute.String("dir", key.dir), attribute.String("kind", kind)))
 		}
 		enumerationHealth.mu.RUnlock()
 		wd.observe(ctx, o, &in)

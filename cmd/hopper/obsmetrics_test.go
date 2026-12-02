@@ -113,17 +113,19 @@ func TestEnumerationFailureMetric(t *testing.T) {
 	if err := (&webDashboard{}).registerMetrics(provider.Meter(meterName)); err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
+	// A pool whose root cannot be walked is the one failure left.
+	dir := filepath.Join(t.TempDir(), "pool")
 	t.Cleanup(func() {
 		enumerationHealth.mu.Lock()
 		delete(enumerationHealth.failed, enumerationKey{dir, true})
 		delete(enumerationHealth.failed, enumerationKey{dir, false})
+		delete(enumerationHealth.skipped, enumerationKey{dir, true})
+		delete(enumerationHealth.skipped, enumerationKey{dir, false})
 		enumerationHealth.mu.Unlock()
 	})
-	mustWriteFile(t, filepath.Join(dir, "sample.bin"), []byte("an unclassified sample"))
 	original := classifyFiles
 	t.Cleanup(func() { classifyFiles = original })
-	classifyFiles = func(context.Context, []string) (map[string]string, error) { return nil, errors.New("failed") }
+	classifyFiles = func(context.Context, []string) (map[string]string, error) { return map[string]string{}, nil }
 	stream := startEnumeration(t.Context(), dir, time.Time{}, nil)
 	if err := <-stream.done; err == nil {
 		t.Fatal("expected enumeration failure")
@@ -138,13 +140,35 @@ func TestEnumerationFailureMetric(t *testing.T) {
 	if body := scrape(); !strings.Contains(metricLines(body, full), "} 1") {
 		t.Fatalf("missing failed full walk: %s", body)
 	}
-	classifyFiles = func(context.Context, []string) (map[string]string, error) { return map[string]string{}, nil }
+	mustMkdirAll(t, dir)
+	mustWriteFile(t, filepath.Join(dir, "sample.bin"), []byte("an unclassified sample"))
 	stream = startEnumeration(t.Context(), dir, time.Time{}, nil)
 	if err := <-stream.done; err != nil {
 		t.Fatal(err)
 	}
 	if body := scrape(); !strings.Contains(metricLines(body, full), "} 0") {
 		t.Fatalf("missing recovered full walk: %s", body)
+	}
+
+	// A batch postdoc cannot classify is skipped, and counted by reason.
+	unclassified := `hopper_walk_skipped_files{dir="` + dir + `",kind="full",`
+	if lines := metricLines(scrape(), unclassified); !strings.Contains(lines, `reason="unclassified"`) || strings.Contains(lines, "} 1") {
+		t.Fatalf("want zero skips after a clean walk, got:\n%s", lines)
+	}
+	classifyFiles = func(context.Context, []string) (map[string]string, error) { return nil, errors.New("failed") }
+	stream = startEnumeration(t.Context(), dir, time.Time{}, nil)
+	if err := <-stream.done; err != nil {
+		t.Fatalf("a failed classify batch must not fail the walk: %v", err)
+	}
+	body := scrape()
+	var found bool
+	for ln := range strings.SplitSeq(metricLines(body, unclassified), "\n") {
+		if strings.Contains(ln, `reason="unclassified"`) {
+			found = strings.HasSuffix(ln, "} 1")
+		}
+	}
+	if !found || !strings.Contains(metricLines(body, full), "} 0") {
+		t.Fatalf("want one unclassified skip and a healthy walk: %s", body)
 	}
 }
 

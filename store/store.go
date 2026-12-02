@@ -92,21 +92,30 @@ type Record struct {
 	Analyzed bool
 }
 
-// Reviewed reports whether a label set by source is a review's: the triage
-// API's ("triage", or "triage/" and a batch name), not a pool's (harvest,
-// forager, poppy, cyclotron, promoter), which label what they ingest and
-// would clear a compromised release of a popular package as readily as an
-// honest one. A triage best guess is not a review. Only a reviewed label
-// overrides what the scanners measured. reviewedGood is the same rule in SQL.
+// Reviewed reports whether a label set by source is a review's: a person's
+// through the triage API ("triage", or "triage/" and a batch name), or an
+// automated reviewer's that judges one file at a time before it labels:
+// cyclotron ("cyclotron:" and its queue) and promoter, which holds a file
+// back before calling it good. A pool's label (harvest, forager, poppy) is
+// not one: pools label what they ingest, and would clear a compromised
+// release of a popular package as readily as an honest one. A best guess is
+// not a review. Only a reviewed label overrides what the scanners measured.
+// reviewedGood is the same rule in SQL.
 func Reviewed(source string) bool {
-	return (source == "triage" || strings.HasPrefix(source, "triage/")) && !strings.HasSuffix(source, "/best_guess")
+	if strings.HasSuffix(source, "/best_guess") {
+		return false
+	}
+	return source == "triage" || strings.HasPrefix(source, "triage/") ||
+		source == "promoter" || strings.HasPrefix(source, "cyclotron:")
 }
 
 // reviewedGood is the SQL for a samples row aliased c labelled good by review
 // (Reviewed). It is never null: bool_and skips nulls, so a null here would let
 // an unreviewed file pass for a cleared one.
-const reviewedGood = `(c.label = 'good' AND (coalesce(c.label_source, '') = 'triage'
-	OR (coalesce(c.label_source, '') LIKE 'triage/%' AND coalesce(c.label_source, '') NOT LIKE '%/best\_guess')))`
+const reviewedGood = `(c.label = 'good' AND coalesce(c.label_source, '') NOT LIKE '%/best\_guess'
+	AND (coalesce(c.label_source, '') IN ('triage', 'promoter')
+		OR coalesce(c.label_source, '') LIKE 'triage/%'
+		OR coalesce(c.label_source, '') LIKE 'cyclotron:%'))`
 
 // summary is the part of atomscan's verdict summary a lookup reads. It is at
 // most 1 KB and stored inline, and recordColumns leave the report out, so

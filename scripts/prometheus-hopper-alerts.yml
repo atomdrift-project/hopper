@@ -41,8 +41,12 @@
 #   Walk / ingest (per-process counters):
 #     hopper_walk_files_total, hopper_walk_inserted_total,
 #     hopper_walk_cache_hits_total, hopper_walk_filtered_total, hopper_errors_total
-#   hopper_walk_enumeration_failed{dir,kind} is 1 until the same directory and
-#     walk kind completes successfully; full and incremental walks are separate.
+#   hopper_walk_enumeration_failed{dir,kind} is 1 when a walk could not walk the
+#     pool's root, until the same directory and walk kind completes successfully;
+#     full and incremental walks are separate. Entry-level errors are skipped.
+#   hopper_walk_skipped_files{dir,kind,reason} is how many files the latest
+#     successful walk of that directory and kind skipped; reason is unreadable,
+#     unclassified (postdoc failed the batch) or non_utf8.
 #   Insert failures by cause (per-process counter, subset of hopper_errors_total):
 #     hopper_insert_failures_total{cause="lock_timeout"|"statement_timeout"|
 #       "serialization"|"deadlock"|"constraint"|"data"|"connection"|"context"|"other"}
@@ -85,9 +89,36 @@ groups:
         annotations:
           summary: "Hopper {{ $labels.kind }} enumeration failed for {{ $labels.dir }}"
           description: >-
-            The latest completed enumeration failed; ingestion may be incomplete and reconciliation is disabled for that pass.
-            Check hopper logs for list files failed or cleave iter-files errors.
-            The alert clears after a successful walk of the same kind and directory.
+            The latest completed enumeration could not walk the pool's root (missing, unmounted or unreadable);
+            nothing under it was ingested and reconciliation is disabled for that pass.
+            Unreadable entries and failed classify batches below the root are skipped and logged, not counted here.
+            Check hopper logs for list files failed. The alert clears after a successful walk of the same kind and directory.
+
+      # Skips are normal in small numbers: a few files with Latin-1 names, a
+      # batch that lost a file to a mover mid-classify. A walk that skips far
+      # more than any walk of the same pool did the day before is a new
+      # failure: postdoc broken, a subtree unreadable, a dataset of
+      # unrepresentable names. The baseline is the previous day's peak, so the
+      # alert holds for a day after a jump unless the count falls back; a
+      # series with no baseline (new, or after a long gap) counts from zero.
+      - alert: HopperWalkSkipsRising
+        expr: |
+          hopper_walk_skipped_files{job="hopper"} > 1000
+          and
+          hopper_walk_skipped_files{job="hopper"}
+            > 2 * (
+              max_over_time(hopper_walk_skipped_files{job="hopper"}[1d] offset 1d)
+              or hopper_walk_skipped_files{job="hopper"} * 0
+            )
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Hopper {{ $labels.kind }} walk of {{ $labels.dir }} skipped {{ $value }} {{ $labels.reason }} files"
+          description: >-
+            The latest walk skipped more than twice as many {{ $labels.reason }} files as any walk of this pool the previous day.
+            Skipped files are not ingested; the next walk retries them.
+            Check hopper logs for "classify failed", "entries skipped: unreadable" or "files skipped: path is not UTF-8" for {{ $labels.dir }}.
 
   - name: hopper-liveness
     rules:

@@ -29,6 +29,9 @@ type Raiser struct {
 	// name and version when it has one.
 	Name    string
 	Version string
+	// Path is where a member sits inside the file raised: its path in each
+	// archive on the way down, joined by "!!". Empty for a reference.
+	Path string
 	// SHA256 is the hostile file.
 	SHA256 []byte
 }
@@ -78,7 +81,7 @@ func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
 	}
 	raised.Truncated = raised.Truncated || truncated
 	if len(reach) > 0 {
-		rows, err := st.pool.Query(ctx, `SELECT coalesce(n.name, ''), s.version, s.sha256, v.fires_at
+		rows, err := st.pool.Query(ctx, `SELECT s.id, coalesce(n.name, ''), s.version, s.sha256, v.fires_at
 			FROM verdicts v
 			JOIN samples s ON s.id = v.sample_id
 			LEFT JOIN names n ON n.id = s.name_id
@@ -88,13 +91,23 @@ func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
 		if err != nil {
 			return nil, fmt.Errorf("store: raise %d: members: %w", id, err)
 		}
+		var ids []int64
 		members, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Raiser, error) {
 			r := Raiser{Kind: "member"}
-			err := row.Scan(&r.Name, &r.Version, &r.SHA256, &r.FiresAt)
+			var member int64
+			err := row.Scan(&member, &r.Name, &r.Version, &r.SHA256, &r.FiresAt)
+			ids = append(ids, member)
 			return r, err
 		})
 		if err != nil {
 			return nil, fmt.Errorf("store: raise %d: members: %w", id, err)
+		}
+		paths, err := st.paths(ctx, id, reach, ids)
+		if err != nil {
+			return nil, err
+		}
+		for i := range members {
+			members[i].Path = paths[ids[i]]
 		}
 		raised.By = append(raised.By, members...)
 	}
@@ -192,6 +205,69 @@ func (st *Store) reach(ctx context.Context, id int64) (reach []int64, truncated 
 		reach = append(reach, level...)
 		frontier = level
 	}
+}
+
+// paths returns where each of members sits inside root, which holds them
+// somewhere in within: its path in each archive on the way down, joined by
+// "!!". It climbs from the members, so only the path arrays of the archives
+// holding them are read, never those of everything walked on the way down.
+// A member reached through several archives gets one of its paths.
+func (st *Store) paths(ctx context.Context, root int64, within, members []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(members))
+	scope := append(slices.Clone(within), root)
+	at := make(map[int64]int64, len(members)) // member -> the file its path has reached
+	for _, m := range members {
+		at[m] = m
+	}
+	below := map[int64]string{} // member -> its path beneath that file
+	for depth := 0; depth <= raiseDepth && len(at) > 0; depth++ {
+		var files []int64
+		for _, f := range at {
+			files = append(files, f)
+		}
+		slices.Sort(files)
+		files = slices.Compact(files)
+		rows, err := st.pool.Query(ctx, `SELECT DISTINCT ON (u.child) u.child, c.parent_id, u.path
+			FROM contents c, unnest(c.child_ids, c.paths) AS u (child, path)
+			WHERE c.child_ids && $1 AND c.parent_id = ANY ($2) AND u.child = ANY ($1)
+			ORDER BY u.child, c.parent_id`, files, scope)
+		if err != nil {
+			return nil, fmt.Errorf("store: raise %d: member paths: %w", root, err)
+		}
+		type step struct {
+			path   string
+			parent int64
+		}
+		up := map[int64]step{}
+		var child, parent int64
+		var path string
+		_, err = pgx.ForEachRow(rows, []any{&child, &parent, &path}, func() error {
+			up[child] = step{path: path, parent: parent}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("store: raise %d: member paths: %w", root, err)
+		}
+		for m, f := range at {
+			s, ok := up[f]
+			if !ok {
+				delete(at, m) // not held by anything in reach: no path
+				continue
+			}
+			if below[m] == "" {
+				below[m] = s.path
+			} else {
+				below[m] = s.path + "!!" + below[m]
+			}
+			if s.parent == root {
+				out[m] = below[m]
+				delete(at, m)
+			} else {
+				at[m] = s.parent
+			}
+		}
+	}
+	return out, nil
 }
 
 // RaiseBy applies what Raise found to a record: anything hostile it points at

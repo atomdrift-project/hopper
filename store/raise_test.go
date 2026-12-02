@@ -168,6 +168,14 @@ func TestRaise(t *testing.T) {
 		})
 	}
 
+	t.Run("a member raiser says where it sits, through every archive on the way", func(t *testing.T) {
+		judge(ctx, t, st, "holder of nested", "benign", -1, []string{"nested"}, nil)
+		_, raised := raise(ctx, t, st, "holder of nested")
+		if len(raised.By) != 1 || raised.By[0].Path != "package/nested!!package/bad script" {
+			t.Errorf("raised by %+v, want bad script at package/nested!!package/bad script", raised.By)
+		}
+	})
+
 	t.Run("a conviction shows on the next lookup, with nothing rewritten", func(t *testing.T) {
 		judge(ctx, t, st, "declarer of 1.0.1", "benign", -1, nil,
 			[]map[string]any{{"kind": "dependency", "name": "pkg:npm/evil", "version": "1.0.1"}})
@@ -368,7 +376,12 @@ func TestReviewed(t *testing.T) {
 		"triager":                                false,
 		"harvest":                                false,
 		"poppy:top10000:pypi:rank5999:clean":     false,
-		"cyclotron:good":                         false,
+		"cyclotron:good":                         true,
+		"cyclotron:unconvicted-hostile":          true,
+		"cyclotron":                              false,
+		"promoter":                               true,
+		"promoters":                              false,
+		"sighted-backfill":                       false,
 		"":                                       false,
 	} {
 		if got := Reviewed(source); got != want {

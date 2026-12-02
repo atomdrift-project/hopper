@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // stubClassifier replaces postdoc with recognize, recording every path asked
@@ -26,15 +27,16 @@ func stubClassifier(t *testing.T, recognize func(paths []string) (map[string]str
 	return &runs
 }
 
-// walkAll runs enumerate over dir and returns what it emitted, by base name.
-func walkAll(t *testing.T, dir string, newerThan time.Time, cache *hashCache) (map[string]labeledPath, error) {
+// walkAll runs enumerate over dir and returns what it emitted, by base name,
+// and what it skipped.
+func walkAll(t *testing.T, dir string, newerThan time.Time, cache *hashCache) (map[string]labeledPath, walkSkips, error) {
 	t.Helper()
 	got := make(map[string]labeledPath)
-	err := enumerate(t.Context(), dir, newerThan, cache, func(lp labeledPath) bool {
+	skips, err := enumerate(t.Context(), dir, newerThan, cache, func(lp labeledPath) bool {
 		got[filepath.Base(lp.path)] = lp
 		return true
 	})
-	return got, err
+	return got, skips, err
 }
 
 // The point of the walk: a file the hash cache knows is passed on with its
@@ -65,7 +67,7 @@ func TestEnumerateClassifiesOnlyUnknownFiles(t *testing.T) {
 	runs := stubClassifier(t, func([]string) (map[string]string, error) {
 		return map[string]string{fresh: "elf"}, nil
 	})
-	got, err := walkAll(t, dir, time.Time{}, cache)
+	got, _, err := walkAll(t, dir, time.Time{}, cache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +101,7 @@ func TestEnumerateBatchesClassification(t *testing.T) {
 		}
 		return types, nil
 	})
-	got, err := walkAll(t, dir, time.Time{}, nil)
+	got, _, err := walkAll(t, dir, time.Time{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +114,42 @@ func TestEnumerateBatchesClassification(t *testing.T) {
 	}
 	if len(got) != n {
 		t.Errorf("emitted %d files, want %d", len(got), n)
+	}
+}
+
+// A Latin-1 name, as web crawls and older archives carry, is passed over: it
+// never reaches postdoc, which would refuse the whole batch, and the walk
+// stays whole so reconciliation still runs.
+func TestEnumerateSkipsNonUTF8Paths(t *testing.T) {
+	const latin1 = "Z\xfcrich.bin" // "Zürich.bin" in ISO 8859-1
+	dir := t.TempDir()
+	good, bad := filepath.Join(dir, "ok.bin"), filepath.Join(dir, latin1)
+	mustWriteFile(t, good, []byte("sixteen bytes!!!"))
+	if err := os.WriteFile(bad, []byte("sixteen bytes!!!"), 0o644); err != nil {
+		t.Skipf("filesystem refuses non-UTF-8 names: %v", err) // APFS
+	}
+	runs := stubClassifier(t, func(paths []string) (map[string]string, error) {
+		types := make(map[string]string, len(paths))
+		for _, p := range paths {
+			if !utf8.ValidString(p) {
+				return nil, errors.New("error: invalid UTF-8 was detected in one or more arguments")
+			}
+			types[p] = "elf"
+		}
+		return types, nil
+	})
+	got, skips, err := walkAll(t, dir, time.Time{}, nil)
+	if err != nil {
+		t.Fatalf("walk failed: %v; a file it cannot name must not cost reconciliation", err)
+	}
+	if want := (walkSkips{nonUTF8: 1}); skips != want {
+		t.Errorf("skips = %+v, want %+v", skips, want)
+	}
+	if len(*runs) != 1 || !slices.Equal((*runs)[0], []string{good}) {
+		t.Errorf("postdoc asked about %q, want only %q", *runs, good)
+	}
+	if _, ok := got["ok.bin"]; !ok || len(got) != 1 {
+		t.Errorf("emitted %v, want only ok.bin", got)
 	}
 }
 
@@ -128,7 +166,7 @@ func TestEnumerateNewerThan(t *testing.T) {
 		}
 	}
 	useTestClassifier(t)
-	got, err := walkAll(t, dir, cutoff.Add(500*time.Millisecond), nil)
+	got, _, err := walkAll(t, dir, cutoff.Add(500*time.Millisecond), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,11 +196,13 @@ func TestEnumerateClassifyFailure(t *testing.T) {
 	dev, inode := fileStat(info)
 	cache.store(ctx, dev, inode, info.Size(), info.ModTime(), strings.Repeat("cd", 32))
 
-	injected := errors.New("postdoc fell over")
-	stubClassifier(t, func([]string) (map[string]string, error) { return nil, injected })
-	got, err := walkAll(t, dir, time.Time{}, cache)
-	if !errors.Is(err, injected) {
-		t.Errorf("err = %v, want the classify failure", err)
+	stubClassifier(t, func([]string) (map[string]string, error) { return nil, errors.New("postdoc fell over") })
+	got, skips, err := walkAll(t, dir, time.Time{}, cache)
+	if err != nil {
+		t.Errorf("err = %v, want a failed batch skipped, not the walk failed", err)
+	}
+	if want := (walkSkips{unclassified: 1}); skips != want {
+		t.Errorf("skips = %+v, want %+v: fresh.bin, whose batch failed", skips, want)
 	}
 	if _, ok := got["known.bin"]; !ok || len(got) != 1 {
 		t.Errorf("emitted %v, want known.bin alone", got)
@@ -175,7 +215,7 @@ func TestEnumerateSkipsClassifyingOutOfBounds(t *testing.T) {
 	dir := t.TempDir()
 	mustWriteFile(t, filepath.Join(dir, "tiny"), []byte("x"))
 	runs := stubClassifier(t, func([]string) (map[string]string, error) { return map[string]string{}, nil })
-	got, err := walkAll(t, dir, time.Time{}, nil)
+	got, _, err := walkAll(t, dir, time.Time{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +229,7 @@ func TestEnumerateSkipsClassifyingOutOfBounds(t *testing.T) {
 
 // A walk whose root cannot be read fails rather than reporting an empty pool.
 func TestEnumerateMissingRoot(t *testing.T) {
-	if _, err := walkAll(t, filepath.Join(t.TempDir(), "absent"), time.Time{}, nil); err == nil {
+	if _, _, err := walkAll(t, filepath.Join(t.TempDir(), "absent"), time.Time{}, nil); err == nil {
 		t.Fatal("want an error for a missing root")
 	}
 }
