@@ -40,11 +40,12 @@ func Served(label, source string) string {
 
 // relabelServes reports whether a label change changes what a lookup serves,
 // and is worth telling a cache about. A file that was served no review and is
-// now reviewed good is not: what the cache holds for it only goes on until
-// it expires, and the bulk promotions that do this would cost a purge each.
+// now reviewed good is not, unless a pool had called it bad: otherwise what
+// the cache holds for it only goes on until it expires, and the bulk
+// promotions of unknown files that do this would cost a purge each.
 func relabelServes(oldLabel, oldSource, newLabel, newSource string) bool {
 	was, now := Served(oldLabel, oldSource), Served(newLabel, newSource)
-	return was != now && (was != "" || now != "good")
+	return was != now && (was != "" || now != "good" || oldLabel == "bad")
 }
 
 // relabels are the label changes one statement made, as parallel arrays:

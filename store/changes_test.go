@@ -21,10 +21,15 @@ func TestRelabelServes(t *testing.T) {
 		{"bad", "triage", "inconclusive", "triage", true},
 		{"unknown", "", "dual-use", "triage", true},
 		{"sighted", "harvest", "bad", "triage", true},
-		// Newly reviewed good, from no review: left to expire.
+		// Newly reviewed good, from no review: left to expire, unless a pool
+		// had called it bad.
 		{"unknown", "", "good", "cyclotron:popular", false},
 		{"sighted", "", "good", "triage", false},
+		{"inconclusive", "triage", "good", "triage", false},
 		{"good", "harvest", "good", "promoter", false},
+		{"bad", "harvest", "good", "cyclotron:popular", true},
+		{"bad", "conflict", "good", "triage", true},
+		{"bad", "cyclotron:bad/best_guess", "good", "triage", true},
 		// Nothing a lookup serves changes.
 		{"unknown", "", "sighted", "harvest", false},
 		{"unknown", "", "bad", "pool", false},
@@ -85,8 +90,9 @@ func TestRelabelsAnnounced(t *testing.T) {
 		}),
 		with(base("cleared", "unknown"), func(f *fixture) { f.path = "pending/cleared" }),
 		with(base("disputed", "unknown"), func(f *fixture) { f.path = "pending/disputed" }),
+		with(base("acquitted", "bad"), func(f *fixture) { f.path, f.labelSource = "pending/acquitted", "harvest" }),
 	)
-	a := listen(st, "convicted", "cleared", "disputed")
+	a := listen(st, "convicted", "cleared", "disputed", "acquitted")
 	move := func(name, to string, r *Relabel) {
 		t.Helper()
 		if ok, err := st.PrepareMove(ctx, digestOf(name), "pending/"+name, to+"/"+name, r, ""); err != nil || !ok {
@@ -106,6 +112,13 @@ func TestRelabelsAnnounced(t *testing.T) {
 		move("disputed", "good", &Relabel{Label: "good", Source: "promoter"})
 		if got := a.take(); len(got) != 0 {
 			t.Errorf("announced %q, want nothing", got)
+		}
+	})
+
+	t.Run("a file a pool called bad, cleared, is announced", func(t *testing.T) {
+		move("acquitted", "good", &Relabel{Label: "good", Source: "cyclotron:popular"})
+		if got, want := a.take(), []string{"label acquitted"}; !slices.Equal(got, want) {
+			t.Errorf("announced %q, want %q", got, want)
 		}
 	})
 
