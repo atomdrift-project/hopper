@@ -170,21 +170,8 @@ func (st *Store) PrepareMove(ctx context.Context, sha256 []byte, oldRel, newRel 
 			}
 		}
 		if relabel != nil {
-			served = relabelServes(label, source, relabel.Label, relabel.Source)
-			if label != relabel.Label {
-				if _, err := tx.Exec(ctx, `INSERT INTO label_events (sha256, from_label, to_label, reason)
-					VALUES (encode($1, 'hex'), $2, $3, 'triage')`, sha256, label, relabel.Label); err != nil {
-					return err
-				}
-			}
-			if _, err := tx.Exec(ctx, `UPDATE samples SET label = $2::label, label_source = nullif($3, '') WHERE id = $1`,
-				id, relabel.Label, relabel.Source); err != nil {
+			if served, err = applyRelabel(ctx, tx, id, sha256, label, source, *relabel); err != nil {
 				return err
-			}
-			if relabel.Label == "bad" {
-				if _, err := tx.Exec(ctx, `UPDATE scans SET flagged = true WHERE sample_id = $1 AND NOT flagged`, id); err != nil {
-					return err
-				}
 			}
 		}
 		prepared = true
@@ -200,6 +187,61 @@ func (st *Store) PrepareMove(ctx context.Context, sha256 []byte, oldRel, newRel 
 		st.notify(ctx, "label", []int64{id})
 	}
 	return prepared, nil
+}
+
+// SetLabel changes a file's label where it stands. It is for a file with no
+// path of its own to move: an archive member read out of its holder, or a
+// row recorded without a location. It reports false when the file is not
+// known. The change is recorded and announced as PrepareMove's is.
+func (st *Store) SetLabel(ctx context.Context, sha256 []byte, to Relabel) (bool, error) {
+	var (
+		known, served bool
+		id            int64
+	)
+	err := pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
+		var label, source string
+		err := tx.QueryRow(ctx, `SELECT id, label::text, coalesce(label_source, '') FROM samples WHERE sha256 = $1 FOR NO KEY UPDATE`,
+			sha256).Scan(&id, &label, &source)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		served, err = applyRelabel(ctx, tx, id, sha256, label, source, to)
+		known = err == nil
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("store: set label: %w", err)
+	}
+	if served {
+		st.notify(ctx, "label", []int64{id})
+	}
+	return known, nil
+}
+
+// applyRelabel changes the label of the file id, which source labelled label,
+// to the one to carries. A change of label is appended to label_events, and a
+// file labelled bad has its last scan flagged for triage. It reports whether
+// the change alters the review a lookup serves.
+func applyRelabel(ctx context.Context, tx pgx.Tx, id int64, sha256 []byte, label, source string, to Relabel) (bool, error) {
+	if label != to.Label {
+		if _, err := tx.Exec(ctx, `INSERT INTO label_events (sha256, from_label, to_label, reason)
+			VALUES (encode($1, 'hex'), $2, $3, 'triage')`, sha256, label, to.Label); err != nil {
+			return false, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE samples SET label = $2::label, label_source = nullif($3, '') WHERE id = $1`,
+		id, to.Label, to.Source); err != nil {
+		return false, err
+	}
+	if to.Label == "bad" {
+		if _, err := tx.Exec(ctx, `UPDATE scans SET flagged = true WHERE sample_id = $1 AND NOT flagged`, id); err != nil {
+			return false, err
+		}
+	}
+	return relabelServes(label, source, to.Label, to.Source), nil
 }
 
 // FinishMove retires the source of a move once its destination is recorded,

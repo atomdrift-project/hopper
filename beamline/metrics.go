@@ -3,6 +3,7 @@ package beamline
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"go.opentelemetry.io/otel"
@@ -12,7 +13,7 @@ import (
 
 // In Prometheus, as the grafana repo graphs them:
 //
-//	hopper_beamline_flush_total{outcome="ok|error|dropped"}
+//	hopper_beamline_flush_total{outcome="ok|error|dropped", by="sha256|purl", evicted="yes|no"}
 //	hopper_beamline_flush_queued_total{why="label|verdict"}
 //	hopper_beamline_flush_queue
 //	hopper_beamline_flush_evicted_total
@@ -29,7 +30,7 @@ var (
 		return c
 	})
 
-	evicted = sync.OnceValue(func() metric.Int64Counter {
+	evictedAnswers = sync.OnceValue(func() metric.Int64Counter {
 		c, err := meter().Int64Counter("hopper.beamline_flush_evicted",
 			metric.WithDescription("Cached answers beamline reported dropping in answer to hopper's flushes (keys_dropped)."))
 		if err != nil {
@@ -50,15 +51,25 @@ var (
 	})
 )
 
-func recordFlush(ctx context.Context, outcome string) {
-	if c := flushes(); c != nil {
-		c.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", outcome)))
+// recordFlush counts one flush of locator by outcome and by the kind of
+// locator. An acknowledged flush (evicted >= 0) also says whether beamline
+// held anything to drop, and adds what it dropped to the evicted counter, so
+// the share of flushes that found a cached answer can be read off.
+func recordFlush(ctx context.Context, locator, outcome string, evicted int64) {
+	by, _, _ := strings.Cut(locator, "=")
+	attrs := []attribute.KeyValue{attribute.String("outcome", outcome), attribute.String("by", by)}
+	if evicted >= 0 {
+		hit := "no"
+		if evicted > 0 {
+			hit = "yes"
+		}
+		attrs = append(attrs, attribute.String("evicted", hit))
 	}
-}
-
-func recordEvicted(ctx context.Context, n int64) {
-	if c := evicted(); c != nil && n > 0 {
-		c.Add(ctx, n)
+	if c := flushes(); c != nil {
+		c.Add(ctx, 1, metric.WithAttributes(attrs...))
+	}
+	if c := evictedAnswers(); c != nil && evicted > 0 {
+		c.Add(ctx, evicted, metric.WithAttributes(attribute.String("by", by)))
 	}
 }
 

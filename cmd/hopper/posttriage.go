@@ -335,10 +335,14 @@ type triageRequest struct {
 
 // triageResult reports the outcome for one verdict. Status is one of:
 // "moved" (relocated + relabeled), "plan" (dry-run, would move),
-// "noop" (already in the corrected pool), "not_found" (unknown sha or no
-// on-disk pool copy), "absent" (the DB row is real but its bytes are not on
-// this host — a partial mirror; the verdict is deferred, re-submit once the
-// full corpus is attached), or "error".
+// "noop" (already in the corrected pool), "not_found" (unknown sha, or a
+// workflow ruling for a file with no path to move), "absent" (the DB row is
+// real but its bytes are not on this host — a partial mirror; the verdict is
+// deferred, re-submit once the full corpus is attached), or "error".
+//
+// An archive member, or any other file with no path of its own, has nothing
+// to relocate: a ruling that carries a label is "moved" (or "plan") with no
+// paths, and changes the label alone. See relabelInPlace.
 type triageResult struct {
 	SHA256        string `json:"sha256"`
 	Status        string `json:"status"`
@@ -434,9 +438,11 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 		res.Status, res.Error = "error", err.Error()
 		return res
 	}
-	if samp.Path == "" && verdict.OldPath == "" {
-		res.Status, res.Error = "not_found", "sample has no on-disk path"
-		return res
+	// A member's only path is inside its archive ("pkg.zip!!inner", or none at
+	// all in the verdict schema), and moving the archive is not what a ruling
+	// on the member asks for.
+	if verdict.OldPath == "" && (samp.Path == "" || hopper.ArchivePathOf(samp.Path) != "") {
+		return s.relabelInPlace(ctx, samp, verdict, dryRun, res)
 	}
 
 	oldRel := verdict.OldPath
@@ -445,11 +451,7 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 	}
 	res.OldPath = oldRel
 
-	// An operator's verdict that agrees with a label a pool set (harvest,
-	// forager, a feed) is still a review. It is recorded in place, so
-	// lookups serve the label as reviewed (store.Reviewed), rather than
-	// dropped as a no-op that leaves the pool's word standing.
-	confirms := verdict.Verdict != "" && samp.Label == verdict.Verdict && !store.Reviewed(samp.LabelSource)
+	confirms := confirmsPoolLabel(samp, verdict)
 
 	// Stateless clients omit old_path and can use the terminal label/tree as
 	// their idempotency key. Exact-location clients retain the old row until
@@ -568,6 +570,58 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 	return res
 }
 
+// confirmsPoolLabel reports whether verdict is an operator's verdict that
+// agrees with a label a pool set (harvest, forager, a feed). That is still a
+// review: it is recorded in place, so lookups serve the label as reviewed
+// (store.Reviewed), rather than dropped as a no-op that leaves the pool's
+// word standing.
+func confirmsPoolLabel(samp *hopper.Sample, verdict triageVerdict) bool {
+	return verdict.Verdict != "" && samp.Label == verdict.Verdict && !store.Reviewed(samp.LabelSource)
+}
+
+// relabelInPlace applies a ruling to a file with no path of its own: an
+// archive member read out of its holder, or a row recorded without a
+// location. Nothing is relocated, so a ruling that carries a label changes
+// the catalog alone and reports "moved" ("plan" on a dry run) with no paths,
+// which every client reads as applied. A workflow ruling only moves a file
+// between pools, so it has nothing to do here and stays not_found.
+func (s *apiServer) relabelInPlace(ctx context.Context, samp *hopper.Sample, verdict triageVerdict, dryRun bool, res triageResult) triageResult {
+	if workflowRuling(verdict.Ruling) {
+		res.Status, res.Error = "not_found", "sample has no on-disk path"
+		return res
+	}
+	// Only the plan's label and source apply: its path is for a file on disk.
+	plan, err := s.triagePlan(samp, "", verdict)
+	if err != nil {
+		res.Status, res.Error = "error", err.Error()
+		return res
+	}
+	if plan.label == samp.Label && !confirmsPoolLabel(samp, verdict) {
+		res.Status = "noop"
+		return res
+	}
+	if dryRun {
+		res.Status = "plan"
+		return res
+	}
+	ok, err := s.setLabel(ctx, res.SHA256, hopper.LocationRelabel{Label: plan.label, Source: plan.source})
+	switch {
+	case err != nil:
+		res.Status, res.Error = "error", "relabel: "+err.Error()
+	case !ok:
+		res.Status = "not_found"
+	default:
+		res.Status = "moved"
+	}
+	return res
+}
+
+// workflowRuling reports whether ruling only moves a file between the
+// unknown-class pools, leaving its label alone.
+func workflowRuling(ruling string) bool {
+	return ruling == "pending" || ruling == "review" || ruling == "broken"
+}
+
 // alreadyRuled reports whether a sample labelled label at oldRel already
 // carries what verdict asks for: the label, and for the rulings whose pools
 // are trees of their own, a place in that tree.
@@ -664,7 +718,7 @@ func (*apiServer) triagePlan(samp *hopper.Sample, oldRel string, v triageVerdict
 			return placement{}, errors.New(`ruling must be "good", "bad", "sighted", "inconclusive", "dual-use", "pending", "review", or "broken"` +
 				` ("purgatory" aliases "inconclusive")`)
 		}
-		if (v.Ruling == "pending" || v.Ruling == "review" || v.Ruling == "broken") && samp.Label != "unknown" {
+		if workflowRuling(v.Ruling) && samp.Label != "unknown" {
 			return placement{}, errors.New(`workflow ruling requires label "unknown"`)
 		}
 		// A client-supplied source attributes the relabel to its author (e.g.
@@ -745,6 +799,19 @@ func removeMarkers(samplePath string) {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("remove stale marker failed", "path", p, "error", err)
 		}
+	}
+}
+
+// writeTriageResult prints one ruling's outcome, for the mv and post-triage
+// clients.
+func writeTriageResult(r triageResult) {
+	switch {
+	case r.Status != "moved" && r.Status != "plan":
+		writeStdoutf("  %-9s %s  %s\n", r.Status, r.SHA256, r.Error)
+	case r.OldPath == "":
+		writeStdoutf("  %-9s %s  label only: no path on disk\n", r.Status, r.SHA256)
+	default:
+		writeStdoutf("  %-9s %s  %s -> %s\n", r.Status, r.SHA256, r.OldPath, r.NewPath)
 	}
 }
 
@@ -838,11 +905,7 @@ func cmdPostTriage(ctx context.Context) error {
 	}
 
 	for _, r := range resp.Results {
-		if r.Status == "moved" || r.Status == "plan" {
-			writeStdoutf("  %-9s %s  %s -> %s\n", r.Status, r.SHA256, r.OldPath, r.NewPath)
-		} else {
-			writeStdoutf("  %-9s %s  %s\n", r.Status, r.SHA256, r.Error)
-		}
+		writeTriageResult(r)
 	}
 	verb := "moved"
 	if *dryRun {

@@ -15,6 +15,10 @@ package main
 // artifact into its corrected pool bucket and flips the DB label in one
 // operation, which is why "mv" is the honest name — a relabel here is a move,
 // and a move is a relabel. Nothing is copied over the wire.
+//
+// An archive member has no file of its own to move: the master changes its
+// label where it stands, and leaves the archive, and the archive's label,
+// alone.
 
 import (
 	"bufio"
@@ -107,11 +111,7 @@ func cmdMv(ctx context.Context) error {
 			return err
 		}
 		for _, r := range resp.Results {
-			if r.Status == "moved" || r.Status == "plan" {
-				writeStdoutf("  %-9s %s  %s -> %s\n", r.Status, r.SHA256, r.OldPath, r.NewPath)
-			} else {
-				writeStdoutf("  %-9s %s  %s\n", r.Status, r.SHA256, r.Error)
-			}
+			writeTriageResult(r)
 		}
 		moved += resp.Moved
 		noop += resp.Noop

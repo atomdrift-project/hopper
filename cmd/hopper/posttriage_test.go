@@ -179,6 +179,96 @@ func TestHandleTriageUnknownSHA(t *testing.T) {
 	}
 }
 
+// An archive member has no file of its own to relocate: a ruling that carries
+// a label changes the member's label alone, leaving the archive and its label
+// where they were, and a workflow ruling, which only moves a file, is refused.
+func TestHandleTriageRelabelsArchiveMember(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	db := mustOpenDB(t, ctx, filepath.Join(root, "hopper.db"))
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	api := &apiServer{db: db, dataRoot: root, tracker: newWorkerTracker()}
+
+	archive := []byte("an archive in the bad pool")
+	archiveSHA, archiveRel := testSHA256(archive), filepath.Join("bad", "harvest", "pkg.zip")
+	if err := os.MkdirAll(filepath.Join(root, "bad", "harvest"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, archiveRel), archive, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	sha, pending := repeat("5"), repeat("6")
+	for _, sample := range []*hopper.Sample{
+		{SHA256: archiveSHA, Source: "harvest", Path: archiveRel, Label: "bad", LabelSource: "harvest"},
+		{SHA256: sha, Source: "harvest", Path: archiveRel + "!!lib/util.py", Label: "bad", LabelSource: "harvest"},
+		{SHA256: pending, Source: "harvest", Path: "unknown/pkg.zip!!setup.py", Label: "unknown", LabelSource: "harvest"},
+	} {
+		if err := db.InsertSample(ctx, sample); err != nil {
+			t.Fatalf("InsertSample: %v", err)
+		}
+	}
+	labelOf := func(sha string) (label, source string) {
+		t.Helper()
+		sample, err := db.SampleBySHA256(ctx, sha)
+		if err != nil {
+			t.Fatalf("SampleBySHA256: %v", err)
+		}
+		return sample.Label, sample.LabelSource
+	}
+
+	acquit := triageRequest{Verdicts: []triageVerdict{{SHA256: sha, Verdict: "good"}}}
+	preview := acquit
+	preview.DryRun = true
+	resp := callTriage(t, api, preview)
+	if resp.Moved != 1 || resp.Failed != 0 || resp.Results[0].Status != "plan" {
+		t.Fatalf("dry run = %+v, want one plan", resp)
+	}
+	if label, _ := labelOf(sha); label != "bad" {
+		t.Fatalf("dry run changed the label to %q", label)
+	}
+
+	resp = callTriage(t, api, acquit)
+	if resp.Moved != 1 || resp.Failed != 0 {
+		t.Fatalf("acquittal = %+v, want one moved", resp)
+	}
+	if res := resp.Results[0]; res.Status != "moved" || res.OldPath != "" || res.NewPath != "" {
+		t.Fatalf("result = %+v, want moved with no paths", res)
+	}
+	if label, source := labelOf(sha); label != "good" || source != "triage" {
+		t.Fatalf("label=%q source=%q, want good by triage", label, source)
+	}
+
+	if again := callTriage(t, api, acquit); again.Noop != 1 || again.Moved != 0 {
+		t.Fatalf("repeat = %+v, want a no-op", again)
+	}
+
+	resp = callTriage(t, api, triageRequest{Verdicts: []triageVerdict{{SHA256: sha, Ruling: "bad", Source: "cyclotron:bad"}}})
+	if resp.Moved != 1 || resp.Failed != 0 {
+		t.Fatalf("conviction = %+v, want one moved", resp)
+	}
+	if label, source := labelOf(sha); label != "bad" || source != "cyclotron:bad" {
+		t.Fatalf("label=%q source=%q, want bad by cyclotron:bad", label, source)
+	}
+
+	resp = callTriage(t, api, triageRequest{Verdicts: []triageVerdict{{SHA256: pending, Ruling: "review"}}})
+	if resp.Failed != 1 || resp.Results[0].Status != "not_found" {
+		t.Fatalf("workflow ruling = %+v, want not_found", resp)
+	}
+	if label, _ := labelOf(pending); label != "unknown" {
+		t.Fatalf("workflow ruling changed the label to %q", label)
+	}
+
+	if label, source := labelOf(archiveSHA); label != "bad" || source != "harvest" {
+		t.Fatalf("archive label=%q source=%q, want it left bad by harvest", label, source)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, archiveRel)); err != nil || !bytes.Equal(data, archive) {
+		t.Fatalf("archive moved or changed: %q %v", data, err)
+	}
+}
+
 // TestHandleTriageRulings covers promoter's remote flow: each ruling preserves
 // the source subpath into its pool tree and relabels, and re-running is
 // idempotent.

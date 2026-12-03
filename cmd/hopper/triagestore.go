@@ -157,14 +157,37 @@ func (c storeCatalog) PrepareLocationMove(
 		return false, hopper.ErrLocationLabelChanged
 	}
 	if err == nil && ok && r != nil && r.Label == "bad" {
-		n, err := c.st.QueueSiblings(ctx, digestOf(sha256))
-		switch {
-		case err != nil:
-			slog.WarnContext(ctx, "sibling rescan after conviction failed", "sha256", sha256, "error", err)
-		case n > 0:
-			slog.InfoContext(ctx, "conviction queued sibling artifacts for rescan", "sha256", sha256, "queued", n)
-		default:
-		}
+		c.queueSiblings(ctx, sha256)
+	}
+	return ok, err
+}
+
+// queueSiblings queues a convicted file's sibling artifacts for a rescan,
+// best effort.
+func (c storeCatalog) queueSiblings(ctx context.Context, sha256 string) {
+	n, err := c.st.QueueSiblings(ctx, digestOf(sha256))
+	switch {
+	case err != nil:
+		slog.WarnContext(ctx, "sibling rescan after conviction failed", "sha256", sha256, "error", err)
+	case n > 0:
+		slog.InfoContext(ctx, "conviction queued sibling artifacts for rescan", "sha256", sha256, "queued", n)
+	default:
+	}
+}
+
+// setLabel records a ruling's label for a file with no path to move: in the
+// verdict schema when a results store is set, else in the legacy tables. It
+// reports false when the file is not known. A conviction queues the
+// package's other files for a rescan, as a move's does.
+func (s *apiServer) setLabel(ctx context.Context, sha256 string, to hopper.LocationRelabel) (bool, error) {
+	to.Label = hopper.CanonicalLabel(to.Label)
+	if s.results == nil {
+		err := s.db.Reclassify(ctx, sha256, to.Label, to.Source)
+		return err == nil, err
+	}
+	ok, err := s.results.SetLabel(ctx, digestOf(sha256), store.Relabel{Label: to.Label, Source: to.Source})
+	if err == nil && ok && to.Label == "bad" {
+		storeCatalog{s.results}.queueSiblings(ctx, sha256)
 	}
 	return ok, err
 }

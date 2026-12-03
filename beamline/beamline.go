@@ -127,7 +127,7 @@ func (c *Client) enqueue(ctx context.Context, locator, why string) {
 	default:
 		c.dropped++
 		c.interval.dropped++
-		recordFlush(ctx, "dropped")
+		recordFlush(ctx, locator, "dropped", -1)
 		// Once, then at every thousandth: a full queue is a backlog, and a
 		// line per drop would bury the log. The summary counts them all.
 		if c.dropped == 1 || c.dropped%1000 == 0 {
@@ -204,8 +204,7 @@ func (c *Client) send(ctx context.Context, locator string) {
 			c.interval.flushed++
 			c.interval.evicted += evicted
 			c.mu.Unlock()
-			recordFlush(ctx, "ok")
-			recordEvicted(ctx, evicted)
+			recordFlush(ctx, locator, "ok", evicted)
 			slog.InfoContext(ctx, "beamline: flushed", "locator", locator, "cached_answers_evicted", evicted,
 				"attempts", attempt, "ms", time.Since(start).Milliseconds())
 			return
@@ -226,7 +225,7 @@ func (c *Client) send(ctx context.Context, locator string) {
 	c.mu.Lock()
 	c.interval.failed++
 	c.mu.Unlock()
-	recordFlush(ctx, "error")
+	recordFlush(ctx, locator, "error", -1)
 	slog.WarnContext(ctx, "beamline: flush failed; the answer stays cached until it expires",
 		"locator", locator, "ms", time.Since(start).Milliseconds(), "error", err)
 }

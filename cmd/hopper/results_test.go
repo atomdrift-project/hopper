@@ -508,6 +508,82 @@ func TestRulingFromStore(t *testing.T) {
 	}
 }
 
+// A ruling on an archive member, which has no path of its own, changes the
+// member's label in the verdict schema and leaves its archive where it is.
+func TestRulingOnMemberFromStore(t *testing.T) {
+	api, st, pool := verdictAPI(t)
+	ctx := t.Context()
+	api.dataRoot = t.TempDir()
+	api.ready.Store(true)
+	archive := []byte("an archive holding one member")
+	holder, member := hexSum(archive), hexSum([]byte("the member"))
+	rel := filepath.Join("bad", "harvest", "pkg.zip")
+	if err := os.MkdirAll(filepath.Join(api.dataRoot, filepath.Dir(rel)), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(api.dataRoot, rel), archive, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Ingest(ctx, []store.Arrival{{SHA256: digestOf(holder), Size: int64(len(archive)), Path: rel}}, store.QueueNew); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `WITH m AS (
+			INSERT INTO samples (sha256, size_bytes, label, label_source) VALUES (decode($2, 'hex'), 100, 'bad', 'harvest') RETURNING id)
+		INSERT INTO contents (parent_id, listed_at, child_ids, paths)
+		SELECT p.id, now(), ARRAY[m.id], ARRAY['lib/util.py'] FROM samples p, m WHERE p.sha256 = decode($1, 'hex')`,
+		holder, member); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.LabelOf(ctx, digestOf(holder))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rule := func(body string) triageResult {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		api.handleTriage(rec, httptest.NewRequest(http.MethodPost, "/v1/triage/rulings", strings.NewReader(body)))
+		var resp triageResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || len(resp.Results) != 1 {
+			t.Fatalf("triage: %d %s", rec.Code, rec.Body)
+		}
+		return resp.Results[0]
+	}
+	acquit := `{"verdicts":[{"sha256":"` + member + `","verdict":"good"}]`
+	if res := rule(acquit + `,"dry_run":true}`); res.Status != "plan" {
+		t.Fatalf("dry run %+v, want plan", res)
+	}
+	if l, err := st.LabelOf(ctx, digestOf(member)); err != nil || l.Label != "bad" {
+		t.Fatalf("dry run left %+v, %v; want the label untouched", l, err)
+	}
+	if res := rule(acquit + `}`); res.Status != "moved" || res.OldPath != "" || res.NewPath != "" {
+		t.Fatalf("result %+v, want moved with no paths", res)
+	}
+	l, err := st.LabelOf(ctx, digestOf(member))
+	if err != nil || l.Label != "good" || l.LabelSource != "triage" || len(l.Paths) != 0 {
+		t.Errorf("member %+v, %v; want good by triage, still without a path", l, err)
+	}
+	var events int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM label_events WHERE sha256 = $1 AND from_label = 'bad' AND to_label = 'good'`,
+		member).Scan(&events); err != nil || events != 1 {
+		t.Errorf("%d label events, %v", events, err)
+	}
+	if res := rule(acquit + `}`); res.Status != "noop" {
+		t.Errorf("the same verdict again: %+v, want noop", res)
+	}
+	if res := rule(`{"verdicts":[{"sha256":"` + member + `","ruling":"review"}]}`); res.Status != "not_found" {
+		t.Errorf("a workflow ruling on a member: %+v, want not_found", res)
+	}
+
+	after, err := st.LabelOf(ctx, digestOf(holder))
+	if err != nil || after.Label != before.Label || after.LabelSource != before.LabelSource || !slices.Equal(after.Paths, before.Paths) {
+		t.Errorf("archive %+v, %v; want it left as %+v", after, err, before)
+	}
+	if _, err := os.Stat(filepath.Join(api.dataRoot, rel)); err != nil {
+		t.Errorf("archive: %v", err)
+	}
+}
+
 // A reconcile walk with a results store records what it finds there: a file
 // moved from good/ to bad/ on disk follows its pool, and a deleted file loses
 // its path.

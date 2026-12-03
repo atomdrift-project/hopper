@@ -93,6 +93,55 @@ func TestMove(t *testing.T) {
 	})
 }
 
+func TestSetLabel(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	sha := digestOf("member")
+	// created < 0 leaves the file without a path: a member read out of its holder.
+	world(ctx, t, st, with(base("member", "good"), func(f *fixture) { f.created, f.labelSource = -hour, "harvest" }))
+	if l, err := st.LabelOf(ctx, sha); err != nil || len(l.Paths) != 0 {
+		t.Fatalf("fixture %+v, %v; want a file with no path", l, err)
+	}
+
+	ok, err := st.SetLabel(ctx, sha, Relabel{Label: "bad", Source: "triage"})
+	if err != nil || !ok {
+		t.Fatalf("set label: %v, %v", ok, err)
+	}
+	l, err := st.LabelOf(ctx, sha)
+	if err != nil || l.Label != "bad" || l.LabelSource != "triage" || len(l.Paths) != 0 {
+		t.Errorf("label %+v, %v; want bad by triage, still without a path", l, err)
+	}
+	var flagged bool
+	var events int
+	if err := st.pool.QueryRow(ctx, `SELECT sc.flagged, (SELECT count(*) FROM label_events WHERE sha256 = encode(s.sha256, 'hex')
+			AND from_label = 'good' AND to_label = 'bad' AND reason = 'triage')
+		FROM samples s JOIN scans sc ON sc.sample_id = s.id WHERE s.sha256 = $1`, sha).Scan(&flagged, &events); err != nil {
+		t.Fatal(err)
+	}
+	if !flagged || events != 1 {
+		t.Errorf("flagged %v, %d label events; want the scan flagged and the change recorded once", flagged, events)
+	}
+
+	t.Run("a new source for the same label records no event", func(t *testing.T) {
+		if ok, err := st.SetLabel(ctx, sha, Relabel{Label: "bad", Source: "cyclotron:bad"}); err != nil || !ok {
+			t.Fatalf("set label: %v, %v", ok, err)
+		}
+		var events int
+		if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM label_events WHERE sha256 = $1`, hexOf(sha)).Scan(&events); err != nil {
+			t.Fatal(err)
+		}
+		if l, err := st.LabelOf(ctx, sha); err != nil || l.LabelSource != "cyclotron:bad" || events != 1 {
+			t.Errorf("label %+v, %v, %d label events; want the source changed and no new event", l, err, events)
+		}
+	})
+
+	t.Run("an unknown file", func(t *testing.T) {
+		if ok, err := st.SetLabel(ctx, digestOf("nobody"), Relabel{Label: "good", Source: "triage"}); err != nil || ok {
+			t.Errorf("%v, %v; want false", ok, err)
+		}
+	})
+}
+
 func TestQueueSiblings(t *testing.T) {
 	st := open(t)
 	ctx := t.Context()
