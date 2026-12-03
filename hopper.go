@@ -1776,13 +1776,18 @@ func (e *memberEnvelope) buildRange(start, end int) []*Sample {
 		// For dp>=2 cleave's prefix is already relative and may contain
 		// extra "!"/"!!" layers; we still substitute parent.Path on the
 		// left so the outer archive is identified unambiguously.
-		inArchive := entry.Path
+		// An anonymous leaf of the root itself ("/abs/drop.elf##elf@0xb0a0")
+		// has no archive boundary: it is named by its own step, joined to the
+		// parent as cleave joins it, and never by cleave's local path.
+		inArchive, boundary := entry.Path, "!!"
 		if idx := strings.LastIndex(inArchive, "!!"); idx >= 0 {
 			inArchive = inArchive[idx+2:]
+		} else if idx := strings.Index(inArchive, "##"); idx >= 0 {
+			inArchive, boundary = inArchive[idx:], ""
 		}
 		memberPath := inArchive
 		if e.parent.Path != "" {
-			memberPath = e.parent.Path + "!!" + inArchive
+			memberPath = e.parent.Path + boundary + inArchive
 		}
 
 		firstAnalyzedAt := e.parent.FirstAnalyzedAt

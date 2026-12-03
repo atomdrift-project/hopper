@@ -19,7 +19,10 @@ import (
 // at a path of its own, or one an archive at a path lists. A producer skips
 // sending those. A row alone is no evidence of bytes (a dependency named by a
 // scan has one), and a false "held" loses a file for good where a false
-// "not held" costs one upload, so only those two count.
+// "not held" costs one upload, so only those two count. An anonymous leaf
+// (a `##` member: a payload decoded or carved out of its holder) is listed
+// but cannot be extracted, so only a path of its own holds it; see
+// [extractable].
 func (st *Store) Held(ctx context.Context, shas [][]byte) ([][]byte, error) {
 	if len(shas) == 0 {
 		return nil, nil
@@ -28,7 +31,9 @@ func (st *Store) Held(ctx context.Context, shas [][]byte) ([][]byte, error) {
 		WHERE s.sha256 = ANY($1)
 		  AND (EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = s.id)
 		    OR EXISTS (SELECT 1 FROM contents c
-		      WHERE c.child_ids @> ARRAY[s.id] AND EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = c.parent_id)))`,
+		      CROSS JOIN LATERAL unnest(c.child_ids, c.paths) AS m(child_id, path)
+		      WHERE c.child_ids @> ARRAY[s.id] AND m.child_id = s.id AND `+extractable+`
+		        AND EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = c.parent_id)))`,
 		shas)
 	if err != nil {
 		return nil, fmt.Errorf("store: held: %w", err)

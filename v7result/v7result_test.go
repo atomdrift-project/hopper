@@ -274,6 +274,26 @@ func TestConvertVersion4Archive(t *testing.T) {
 	}
 }
 
+// An anonymous leaf of the root is listed under its own step, never under the
+// local path cleave read the root from.
+func TestConvertNamesARootLeafByItsStep(t *testing.T) {
+	root, leaf := digest("dropper"), digest("carved")
+	got, err := Convert(&Result{
+		At: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), SHA256: root, Worker: "w1",
+		Raw: json.RawMessage(fmt.Sprintf(`{"v":"4","tv":"60d49","fs":[
+			{"id":0,"sha":%q,"path":"/home/me/drop.elf","type":"elf","sz":9000},
+			{"id":1,"dp":1,"pid":0,"sha":%q,"path":"/home/me/drop.elf##elf@0xb0a0","type":"elf","sz":2000}]}`,
+			root, leaf)),
+	}, level)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := got.Files[0]
+	if len(f.Paths) != 1 || f.Paths[0] != "##elf@0xb0a0" {
+		t.Errorf("root contents %q, want the leaf's step", f.Paths)
+	}
+}
+
 // TestConvertVersion7Find converts a version 7 report from before cleave's
 // v8 format, which spelled the findings "find" and the identity "idn". The
 // entry is a real packed .NET executable's, cut down.

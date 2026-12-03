@@ -7925,6 +7925,26 @@ func TestMemberSamplesFromEnvelopeSkipsTrivialMembers(t *testing.T) {
 	}
 }
 
+// A leaf carved out of the root itself has no archive boundary: it is stored
+// under its parent joined by its own step, never by cleave's local path.
+func TestMemberSamplesFromEnvelopeNamesARootLeafByItsStep(t *testing.T) {
+	leaf, member := fmt.Sprintf("%064x", 7), fmt.Sprintf("%064x", 8)
+	parent := &Sample{
+		SHA256: fmt.Sprintf("%064x", 99), Label: "bad", LabelSource: "ls", Path: "bad/drop.zip",
+		CleaveResult: []byte(`{"files":[` +
+			fmt.Sprintf(`{"sha":%q,"type":"elf","path":"/home/me/drop.zip##elf@0xb0a0","depth":1,"size":100},`, leaf) +
+			fmt.Sprintf(`{"sha":%q,"type":"elf","path":"/home/me/drop.zip!!x.elf##elf@0x40","depth":2,"size":100}`, member) +
+			`]}`),
+	}
+	got := map[string]string{}
+	for _, m := range memberSamplesFromEnvelope(parent) {
+		got[m.SHA256] = m.Path
+	}
+	if got[leaf] != "bad/drop.zip##elf@0xb0a0" || got[member] != "bad/drop.zip!!x.elf##elf@0x40" {
+		t.Errorf("paths %v, want each leaf named by its step under the parent", got)
+	}
+}
+
 // A walk re-observing a row that was inserted without provenance (its package
 // guessed from the filename) and now carrying a sidecar adopts the sidecar's
 // identity; once a row has provenance, a later observation only fills blanks.

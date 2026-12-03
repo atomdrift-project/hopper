@@ -111,6 +111,42 @@ var sampleSet, sampleChanged = func() (set, changed string) {
 		OR (old.provenance IS NULL AND new.provenance IS NOT NULL))`
 }()
 
+// upsertSamples stores the sample columns of a batch of arrivals, one array
+// each ($1 to $10), and returns: how many files are new, how many known ones
+// changed, the files new or newly given a release, the known files newly
+// labelled bad, and every label change (relabels).
+var upsertSamples = `WITH u AS (
+			SELECT DISTINCT ON (a.sha) a.sha, nullif(a.size, 0) AS size_bytes, a.label::label AS label,
+			       nullif(a.label_source, '') AS label_source,
+			       n.id AS name_id, a.version, nullif(a.url, '') AS url, a.fetched_at, a.published_at, a.provenance
+			FROM unnest($1::bytea[], $2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+			            $8::timestamptz[], $9::timestamptz[], $10::jsonb[]) WITH ORDINALITY
+				AS a(sha, size, label, label_source, name, version, url, fetched_at, published_at, provenance, ord)
+			LEFT JOIN names n ON a.name <> '' AND n.name = a.name
+			ORDER BY a.sha, a.ord
+		), w AS (
+		INSERT INTO samples (sha256, size_bytes, label, label_source, name_id, version, url, fetched_at, published_at, provenance)
+		SELECT u.sha, u.size_bytes, u.label, u.label_source, u.name_id, u.version, u.url, u.fetched_at, u.published_at, u.provenance
+		FROM u LEFT JOIN samples s ON s.sha256 = u.sha
+		WHERE s.id IS NULL OR ` + against(sampleChanged, "s", "u") + `
+		ORDER BY u.sha
+		ON CONFLICT (sha256) DO UPDATE SET ` + against(sampleSet, "samples", "EXCLUDED") + `
+		WHERE ` + against(sampleChanged, "samples", "EXCLUDED") + `
+		RETURNING id, old.id IS NULL AS fresh, (old.name_id, old.version) IS DISTINCT FROM (name_id, version) AS renamed,
+		          label = 'bad' AND old.label IS DISTINCT FROM 'bad' AS now_bad,
+		          old.label::text AS old_label, coalesce(old.label_source, '') AS old_source,
+		          label::text AS new_label, coalesce(label_source, '') AS new_source,
+		          old.id IS NOT NULL AND (old.label, old.label_source) IS DISTINCT FROM (label, label_source) AS relabelled)
+		SELECT count(*) FILTER (WHERE fresh), count(*) FILTER (WHERE NOT fresh),
+		       coalesce(array_agg(id) FILTER (WHERE fresh OR renamed), '{}'),
+		       coalesce(array_agg(id) FILTER (WHERE now_bad AND NOT fresh), '{}'),
+		       coalesce(array_agg(id) FILTER (WHERE relabelled), '{}'),
+		       coalesce(array_agg(old_label) FILTER (WHERE relabelled), '{}'),
+		       coalesce(array_agg(old_source) FILTER (WHERE relabelled), '{}'),
+		       coalesce(array_agg(new_label) FILTER (WHERE relabelled), '{}'),
+		       coalesce(array_agg(new_source) FILTER (WHERE relabelled), '{}')
+		FROM w`
+
 // A path that now holds other bytes starts over; a path seen again keeps who
 // first produced it and takes the newer feed and mtime.
 const (
@@ -164,6 +200,8 @@ func storable(s string) string {
 // Once the batch commits, the files that arrived named by a sighting, or
 // under a newly given release, are marked cited (see [Store.Cite]). An error
 // from that alone leaves the batch stored; the counts are returned with it.
+// A label change that changes the review a lookup serves is announced
+// (OnChange).
 func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priority) (Ingested, error) {
 	var (
 		got                                  Ingested
@@ -218,7 +256,10 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 		interned = append(interned, name)
 	}
 
-	var named []int64 // files new, or newly given a release
+	var (
+		named []int64  // files new, or newly given a release
+		rl    relabels // known files whose label or its source changed
+	)
 	err := pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
 		if len(interned) > 0 {
 			if err := intern(ctx, tx, interned); err != nil {
@@ -227,30 +268,9 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 		}
 		// Rows are taken in digest order, as every writer of samples takes them.
 		var nowBad []int64
-		err := tx.QueryRow(ctx, `WITH u AS (
-				SELECT DISTINCT ON (a.sha) a.sha, nullif(a.size, 0) AS size_bytes, a.label::label AS label,
-				       nullif(a.label_source, '') AS label_source,
-				       n.id AS name_id, a.version, nullif(a.url, '') AS url, a.fetched_at, a.published_at, a.provenance
-				FROM unnest($1::bytea[], $2::bigint[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
-				            $8::timestamptz[], $9::timestamptz[], $10::jsonb[]) WITH ORDINALITY
-					AS a(sha, size, label, label_source, name, version, url, fetched_at, published_at, provenance, ord)
-				LEFT JOIN names n ON a.name <> '' AND n.name = a.name
-				ORDER BY a.sha, a.ord
-			), w AS (
-			INSERT INTO samples (sha256, size_bytes, label, label_source, name_id, version, url, fetched_at, published_at, provenance)
-			SELECT u.sha, u.size_bytes, u.label, u.label_source, u.name_id, u.version, u.url, u.fetched_at, u.published_at, u.provenance
-			FROM u LEFT JOIN samples s ON s.sha256 = u.sha
-			WHERE s.id IS NULL OR `+against(sampleChanged, "s", "u")+`
-			ORDER BY u.sha
-			ON CONFLICT (sha256) DO UPDATE SET `+against(sampleSet, "samples", "EXCLUDED")+`
-			WHERE `+against(sampleChanged, "samples", "EXCLUDED")+`
-			RETURNING id, old.id IS NULL AS fresh, (old.name_id, old.version) IS DISTINCT FROM (name_id, version) AS renamed,
-			          label = 'bad' AND old.label IS DISTINCT FROM 'bad' AS now_bad)
-			SELECT count(*) FILTER (WHERE fresh), count(*) FILTER (WHERE NOT fresh),
-			       coalesce(array_agg(id) FILTER (WHERE fresh OR renamed), '{}'),
-			       coalesce(array_agg(id) FILTER (WHERE now_bad AND NOT fresh), '{}')
-			FROM w`,
-			shas, sizes, lbls, sources, names, versions, urls, fetched, published, provenance).Scan(&got.New, &got.Updated, &named, &nowBad)
+		err := tx.QueryRow(ctx, upsertSamples,
+			shas, sizes, lbls, sources, names, versions, urls, fetched, published, provenance).
+			Scan(append([]any{&got.New, &got.Updated, &named, &nowBad}, rl.dest()...)...)
 		if err != nil {
 			return fmt.Errorf("samples: %w", err)
 		}
@@ -340,6 +360,7 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 	if err != nil {
 		return Ingested{}, fmt.Errorf("store: ingest: %w", err)
 	}
+	st.notify(ctx, "label", rl.serving())
 	if err := st.cite(ctx, named); err != nil {
 		return got, fmt.Errorf("store: ingest: %w", err)
 	}

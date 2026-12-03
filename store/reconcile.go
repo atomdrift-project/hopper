@@ -168,9 +168,13 @@ func (st *Store) learnStaged(ctx context.Context, started time.Time) (int64, err
 // label changed since the walk began (a ruling, a move): the walk saw the
 // file where it was before. A row is changed only if it still holds what
 // was read. Refused, with nothing written, when more than limit files would
-// change label.
+// change label. Changes to the review a lookup serves are announced
+// (OnChange).
 func (st *Store) relabelFromPools(ctx context.Context, started time.Time, limit int64) (int64, error) {
-	var changed, relabelled int64
+	var (
+		changed, relabelled int64
+		rl                  relabels
+	)
 	err := st.pool.QueryRow(ctx, `WITH pools AS (
 				SELECT s.id, s.sha256, s.label, s.label_source,
 				       bool_or(w.path LIKE 'bad/%') AS in_bad, bool_or(w.path LIKE 'good/%') AS in_good,
@@ -214,7 +218,11 @@ func (st *Store) relabelFromPools(ctx context.Context, started time.Time, limit 
 				       CASE WHEN new_source = 'conflict' THEN 'conflict' ELSE 'relabel' END
 				FROM relabel
 			)
-			SELECT (SELECT count(*) FROM relabel), (SELECT moved FROM tally)`, started, limit).Scan(&changed, &relabelled)
+			SELECT (SELECT count(*) FROM relabel), (SELECT moved FROM tally),
+			       coalesce(array_agg(id), '{}'), coalesce(array_agg(old_label::text), '{}'),
+			       coalesce(array_agg(coalesce(old_source, '')), '{}'), coalesce(array_agg(new_label::text), '{}'),
+			       coalesce(array_agg(coalesce(new_source, '')), '{}')
+			FROM relabel`, started, limit).Scan(append([]any{&changed, &relabelled}, rl.dest()...)...)
 	if err != nil {
 		return 0, fmt.Errorf("store: reconcile relabel: %w", err)
 	}
@@ -222,6 +230,7 @@ func (st *Store) relabelFromPools(ctx context.Context, started time.Time, limit 
 		return 0, fmt.Errorf("store: reconcile: refusing to move %d files to another label (limit %d, %d%% of the paths on disk);"+
 			" this likely means an incomplete walk or a missing mount", relabelled, limit, maxChangePercent)
 	}
+	st.notify(ctx, "label", rl.serving())
 	return changed, nil
 }
 

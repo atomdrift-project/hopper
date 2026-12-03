@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -33,6 +34,7 @@ import (
 	"time"
 
 	"github.com/atomdrift-project/hopper"
+	"github.com/atomdrift-project/hopper/beamline"
 	"github.com/atomdrift-project/hopper/pkgparse"
 	"github.com/atomdrift-project/hopper/store"
 	"github.com/atomdrift-project/obs"
@@ -1134,6 +1136,10 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		"maximum concurrent result uploads including decoding and storage")
 	storeMaxConns := f.Int("store-max-conns", int(defaultStoreMaxConns),
 		"maximum PostgreSQL connections for the verdict Store")
+	beamlineURL := f.String("beamline", cmp.Or(os.Getenv("BEAMLINE_URL"), defaultBeamlineURL),
+		"beamline base URL to flush when a review or rescan changes a file's answer, with the rules token "+
+			"(~/.tok/rules, or the saved login the deploy installs from it); $BEAMLINE_URL overrides the default, "+
+			"and empty flushes nothing")
 	var forceRescanDirs stringListFlag
 	f.Var(&forceRescanDirs, "force-rescan", "directory prefix to force re-analysis for; may be repeated or comma-separated")
 	// Maintenance lever, born 2026-08-21: the startup walk's staging upserts and
@@ -1616,6 +1622,16 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 			return err
 		}
 		defer pool.Close()
+		// A cache in front of the lookups is no reason to stop ingesting:
+		// misconfigured, it is reported and left out.
+		if *beamlineURL == "" {
+			slog.Info("beamline flushes off (--beamline is empty); changed answers stay cached there until they expire")
+		} else if bl, err := beamline.New(*beamlineURL, beamlineToken()); err != nil {
+			slog.Error("beamline flushes disabled; changed answers stay cached there until they expire", "error", err)
+		} else {
+			st.OnChange(bl.Flush)
+			go bl.Run(ctx)
+		}
 		api.results = st
 		if err := obs.PoolStats("hopper-store", pool); err != nil {
 			slog.Warn("Store pool stats registration", "error", err)

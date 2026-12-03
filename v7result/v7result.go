@@ -601,7 +601,12 @@ func (c *converter) archive(root *entry, entries []*entry, m *ml, byID map[int64
 			c.out.Omitted["member of an omitted entry"]++
 			continue
 		}
+		// A member sits after its parent's archive boundary; an anonymous
+		// leaf ("parent##elf@0xb0a0") is named by its own step.
 		rel, ok := strings.CutPrefix(e.Path, parent.Path+"!!")
+		if !ok && strings.HasPrefix(e.Path, parent.Path+"##") {
+			rel, ok = e.Path[len(parent.Path):], true
+		}
 		if !ok {
 			_, rel, _ = strings.Cut(e.Path[max(strings.LastIndex(e.Path, "!!"), 0):], "!!")
 			rel = cmp.Or(rel, e.Path)

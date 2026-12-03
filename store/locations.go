@@ -66,6 +66,12 @@ type Holder struct {
 	Paths    []string
 }
 
+// extractable is the SQL test that member m, listed by contents, can be
+// extracted from its holder: it is a named member, not an anonymous leaf
+// (`##elf@0xb0a0`, a payload decoded or carved out of its holder's bytes),
+// whose bytes no archive reader can produce.
+const extractable = `position('##' in m.path) = 0`
+
 // Source returns where the file with this digest can be read. A file known
 // but nowhere to be read has neither paths nor a holder. ErrNotFound means
 // the file is not known at all.
@@ -90,7 +96,7 @@ func (st *Store) Source(ctx context.Context, sha256 []byte) (*Source, error) {
 		FROM contents c
 		JOIN samples p ON p.id = c.parent_id
 		CROSS JOIN LATERAL unnest(c.child_ids, c.paths) AS m(child_id, path)
-		WHERE c.child_ids @> ARRAY[$1::bigint] AND m.child_id = $1
+		WHERE c.child_ids @> ARRAY[$1::bigint] AND m.child_id = $1 AND `+extractable+`
 		  AND EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = p.id)
 		ORDER BY p.id LIMIT 1`, id).Scan(&h.SHA256, &h.FileType, &h.Member, &h.Paths)
 	switch {
@@ -123,14 +129,15 @@ func (st *Store) LocationsRecorded(ctx context.Context, sha256 []byte, first, se
 // is a label other than expectedLabel, when one is given.
 //
 // A label change is appended to label_events, and a file labelled bad has
-// its last scan flagged for triage.
+// its last scan flagged for triage. One that changes the review a lookup
+// serves is announced (OnChange) once committed.
 func (st *Store) PrepareMove(ctx context.Context, sha256 []byte, oldRel, newRel string, relabel *Relabel, expectedLabel string) (bool, error) {
-	var prepared bool
+	var (
+		prepared, served bool
+		id               int64
+	)
 	err := pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
-		var (
-			id            int64
-			label, source string
-		)
+		var label, source string
 		err := tx.QueryRow(ctx, `SELECT id, label::text, coalesce(label_source, '') FROM samples WHERE sha256 = $1 FOR NO KEY UPDATE`,
 			sha256).Scan(&id, &label, &source)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -163,6 +170,7 @@ func (st *Store) PrepareMove(ctx context.Context, sha256 []byte, oldRel, newRel 
 			}
 		}
 		if relabel != nil {
+			served = relabelServes(label, source, relabel.Label, relabel.Source)
 			if label != relabel.Label {
 				if _, err := tx.Exec(ctx, `INSERT INTO label_events (sha256, from_label, to_label, reason)
 					VALUES (encode($1, 'hex'), $2, $3, 'triage')`, sha256, label, relabel.Label); err != nil {
@@ -187,6 +195,9 @@ func (st *Store) PrepareMove(ctx context.Context, sha256 []byte, oldRel, newRel 
 			return false, err
 		}
 		return false, fmt.Errorf("store: prepare move: %w", err)
+	}
+	if prepared && served {
+		st.notify(ctx, "label", []int64{id})
 	}
 	return prepared, nil
 }

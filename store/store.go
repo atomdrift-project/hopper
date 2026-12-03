@@ -135,6 +135,9 @@ type Store struct {
 	// stored and before it locks anything to write: a test's hook for
 	// interleaving two writers. Nil outside tests.
 	afterRead func()
+	// changed is told of the files whose served answer a commit changed
+	// (OnChange); nil tells no one.
+	changed func(context.Context, []Change)
 	// noted holds each ruleset this process has recorded (noteRuleset).
 	noted sync.Map
 }

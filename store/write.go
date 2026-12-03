@@ -163,6 +163,9 @@ func (st *Store) write(ctx context.Context, files []scanresult.File) (Stats, err
 	if err != nil {
 		return Stats{}, fmt.Errorf("store: write: %w", err)
 	}
+	if w.moved {
+		st.notify(ctx, "verdict", w.ids[:1])
+	}
 	return w.stats, nil
 }
 
@@ -187,6 +190,9 @@ type writer struct {
 	reclaim time.Time
 	outcome []conclusion // what this scan concluded about files[i]
 	stats   Stats
+	// moved is set when the artifact's atomscan verdict replaced one of
+	// another class or level.
+	moved bool
 }
 
 // conclusion is the outcome of a verdict, its class, and its error text when
@@ -572,7 +578,7 @@ func (w *writer) verdicts(ctx context.Context) error {
 	// atomscan's and the other scanners' rows first, then the jurors': every
 	// writer takes them in that order, each part in key order, so two cannot
 	// deadlock.
-	n, err := w.upsert(ctx, &r.lead, reformed, func(id int64, old []byte, rose bool, class *string) {
+	n, err := w.upsert(ctx, &r.lead, reformed, func(id int64, old []byte, rose bool, class *string, moved bool) {
 		if report := w.files[r.file[id]].Report; report != nil && !bytes.Equal(old, report) {
 			w.stats.Reports++
 			w.stats.ReportsUnchanged--
@@ -582,6 +588,10 @@ func (w *writer) verdicts(ctx context.Context) error {
 		if rose {
 			w.rose[id] = *class
 		}
+		// The scanned artifact now grades otherwise: what lookups of it
+		// return has changed. A member's own lookups are rare, and an
+		// archive it now makes worse is rescanned (rose) and announced then.
+		w.moved = w.moved || (moved && id == w.ids[0])
 	})
 	if err != nil {
 		return fmt.Errorf("verdicts: %w", err)
@@ -944,9 +954,10 @@ const refreshWindow = 720 * time.Hour
 // in the conflict clause covers a row another writer changed meanwhile.
 // A row whose digest is unchanged keeps its stored report, so a large one in
 // TOAST is not written again. written, if given, is told of each atomscan
-// row written. upsert returns how many rows it wrote.
+// row written, and whether it replaced a row of another class or level.
+// upsert returns how many rows it wrote.
 func (w *writer) upsert(ctx context.Context, o *opinionRows, reformed []int64,
-	written func(id int64, oldDigest []byte, rose bool, class *string),
+	written func(id int64, oldDigest []byte, rose bool, class *string, moved bool),
 ) (int64, error) {
 	if len(o.ids) == 0 {
 		return 0, nil
@@ -968,7 +979,8 @@ func (w *writer) upsert(ctx context.Context, o *opinionRows, reformed []int64,
 		       OR (verdicts.formed_at < EXCLUDED.formed_at
 		           AND (verdicts.ruleset <> EXCLUDED.ruleset OR verdicts.formed_at < EXCLUDED.formed_at - `+refreshAge+`))
 		       OR (EXCLUDED.scanner_id = $9 AND EXCLUDED.sample_id = ANY($10)))
-		RETURNING sample_id, scanner_id, old.digest, coalesce(class > old.class, false), class::text`,
+		RETURNING sample_id, scanner_id, old.digest, coalesce(class > old.class, false), class::text,
+			old.sample_id IS NOT NULL AND (old.class, old.fires_at) IS DISTINCT FROM (class, fires_at)`,
 		o.ids, o.scanners, o.opinions, o.rulesets, o.times, o.digests, o.extras, lasting, atomscan, reformed, o.details)
 	if err != nil {
 		return 0, err
@@ -979,10 +991,11 @@ func (w *writer) upsert(ctx context.Context, o *opinionRows, reformed []int64,
 		old     []byte
 		rose    bool
 		class   *string
+		moved   bool
 	)
-	tag, err := pgx.ForEachRow(rows, []any{&id, &scanner, &old, &rose, &class}, func() error {
+	tag, err := pgx.ForEachRow(rows, []any{&id, &scanner, &old, &rose, &class, &moved}, func() error {
 		if written != nil && scanner == atomscan {
-			written(id, old, rose, class)
+			written(id, old, rose, class, moved)
 		}
 		return nil
 	})

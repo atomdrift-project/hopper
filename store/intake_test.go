@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -102,5 +103,51 @@ func TestIntake(t *testing.T) {
 	}
 	if _, err := st.Ancestry(ctx, nowhere); !errors.Is(err, ErrNotFound) {
 		t.Errorf("ancestry of an unknown file: %v, want ErrNotFound", err)
+	}
+}
+
+// An anonymous leaf (a payload decoded or carved out of its holder) is listed
+// by its holder but no archive reader can produce it: only a path of its own
+// holds it, so a producer is never told to skip sending its bytes.
+func TestAnonymousLeafIsNotHeldThroughItsHolder(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	r := archive()
+	r.header = strings.Replace(r.header, `"files":2`, `"files":3`, 1)
+	r.reports = append(r.reports, `{"traits":[{"id":"c::carved","crit":3}]}`)
+	r.files[0]["contents"] = map[string]any{
+		"children": []int{1, 2},
+		"paths":    []string{"package/install.js", "##base64@0x40"},
+	}
+	r.files = append(r.files, map[string]any{
+		"sha256": sum("decoded bytes"), "size": 2000, "type": "elf", "report": sum(r.reports[2]),
+		"verdict": map[string]any{"outcome": "ok", "class": "benign", "fires_at": -1, "by": "ml"},
+		"ml":      map[string]any{"class": "benign", "fires_at": -1, "prob": 0.01},
+	})
+	r.write(ctx, t, st)
+	pkg, script, leaf := digestOf("package bytes"), digestOf("script bytes"), digestOf("decoded bytes")
+	ingest(ctx, t, st, QueueNew, Arrival{SHA256: pkg, Size: 4000, Path: "incoming/pkg.tgz"})
+
+	held, err := st.Held(ctx, [][]byte{pkg, script, leaf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sha := range held {
+		if bytes.Equal(sha, leaf) {
+			t.Errorf("held %x: the leaf cannot be extracted from its holder", held)
+		}
+	}
+	if len(held) != 2 {
+		t.Errorf("held %x, want the package and its named member", held)
+	}
+	src, err := st.Source(ctx, leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.Holder != nil || len(src.Paths) != 0 {
+		t.Errorf("leaf source %+v, want nowhere to read it", src)
+	}
+	if src, err := st.Source(ctx, script); err != nil || src.Holder == nil || src.Holder.Member != "package/install.js" {
+		t.Errorf("named member source %+v, %v; want its holder", src, err)
 	}
 }

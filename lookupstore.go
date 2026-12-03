@@ -164,23 +164,20 @@ func placeFindings(findings []LookupFinding, report []byte) {
 	}
 }
 
-// applyReview settles a record a review ruled on (store.Reviewed), on top of
+// applyReview settles a record a review ruled on (store.Served), on top of
 // everything measured and raised; see [LookupReview]. The ruling travels as
 // its label, which a reader renders in its own words; the reason stays the
 // analysis's, which is what describes the artifact. A pool's label changes
 // nothing.
 func applyReview(out *LookupRecord, label, source string) {
-	if !store.Reviewed(source) {
-		return
-	}
-	switch label {
+	switch store.Served(label, source) {
 	case ReviewGood:
 		out.FiresAt = new(-1)
 	case ReviewBad:
 		out.FiresAt = new(0)
 	case ReviewDualUse:
 	default:
-		return // inconclusive: a review that settled nothing
+		return // no review, or one that settled nothing (inconclusive)
 	}
 	out.Reviewed = &LookupReview{Label: label, Source: source}
 }

@@ -129,6 +129,9 @@ func TestLoadIngestsAndServesWorker(t *testing.T) {
 			// Offline: the open feed needs no login, and the worker analyzes
 			// with the installed bundles instead of fetching.
 			"--rules-feed", "oss", "--no-rules-update",
+			// Never flush production's cache from a test: the linked-in
+			// config holds a real rules login.
+			"--beamline", "",
 		},
 	}
 
