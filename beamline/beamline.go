@@ -48,6 +48,11 @@ const (
 	timeout = 60 * time.Second
 	// summaryEvery is how often the counts are logged, when there are any.
 	summaryEvery = 5 * time.Minute
+	// levelNotice is hopper's notice level (cmd/hopper): kept where only
+	// warnings are, as on FreeBSD, where Info is not logged at all. The
+	// start and the summaries log at it, so the count of flushes is always
+	// in the log; each flush logs at Info.
+	levelNotice = slog.LevelInfo + 2
 )
 
 // Client queues flushes and sends them to one beamline deployment.
@@ -135,7 +140,7 @@ func (c *Client) enqueue(ctx context.Context, locator, why string) {
 // Run sends queued flushes, one each pace, and logs a summary every
 // summaryEvery, until ctx is done.
 func (c *Client) Run(ctx context.Context) {
-	slog.InfoContext(ctx, "beamline: flushing changed answers", "beamline", c.base, "pace", pace, "queue", queueSize)
+	slog.Log(ctx, levelNotice, "beamline: flushing changed answers", "beamline", c.base, "pace", pace, "queue", queueSize)
 	paced := time.NewTicker(pace)
 	defer paced.Stop()
 	summary := time.NewTicker(summaryEvery)
@@ -176,7 +181,7 @@ func (c *Client) summarize(ctx context.Context) {
 	if !busy {
 		return
 	}
-	slog.InfoContext(ctx, "beamline: flush summary", "interval", summaryEvery,
+	slog.Log(ctx, levelNotice, "beamline: flush summary", "interval", summaryEvery,
 		"queued_label", n.queued["label"], "queued_verdict", n.queued["verdict"],
 		"flushed", n.flushed, "failed", n.failed, "dropped", n.dropped,
 		"cached_answers_evicted", n.evicted, "backlog", len(c.queue))
@@ -200,6 +205,7 @@ func (c *Client) send(ctx context.Context, locator string) {
 			c.interval.evicted += evicted
 			c.mu.Unlock()
 			recordFlush(ctx, "ok")
+			recordEvicted(ctx, evicted)
 			slog.InfoContext(ctx, "beamline: flushed", "locator", locator, "cached_answers_evicted", evicted,
 				"attempts", attempt, "ms", time.Since(start).Milliseconds())
 			return

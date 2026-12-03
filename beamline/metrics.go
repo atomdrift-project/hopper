@@ -15,6 +15,7 @@ import (
 //	hopper_beamline_flush_total{outcome="ok|error|dropped"}
 //	hopper_beamline_flush_queued_total{why="label|verdict"}
 //	hopper_beamline_flush_queue
+//	hopper_beamline_flush_evicted_total
 var (
 	meter = sync.OnceValue(func() metric.Meter { return otel.Meter("github.com/atomdrift-project/hopper/beamline") })
 
@@ -23,6 +24,16 @@ var (
 			metric.WithDescription("Beamline cache flushes by outcome: ok, error (given up after retries), dropped (queue full)."))
 		if err != nil {
 			slog.Warn("beamline: flush counter unavailable", "error", err)
+			return nil
+		}
+		return c
+	})
+
+	evicted = sync.OnceValue(func() metric.Int64Counter {
+		c, err := meter().Int64Counter("hopper.beamline_flush_evicted",
+			metric.WithDescription("Cached answers beamline reported dropping in answer to hopper's flushes (keys_dropped)."))
+		if err != nil {
+			slog.Warn("beamline: evicted counter unavailable", "error", err)
 			return nil
 		}
 		return c
@@ -42,6 +53,12 @@ var (
 func recordFlush(ctx context.Context, outcome string) {
 	if c := flushes(); c != nil {
 		c.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", outcome)))
+	}
+}
+
+func recordEvicted(ctx context.Context, n int64) {
+	if c := evicted(); c != nil && n > 0 {
+		c.Add(ctx, n)
 	}
 }
 
