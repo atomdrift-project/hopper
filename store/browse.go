@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -439,8 +440,9 @@ type FeedQuery struct {
 	ClaimSigner string
 	Label       string
 	Names       []string
-	// Classes are atomscan classes to keep; empty keeps every file atomscan
-	// reached a class on.
+	// Classes are the classes to keep: atomscan's, or the one a review
+	// settled (Served), which takes precedence. Empty keeps every file
+	// atomscan reached a class on.
 	Classes []string
 	// UntracedHosts are hosts whose URLs do not trace a file (see
 	// Traceable): the malware download sites a collector fetches samples
@@ -470,7 +472,10 @@ type FeedRow struct {
 	Version   string
 	Type      string
 	Label     string
-	URL       string
+	// Reviewed is the review that settled the file (Served): good, bad or
+	// dual-use; "" for none. Good and bad take precedence over Class.
+	Reviewed string
+	URL      string
 	// Filename is the name the file arrived under (provenance), else empty.
 	Filename string
 	// Path, Source and Feed are its newest location; empty when none.
@@ -542,15 +547,17 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 			downloads            *float64
 			title, desc, fname   string
 			name, fileType, ucls *string
+			labelBy              *string
 			feeds, sighted       []string
 		)
-		err := row.Scan(&r.ID, &r.SHA256, &name, &r.Version, &fileType, &r.Label, &r.CreatedAt, &r.URL, &r.Cited,
+		err := row.Scan(&r.ID, &r.SHA256, &name, &r.Version, &fileType, &r.Label, &labelBy, &r.CreatedAt, &r.URL, &r.Cited,
 			&fname, &path, &source, &feed, &r.Class, &fires, &sum, &mlProb, &ucls, &llm, &scanned,
 			&title, &desc, &downloads, &feeds, &sighted)
 		if err != nil {
 			return r, err
 		}
 		r.Name, r.Type, r.LLMClass = deref(name), deref(fileType), deref(ucls)
+		r.Reviewed = Served(r.Label, deref(labelBy))
 		r.Facets = facetsOf(r.Name, r.Type, feeds, sighted)
 		r.Filename, r.RegistryTitle, r.RegistryDescription = fname, title, desc
 		r.Path, r.Source, r.Feed = deref(path), deref(source), deref(feed)
@@ -654,12 +661,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 	}
 	atom := bind(int16(atomscan))
 	where = append(where, "v.scanner_id = "+atom)
-	if len(filter.Classes) > 0 {
-		// The enum, not its text, so verdicts_flagged can serve a class.
-		where = append(where, "v.class = ANY ("+bind(filter.Classes)+"::class[])")
-	} else {
-		where = append(where, "v.class IS NOT NULL")
-	}
+	class, ruledIn := classSQL(filter, bind)
 	where = append(where, "s.file_type IS DISTINCT FROM 'registry'")
 	// Each facet joins its own range of sample_facets' key. The id is spelled
 	// out, not bound, for the same reason as the label below: a generic plan
@@ -730,13 +732,26 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 	if !filter.Until.IsZero() {
 		where = append(where, key+" < "+bind(ids.hi+windowSlack), "s.created_at < "+bind(filter.Until))
 	}
-	query = `WITH page AS MATERIALIZED (
-			SELECT ` + key + ` AS id FROM ` + from + `
+	match := func(class string) string {
+		return `SELECT ` + key + ` AS id FROM ` + from + `
 			LEFT JOIN names n ON n.id = s.name_id
-			WHERE ` + strings.Join(where, " AND ") + `
-			ORDER BY ` + key + ` DESC
-			LIMIT ` + bind(max(1, min(filter.Limit, 1000))) + ` OFFSET ` + bind(max(filter.Offset, 0)) + `)
-		SELECT s.id, s.sha256, n.name, s.version, s.file_type, s.label::text, s.created_at, coalesce(s.url, ''), s.cited,
+			WHERE ` + strings.Join(where, " AND ") + ` AND ` + class + `
+			ORDER BY ` + key + ` DESC`
+	}
+	limit, offset := max(1, min(filter.Limit, 1000)), max(filter.Offset, 0)
+	var page string
+	if ruledIn == "" {
+		page = match(class) + ` LIMIT ` + bind(limit) + ` OFFSET ` + bind(offset)
+	} else {
+		// Each half walks its own index in order, so each is cut at the
+		// page's far edge before the two are merged.
+		edge := bind(limit + offset)
+		page = `SELECT id FROM ((` + match(class) + ` LIMIT ` + edge + `)
+			UNION ALL (` + match(ruledIn) + ` LIMIT ` + edge + `)) u
+			ORDER BY id DESC LIMIT ` + bind(limit) + ` OFFSET ` + bind(offset)
+	}
+	query = `WITH page AS MATERIALIZED (` + page + `)
+		SELECT s.id, s.sha256, n.name, s.version, s.file_type, s.label::text, s.label_source, s.created_at, coalesce(s.url, ''), s.cited,
 			coalesce(s.provenance->'artifact'->>'filename', ''), l.path, l.source, l.feed,
 			coalesce(v.class::text, ''), v.fires_at, v.summary,
 			CASE WHEN jsonb_typeof(ml.summary->'prob') = 'number' THEN (ml.summary->>'prob')::float8 END,
@@ -756,6 +771,42 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 		` + newestLocation + `
 		ORDER BY p.id DESC`
 	return query, args
+}
+
+// reviewClass is the class a review settles a file at (Served): good is
+// benign, bad is hostile. Dual-use settles none, and keeps atomscan's.
+var reviewClass = map[string]string{"good": "benign", "bad": "hostile"}
+
+// classSQL returns the predicates that keep the files whose class is one of
+// filter's, a review's taking precedence over atomscan's: class keeps those
+// atomscan files at one and no review moved off it, and ruledIn, when not
+// empty, those a review moved onto one from elsewhere. The two are disjoint,
+// so a feed is their union. Labels are spelled out, as in feedSQL, so
+// samples_label can serve ruledIn.
+func classSQL(filter *FeedQuery, bind func(any) string) (class, ruledIn string) {
+	if len(filter.Classes) == 0 {
+		return "v.class IS NOT NULL", ""
+	}
+	// The enum, not its text, so verdicts_flagged can serve a class.
+	classes := bind(filter.Classes) + "::class[]"
+	class = "v.class = ANY (" + classes + ")"
+	var in []string
+	for _, label := range []string{"good", "bad"} {
+		switch {
+		case !slices.Contains(filter.Classes, reviewClass[label]):
+			class += " AND NOT (s.label = '" + label + "' AND " + reviewedBy("s") + ")"
+		case filter.Label == "" || filter.Label == label:
+			in = append(in, "'"+label+"'")
+		default: // the label filter keeps no file the review moved here
+		}
+	}
+	everyClass := slices.Contains(filter.Classes, "benign") &&
+		slices.Contains(filter.Classes, "suspicious") && slices.Contains(filter.Classes, "hostile")
+	if len(in) == 0 || everyClass {
+		return class, "" // no review can move a file onto a class from elsewhere
+	}
+	return class, "s.label IN (" + strings.Join(in, ", ") + ") AND " + reviewedBy("s") +
+		" AND v.class <> ALL (" + classes + ")"
 }
 
 func deref(p *string) string {

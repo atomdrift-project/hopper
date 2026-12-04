@@ -249,6 +249,74 @@ func TestFeedFilters(t *testing.T) {
 	}
 }
 
+// TestFeedReviewed files a reviewed file under the class its review settled,
+// not atomscan's; a pool's label or a best guess moves nothing.
+func TestFeedReviewed(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	for _, f := range []struct{ bytes, class, label, source string }{
+		{"cleared", "hostile", "good", "triage"},
+		{"convicted", "benign", "bad", "triage/batch-1"},
+		{"pooled", "hostile", "good", "harvest"},
+		{"guessed", "hostile", "good", "triage/pool-review/best_guess"},
+		{"dual", "suspicious", "dual-use", "triage"},
+		{"flagged", "hostile", "", ""},
+	} {
+		judge(ctx, t, st, f.bytes, f.class, map[string]int{"benign": -1, "suspicious": 400, "hostile": 3}[f.class], nil, nil)
+		if f.label == "" {
+			continue
+		}
+		if _, err := st.pool.Exec(ctx, `UPDATE samples SET label = $2, label_source = $3 WHERE sha256 = $1`,
+			digestOf(f.bytes), f.label, f.source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := []string{"cleared", "convicted", "pooled", "guessed", "dual", "flagged"}
+	feed := func(q FeedQuery) (names []string, reviewed map[string]string) {
+		t.Helper()
+		q.Limit = cmpOr(q.Limit, 100)
+		rows, err := st.Feed(ctx, &q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reviewed = map[string]string{}
+		for _, r := range rows {
+			for _, b := range all {
+				if bytes.Equal(r.SHA256, digestOf(b)) {
+					names = append(names, b)
+					if r.Reviewed != "" {
+						reviewed[b] = r.Reviewed
+					}
+				}
+			}
+		}
+		return names, reviewed
+	}
+	for _, c := range []struct {
+		name string
+		q    FeedQuery
+		want []string
+	}{
+		{"hostile", FeedQuery{Classes: []string{"hostile"}}, []string{"flagged", "guessed", "pooled", "convicted"}},
+		{"benign", FeedQuery{Classes: []string{"benign"}}, []string{"cleared"}},
+		{"suspicious keeps dual-use at atomscan's class", FeedQuery{Classes: []string{"suspicious"}}, []string{"dual"}},
+		{"not benign", FeedQuery{Classes: []string{"suspicious", "hostile"}}, []string{"flagged", "dual", "guessed", "pooled", "convicted"}},
+		{"every class", FeedQuery{Classes: []string{"benign", "suspicious", "hostile"}}, []string{"flagged", "dual", "guessed", "pooled", "convicted", "cleared"}},
+		{"any", FeedQuery{}, []string{"flagged", "dual", "guessed", "pooled", "convicted", "cleared"}},
+		{"hostile, labelled bad", FeedQuery{Classes: []string{"hostile"}, Label: "bad"}, []string{"convicted"}},
+		{"hostile, labelled good", FeedQuery{Classes: []string{"hostile"}, Label: "good"}, []string{"guessed", "pooled"}},
+		{"hostile, a page across both halves", FeedQuery{Classes: []string{"hostile"}, Limit: 2, Offset: 2}, []string{"pooled", "convicted"}},
+		{"hostile, a page in the first half", FeedQuery{Classes: []string{"hostile"}, Limit: 1, Offset: 1}, []string{"guessed"}},
+	} {
+		if got, _ := feed(c.q); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+	if _, got := feed(FeedQuery{}); !reflect.DeepEqual(got, map[string]string{"cleared": "good", "convicted": "bad", "dual": "dual-use"}) {
+		t.Errorf("reviewed %v", got)
+	}
+}
+
 // TestFeedClaims finds a file by the identity it claims, inside its archive.
 func TestFeedClaims(t *testing.T) {
 	st := open(t)

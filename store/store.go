@@ -109,13 +109,18 @@ func Reviewed(source string) bool {
 		source == "promoter" || strings.HasPrefix(source, "cyclotron:")
 }
 
+// reviewedBy is Reviewed in SQL, for the label of a samples row aliased
+// alias. It is never null.
+func reviewedBy(alias string) string {
+	src := "coalesce(" + alias + ".label_source, '')"
+	return "(" + src + ` NOT LIKE '%/best\_guess'
+	AND (` + src + ` IN ('triage', 'promoter') OR ` + src + ` LIKE 'triage/%' OR ` + src + ` LIKE 'cyclotron:%'))`
+}
+
 // reviewedGood is the SQL for a samples row aliased c labelled good by review
 // (Reviewed). It is never null: bool_and skips nulls, so a null here would let
 // an unreviewed file pass for a cleared one.
-const reviewedGood = `(c.label = 'good' AND coalesce(c.label_source, '') NOT LIKE '%/best\_guess'
-	AND (coalesce(c.label_source, '') IN ('triage', 'promoter')
-		OR coalesce(c.label_source, '') LIKE 'triage/%'
-		OR coalesce(c.label_source, '') LIKE 'cyclotron:%'))`
+var reviewedGood = `(c.label = 'good' AND ` + reviewedBy("c") + `)`
 
 // summary is the part of atomscan's verdict summary a lookup reads. It is at
 // most 1 KB and stored inline, and recordColumns leave the report out, so
