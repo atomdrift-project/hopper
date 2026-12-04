@@ -197,8 +197,9 @@ func storable(s string) string {
 // for it and the rest add only their paths; what they claim is heard the next
 // time they are shown.
 //
-// Once the batch commits, the files that arrived named by a sighting, or
-// under a newly given release, are marked cited (see [Store.Cite]). An error
+// Once the batch commits, the scanned files among them are filed under their
+// facets, and the files that arrived named by a sighting, or under a newly
+// given release, are marked cited (see [Store.Cite]). An error
 // from that alone leaves the batch stored; the counts are returned with it.
 // A label change that changes the review a lookup serves is announced
 // (OnChange).
@@ -211,6 +212,7 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 		lbls, sources, names, versions, urls []string
 		paths, producers, feeds              []string
 		fetched, published, mtimes           []*time.Time
+		refiling                             []int64 // the scanned files among them, for refile
 		distinct                             = map[string]bool{}
 	)
 	for i := range arrivals {
@@ -329,18 +331,14 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 		}
 
 		// A file scanned before may have arrived from another source, or
-		// under a name: its facets follow.
+		// under a name: its facets follow, once this commits.
 		scanned, err := tx.Query(ctx, `SELECT s.id FROM samples s JOIN scans sc ON sc.sample_id = s.id
 			WHERE s.sha256 = ANY($1)`, shas)
 		if err != nil {
 			return fmt.Errorf("facets: %w", err)
 		}
-		ids, err := pgx.CollectRows(scanned, pgx.RowTo[int64])
-		if err != nil {
+		if refiling, err = pgx.CollectRows(scanned, pgx.RowTo[int64]); err != nil {
 			return fmt.Errorf("facets: %w", err)
-		}
-		if _, err := fileFacets(ctx, tx, ids); err != nil {
-			return err
 		}
 
 		// A file already queued at least this high is left out before the
@@ -376,6 +374,7 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 		return Ingested{}, fmt.Errorf("store: ingest: %w", err)
 	}
 	st.notify(ctx, "label", rl.serving())
+	st.refile(ctx, refiling)
 	if err := st.cite(ctx, named); err != nil {
 		return got, fmt.Errorf("store: ingest: %w", err)
 	}

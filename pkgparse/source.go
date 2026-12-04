@@ -66,6 +66,54 @@ func FeedSource(feed string) string {
 	return canonicalSource(feed)
 }
 
+// Registry reports whether source is a package registry: one a package URL
+// names (Source), as opposed to a corpus, a site or a threat feed. A file a
+// package URL names comes from its registry; another feed that delivered it
+// only pointed at it, unless that feed is a registry too (a mirror).
+func Registry(source string) bool {
+	if _, ok := ecosystemType(source); ok {
+		return true
+	}
+	switch source {
+	case "vscode", "openvsx", "homebrew", "gentoo":
+		return true
+	default:
+		return false
+	}
+}
+
+// SightingFeed names the sightings source s, as a feed: facet (store) and the
+// ?feed= filter spell it: as a source otherwise ("bazaar" is
+// "malwarebazaar"), and a news feed cyclotron reads ("cyclotron:<url>") by
+// its publisher ("bleepingcomputer", "falhumaid" for falhumaid.github.io,
+// "thehackersnews" for feeds.feedburner.com/TheHackersNews). "" for one no
+// name could spell. Every feed name is canonical: naming it again yields it.
+func SightingFeed(s string) string {
+	u, ok := strings.CutPrefix(strings.TrimSpace(s), "cyclotron:")
+	if !ok {
+		return canonicalSource(s)
+	}
+	feed, err := url.Parse(u)
+	if err != nil {
+		return ""
+	}
+	host := asciiLower(feed.Hostname())
+	switch host {
+	case "feeds.feedburner.com", "feedproxy.google.com":
+		// A relay: the publisher is the feed's path.
+		first, _, _ := strings.Cut(strings.Trim(feed.Path, "/"), "/")
+		return canonicalSource(first)
+	}
+	// A publisher's own feed: under a private suffix (github.io), the account
+	// that publishes it, unlike a source, where the host's operator counts.
+	site, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		return canonicalSource(host)
+	}
+	suffix, _ := publicsuffix.PublicSuffix(site)
+	return canonicalSource(strings.TrimSuffix(site, "."+suffix))
+}
+
 // canonicalSource names the source s spells: a registry host as its key, any
 // other domain as its registrable name without the suffix, and a dataset's
 // other names as the one sourceAliases keeps.

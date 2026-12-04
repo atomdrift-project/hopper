@@ -136,36 +136,40 @@ func (st *Store) write(ctx context.Context, files []scanresult.File) (Stats, err
 	if err != nil {
 		return Stats{}, fmt.Errorf("store: write: %w", err)
 	}
-	defer conn.Release()
 	start = time.Now()
-	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		w.tx = tx
-		if err := w.samples(ctx); err != nil {
-			return err
-		}
-		if late, err := w.late(ctx); err != nil || late {
-			w.stats.Late = late
-			return err
-		}
-		if st.afterRead != nil {
-			st.afterRead()
-		}
-		for _, step := range []func(context.Context) error{
-			w.verdicts, w.stamp,
-			// Once stamp has recorded the scan: the feed lists scanned files,
-			// and filters them by their facets.
-			func(ctx context.Context) error { _, err := fileFacets(ctx, w.tx, w.ids[:1]); return err },
-			w.claims, w.contents, w.refs, w.queue, w.describe,
-		} {
-			if err := step(ctx); err != nil {
+	// The connection goes back before filing, which takes one of its own: a
+	// writer holding one while it waits for another starves the pool.
+	err = func() error {
+		defer conn.Release()
+		return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+			w.tx = tx
+			if err := w.samples(ctx); err != nil {
 				return err
 			}
-		}
-		return nil
-	})
+			if late, err := w.late(ctx); err != nil || late {
+				w.stats.Late = late
+				return err
+			}
+			if st.afterRead != nil {
+				st.afterRead()
+			}
+			for _, step := range []func(context.Context) error{
+				w.verdicts, w.stamp, w.claims, w.contents, w.refs, w.queue, w.describe,
+			} {
+				if err := step(ctx); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}()
 	recordWritePhase(ctx, "transaction", time.Since(start), err)
 	if err != nil {
 		return Stats{}, fmt.Errorf("store: write: %w", err)
+	}
+	if !w.stats.Late {
+		// The feed lists scanned files, and filters them by their facets.
+		st.refile(ctx, w.ids[:1])
 	}
 	if w.moved {
 		st.notify(ctx, "verdict", w.ids[:1])

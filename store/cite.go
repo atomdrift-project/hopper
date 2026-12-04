@@ -54,6 +54,8 @@ func (st *Store) Cite(ctx context.Context, claims []Claim) error {
 	if err := st.cite(ctx, ids); err != nil {
 		return fmt.Errorf("store: cite: %w", err)
 	}
+	// The files the claims name are filed under the claims' feeds.
+	st.refile(ctx, ids)
 	if err := st.compromise(ctx, subjects); err != nil {
 		return fmt.Errorf("store: cite: %w", err)
 	}

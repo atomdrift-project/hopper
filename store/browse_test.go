@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -136,6 +137,9 @@ func TestFeedFilters(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// URLhaus delivered the exe, and pointed at the npm package, whose bytes
+	// come from npm.
+	ingest(ctx, t, st, QueueNew, Arrival{SHA256: digestOf("suspicious exe"), Size: 100, Path: "pool/suspicious exe", Feed: "urlhaus"})
 	if tag, err := st.pool.Exec(ctx, `UPDATE locations SET feed = 'urlhaus'
 		WHERE sample_id = (SELECT id FROM samples WHERE sha256 = $1)`, digestOf("hostile npm")); err != nil || tag.RowsAffected() == 0 {
 		t.Fatalf("tag a feed: %v (%d rows)", err, tag.RowsAffected())
@@ -184,7 +188,8 @@ func TestFeedFilters(t *testing.T) {
 		{"by ecosystem of the file type", FeedQuery{Facets: []string{"eco:windows"}}, []string{"suspicious exe"}},
 		{"by an ecosystem nothing has", FeedQuery{Facets: []string{"eco:nonsense"}}, nil},
 		{"by the source a purl names", FeedQuery{Facets: []string{"source:npm"}}, []string{"benign npm", "hostile npm"}},
-		{"by the source a feed names", FeedQuery{Facets: []string{"source:urlhaus"}}, []string{"hostile npm"}},
+		{"by the source a feed names, of a file no purl names", FeedQuery{Facets: []string{"source:urlhaus"}}, []string{"suspicious exe"}},
+		{"by the feed a sighting names", FeedQuery{Facets: []string{"feed:feed"}}, []string{"hostile npm"}},
 		{"by ecosystem and source", FeedQuery{TopLevel: true, Facets: []string{"eco:javascript", "source:npm"}}, []string{"benign npm", "hostile npm"}},
 		{"by source, a page past it", FeedQuery{Facets: []string{"source:urlhaus"}, Offset: 1}, nil},
 		{"by name", FeedQuery{Name: "pkg:npm/bad"}, []string{"hostile npm"}},
@@ -210,23 +215,25 @@ func TestFeedFilters(t *testing.T) {
 	}
 
 	// The fixtures arrived within the hour; Facets dates a file by when it did.
-	ecosystems, sources, err := st.Facets(ctx, hourAgo, 1)
+	got, err := st.Facets(ctx, hourAgo, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(ecosystems, []string{"javascript", "windows"}) || !slices.Equal(sources, []string{"npm", "urlhaus"}) {
-		t.Errorf("ecosystems %q, sources %q", ecosystems, sources)
+	if want := (FacetNames{
+		Ecosystems: []string{"javascript", "windows"}, Sources: []string{"npm", "urlhaus"}, Feeds: []string{"feed"},
+	}); !reflect.DeepEqual(got, want) {
+		t.Errorf("facets %+v, want %+v", got, want)
 	}
-	// Two files are npm packages; the exe and the urlhaus file are one each.
-	if ecosystems, sources, err := st.Facets(ctx, hourAgo, 2); err != nil ||
-		!slices.Equal(ecosystems, []string{"javascript"}) || !slices.Equal(sources, []string{"npm"}) {
-		t.Errorf("facets with 2 files: %q %q %v, want javascript and npm", ecosystems, sources, err)
+	// Two files are npm packages; the rest are one each.
+	if got, err := st.Facets(ctx, hourAgo, 2); err != nil ||
+		!reflect.DeepEqual(got, FacetNames{Ecosystems: []string{"javascript"}, Sources: []string{"npm"}}) {
+		t.Errorf("facets with 2 files: %+v %v, want javascript and npm", got, err)
 	}
-	if ecosystems, sources, err := st.Facets(ctx, hourAgo, 100); err != nil || len(ecosystems)+len(sources) != 0 {
-		t.Errorf("facets with 100 files: %q %q %v, want none", ecosystems, sources, err)
+	if got, err := st.Facets(ctx, hourAgo, 100); err != nil || !reflect.DeepEqual(got, FacetNames{}) {
+		t.Errorf("facets with 100 files: %+v %v, want none", got, err)
 	}
-	if ecosystems, sources, err := st.Facets(ctx, inAnHour, 1); err != nil || len(ecosystems)+len(sources) != 0 {
-		t.Errorf("facets of files arrived since: %q %q %v, want none", ecosystems, sources, err)
+	if got, err := st.Facets(ctx, inAnHour, 1); err != nil || !reflect.DeepEqual(got, FacetNames{}) {
+		t.Errorf("facets of files arrived since: %+v %v, want none", got, err)
 	}
 
 	named, err := st.Named(ctx, []string{"pkg:npm/bad", "pkg:npm/nothing"})

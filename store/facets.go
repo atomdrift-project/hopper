@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -10,17 +12,23 @@ import (
 
 	"github.com/atomdrift-project/hopper/pkgparse"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // A facet is what a feed can be filtered by without walking it: a scanned
-// file's ecosystem ("eco:vscode") and each source it came from
-// ("source:openvsx"), named as the query token that asks for it. facets is
-// the dictionary; sample_facets files each scanned file under its facets.
+// file's ecosystem ("eco:vscode"), the sources its bytes came from
+// ("source:npm") and the feeds that reported it ("feed:aikido"), named as the
+// query token that asks for it. facets is the dictionary; sample_facets files
+// each scanned file under its facets.
 //
-// Sources only accumulate: a file that came from Open VSX always did, so the
-// writers add them and never take one away, and two writers filing one file
-// at once cannot undo each other. A file has one ecosystem, which changes
-// only with its name or file type; filing replaces it.
+// What a file is filed under follows from rows other writers add at any
+// time: its scan, its locations, its name, the sightings that name it. So
+// each writer files the files it touched once it has committed, as citing
+// does (cite.go): of a file and a sighting that commit at once, whichever
+// commits second files after both, and sees both. Writers only add sources
+// and feeds, so two filing one file cannot undo each other; a file has one
+// ecosystem, which filing replaces. The backfill (FileFacets) replaces them
+// all, reading and writing in one snapshot.
 
 // facetsDDL and sampleFacetsDDL make the facet tables, for Upgrade;
 // schema.sql spells the same tables for a new database.
@@ -39,36 +47,56 @@ const (
 const (
 	ecoFacet    = "eco:"
 	sourceFacet = "source:"
+	feedFacet   = "feed:"
 )
 
+// facetInputs selects, beside a file's name and file type, what facetsOf
+// reads of the file s named n: the feeds that delivered it, and the sources
+// of the sightings that name it, by digest or by release (named()). Each is
+// an index probe.
+const facetInputs = `ARRAY(SELECT DISTINCT l.feed FROM locations l WHERE l.sample_id = s.id AND l.feed IS NOT NULL),
+	ARRAY(SELECT g.source FROM sightings g WHERE g.subject = encode(s.sha256, 'hex')
+	      UNION SELECT g.source FROM sightings g WHERE g.subject = n.name AND covers(g.affected, s.version))`
+
 // facetsOf returns the facets of a file filed under name, of file type
-// fileType, delivered by feeds: its ecosystem, the source its package URL
-// names, and the source each feed names. Sorted, without repeats.
-func facetsOf(name, fileType string, feeds []string) []string {
+// fileType, delivered by feeds and named by sightings from sighted: its
+// ecosystem; the sources its bytes came from, which for a file a package URL
+// names are its registry and any feed that is a registry too (a feed that
+// only pointed at it is a feed, not a source), and for any other file every
+// feed that delivered it; and the feed each sighting names. Sorted, without
+// repeats.
+func facetsOf(name, fileType string, feeds, sighted []string) []string {
 	set := map[string]bool{}
 	if eco := EcosystemOf(name, fileType); eco != "" {
 		set[ecoFacet+eco] = true
 	}
-	if src := pkgparse.Source(name); src != "" {
-		set[sourceFacet+src] = true
+	registry := pkgparse.Source(name)
+	if registry != "" {
+		set[sourceFacet+registry] = true
 	}
 	for _, f := range feeds {
-		if src := pkgparse.FeedSource(f); src != "" {
+		if src := pkgparse.FeedSource(f); src != "" && (registry == "" || pkgparse.Registry(src)) {
 			set[sourceFacet+src] = true
+		}
+	}
+	for _, g := range sighted {
+		if feed := pkgparse.SightingFeed(g); feed != "" {
+			set[feedFacet+feed] = true
 		}
 	}
 	return slices.Sorted(maps.Keys(set))
 }
 
 // fileFacets files the scanned files among ids under their facets, from what
-// tx sees of their names, file types and locations. It reports how many
-// files it filed; ids that were never scanned are left out.
-func fileFacets(ctx context.Context, tx pgx.Tx, ids []int64) (int, error) {
+// tx sees. A writer only adds, beside replacing the ecosystem; replace has
+// it take away whatever else a file is no longer filed under, which only a
+// transaction that reads and writes in one snapshot may do (FileFacets). It
+// reports how many files it filed; ids that were never scanned are left out.
+func fileFacets(ctx context.Context, tx pgx.Tx, ids []int64, replace bool) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT s.id, coalesce(n.name, ''), coalesce(s.file_type, ''),
-			ARRAY(SELECT DISTINCT l.feed FROM locations l WHERE l.sample_id = s.id AND l.feed IS NOT NULL)
+	rows, err := tx.Query(ctx, `SELECT s.id, coalesce(n.name, ''), coalesce(s.file_type, ''), `+facetInputs+`
 		FROM samples s
 		JOIN scans sc ON sc.sample_id = s.id
 		LEFT JOIN names n ON n.id = s.name_id
@@ -85,12 +113,12 @@ func fileFacets(ctx context.Context, tx pgx.Tx, ids []int64) (int, error) {
 		names = map[string]bool{}
 	)
 	var (
-		id             int64
-		name, fileType string
-		feeds          []string
+		id               int64
+		name, fileType   string
+		feeds, sightings []string
 	)
-	_, err = pgx.ForEachRow(rows, []any{&id, &name, &fileType, &feeds}, func() error {
-		f := filed{facets: facetsOf(name, fileType, feeds), id: id}
+	_, err = pgx.ForEachRow(rows, []any{&id, &name, &fileType, &feeds, &sightings}, func() error {
+		f := filed{facets: facetsOf(name, fileType, feeds, sightings), id: id}
 		for _, n := range f.facets {
 			names[n] = true
 		}
@@ -118,22 +146,59 @@ func fileFacets(ctx context.Context, tx pgx.Tx, ids []int64) (int, error) {
 			facetIDs, sampleIDs = append(facetIDs, known[n]), append(sampleIDs, f.id)
 		}
 	}
-	// The ecosystem a file is no longer filed under goes; then whatever it is
-	// filed under now and is not yet, in key order, so writers filing the same
-	// files take their locks in one order.
+	// What a file is no longer filed under goes (its old ecosystem, or with
+	// replace anything); then whatever it is filed under now and is not yet,
+	// in key order, so writers filing the same files take their locks in one
+	// order. The id range bounds each facet's probe of the key.
 	if _, err := tx.Exec(ctx, `WITH want AS (SELECT w.facet_id, w.sample_id FROM unnest($1::smallint[], $2::bigint[]) AS w(facet_id, sample_id)),
 		stale AS (
 			DELETE FROM sample_facets f USING facets k
-			WHERE k.id = f.facet_id AND k.name LIKE 'eco:%' AND f.sample_id = ANY($3)
+			WHERE k.id = f.facet_id AND ($4 OR k.name LIKE 'eco:%')
+			  AND f.sample_id BETWEEN $5 AND $6 AND f.sample_id = ANY($3)
 			  AND NOT EXISTS (SELECT 1 FROM want w WHERE w.facet_id = f.facet_id AND w.sample_id = f.sample_id))
 		INSERT INTO sample_facets (facet_id, sample_id)
 		SELECT w.facet_id, w.sample_id FROM want w
 		WHERE NOT EXISTS (SELECT 1 FROM sample_facets f WHERE f.facet_id = w.facet_id AND f.sample_id = w.sample_id)
 		ORDER BY w.facet_id, w.sample_id
-		ON CONFLICT DO NOTHING`, facetIDs, sampleIDs, scanned); err != nil {
+		ON CONFLICT DO NOTHING`, facetIDs, sampleIDs, scanned, replace, slices.Min(scanned), slices.Max(scanned)); err != nil {
 		return 0, fmt.Errorf("facets: %w", err)
 	}
 	return len(files), nil
+}
+
+// refile files ids under their facets once the writer that touched them has
+// committed (see the top of this file), trying again a transaction
+// PostgreSQL aborted for another's sake. A failure is logged, not returned:
+// the writer's own rows stand, and the next writer to touch the files, or
+// the backfill, files them.
+func (st *Store) refile(ctx context.Context, ids []int64) {
+	if len(ids) == 0 {
+		return
+	}
+	var err error
+	for attempt := 1; attempt <= facetAttempts; attempt++ {
+		err = pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
+			_, err := fileFacets(ctx, tx, ids, false)
+			return err
+		})
+		if !retryable(err) {
+			break
+		}
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "store: facets: filing failed; the backfill files them", "files", len(ids), "first", ids[0], "error", err)
+	}
+}
+
+// facetAttempts bounds how often filing tries a transaction PostgreSQL
+// aborted for another's sake.
+const facetAttempts = 4
+
+// retryable reports whether err is a transaction PostgreSQL aborted for
+// another's sake, which can be tried again as it was.
+func retryable(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == deadlockDetected || pgErr.Code == serializationFailure)
 }
 
 // internFacets makes sure every facet name has a row and returns their ids.
@@ -183,39 +248,46 @@ func facetIDs(ctx context.Context, q querier, names []string) (map[string]int16,
 }
 
 // FileFacets files the scanned files with ids above after under their
-// facets, at most limit of them, in id order, one transaction. It returns the
-// last id it read (after when there were none) and how many it filed. Run
-// from after = 0 until it reads none, it files every scanned file: the
-// backfill, and the repair of a file whose name or file type changed.
+// facets, at most limit of them, in id order, in one repeatable-read
+// transaction: it replaces what each is filed under, so a file holds exactly
+// the facets its rows give it, and a writer filing one of them at the same
+// time is either seen or left alone. It returns the last id it read (after
+// when there were none) and how many it filed. Run from after = 0 until it
+// reads none, it files every scanned file: the backfill, and the repair after
+// the facet vocabulary changes.
 func (st *Store) FileFacets(ctx context.Context, after int64, limit int) (last int64, filed int, err error) {
-	last = after
-	err = pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT sample_id FROM scans WHERE sample_id > $1 ORDER BY sample_id LIMIT $2`, after, limit)
-		if err != nil {
+	for attempt := 1; attempt <= facetAttempts; attempt++ {
+		last, filed = after, 0
+		err = pgx.BeginTxFunc(ctx, st.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, `SELECT sample_id FROM scans WHERE sample_id > $1 ORDER BY sample_id LIMIT $2`, after, limit)
+			if err != nil {
+				return err
+			}
+			ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+			if err != nil || len(ids) == 0 {
+				return err
+			}
+			last = ids[len(ids)-1]
+			filed, err = fileFacets(ctx, tx, ids, true)
 			return err
+		})
+		if !retryable(err) {
+			break
 		}
-		ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-		if err != nil || len(ids) == 0 {
-			return err
-		}
-		last = ids[len(ids)-1]
-		filed, err = fileFacets(ctx, tx, ids)
-		return err
-	})
+	}
 	if err != nil {
 		return after, 0, fmt.Errorf("store: file facets: %w", err)
 	}
 	return last, filed, nil
 }
 
-// PruneFacets drops the sources no writer files any more: a name the source
-// vocabulary now spells otherwise (linuxmint.com, now linuxmint), with every
-// file filed under it. Sources only accumulate, so a renamed one stays until
-// pruned; run it once FileFacets has refiled every file, so each holds the
-// name that replaced it. It returns the names it dropped, one transaction
-// each.
+// PruneFacets drops the sources and feeds no writer files any more: a name
+// the vocabulary now spells otherwise (linuxmint.com, now linuxmint), with
+// every file filed under it. Run it once FileFacets has refiled every file,
+// so each holds the name that replaced it. It returns the names it dropped,
+// one transaction each.
 func (st *Store) PruneFacets(ctx context.Context) ([]string, error) {
-	rows, err := st.pool.Query(ctx, `SELECT id, name FROM facets WHERE name LIKE 'source:%' ORDER BY id`)
+	rows, err := st.pool.Query(ctx, `SELECT id, name FROM facets WHERE name LIKE 'source:%' OR name LIKE 'feed:%' ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("store: prune facets: %w", err)
 	}
@@ -226,7 +298,9 @@ func (st *Store) PruneFacets(ctx context.Context) ([]string, error) {
 	var stale []facet
 	var f facet
 	if _, err := pgx.ForEachRow(rows, []any{&f.id, &f.name}, func() error {
-		if src := strings.TrimPrefix(f.name, sourceFacet); pkgparse.FeedSource(src) != src {
+		if src, ok := strings.CutPrefix(f.name, sourceFacet); ok && pkgparse.FeedSource(src) != src {
+			stale = append(stale, f)
+		} else if feed, ok := strings.CutPrefix(f.name, feedFacet); ok && pkgparse.SightingFeed(feed) != feed {
 			stale = append(stale, f)
 		}
 		return nil
@@ -249,33 +323,44 @@ func (st *Store) PruneFacets(ctx context.Context) ([]string, error) {
 	return pruned, nil
 }
 
-// Facets returns the ecosystems and sources at least minFiles files that
-// arrived since are filed under: what a feed's filter menus offer, the names
-// in active use, without the long tail a few stray files carry. It reads the
-// dictionary and at most minFiles keys of sample_facets per facet, not the
-// files.
-func (st *Store) Facets(ctx context.Context, since time.Time, minFiles int) (ecosystems, sources []string, err error) {
+// FacetNames are the names of facets of each kind, without the kind.
+type FacetNames struct {
+	Ecosystems []string
+	Sources    []string
+	Feeds      []string
+}
+
+// Facets returns the facets at least minFiles files that arrived since are
+// filed under: what a feed's filter menus offer, the names in active use,
+// without the long tail a few stray files carry. It reads the dictionary and
+// at most minFiles keys of sample_facets per facet, not the files.
+func (st *Store) Facets(ctx context.Context, since time.Time, minFiles int) (FacetNames, error) {
 	lo, err := st.idAt(ctx, since)
 	if err != nil {
-		return nil, nil, fmt.Errorf("store: facets: %w", err)
+		return FacetNames{}, fmt.Errorf("store: facets: %w", err)
 	}
 	rows, err := st.pool.Query(ctx, `SELECT k.name FROM facets k
 		WHERE (SELECT count(*) FROM (SELECT FROM sample_facets f WHERE f.facet_id = k.id AND f.sample_id >= $2 LIMIT $1) x) >= $1
 		ORDER BY k.name`, max(minFiles, 1), lo)
 	if err != nil {
-		return nil, nil, fmt.Errorf("store: facets: %w", err)
+		return FacetNames{}, fmt.Errorf("store: facets: %w", err)
 	}
-	var name string
+	var (
+		out  FacetNames
+		name string
+	)
 	_, err = pgx.ForEachRow(rows, []any{&name}, func() error {
 		if eco, ok := strings.CutPrefix(name, ecoFacet); ok {
-			ecosystems = append(ecosystems, eco)
+			out.Ecosystems = append(out.Ecosystems, eco)
 		} else if src, ok := strings.CutPrefix(name, sourceFacet); ok {
-			sources = append(sources, src)
+			out.Sources = append(out.Sources, src)
+		} else if feed, ok := strings.CutPrefix(name, feedFacet); ok {
+			out.Feeds = append(out.Feeds, feed)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("store: facets: %w", err)
+		return FacetNames{}, fmt.Errorf("store: facets: %w", err)
 	}
-	return ecosystems, sources, nil
+	return out, nil
 }

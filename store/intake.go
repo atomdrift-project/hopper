@@ -94,7 +94,8 @@ func (st *Store) SetProvenance(ctx context.Context, sha256, sidecar []byte, name
 		return false, fmt.Errorf("store: set provenance: %w", err)
 	}
 	if renamed != nil {
-		// Newly given a release: a sighting may name it.
+		// Newly given a release: its facets follow, and a sighting may name it.
+		st.refile(ctx, []int64{*renamed})
 		if err := st.cite(ctx, []int64{*renamed}); err != nil {
 			return true, fmt.Errorf("store: set provenance: %w", err)
 		}

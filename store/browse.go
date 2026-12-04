@@ -542,16 +542,16 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 			downloads            *float64
 			title, desc, fname   string
 			name, fileType, ucls *string
-			feeds                []string
+			feeds, sighted       []string
 		)
 		err := row.Scan(&r.ID, &r.SHA256, &name, &r.Version, &fileType, &r.Label, &r.CreatedAt, &r.URL, &r.Cited,
 			&fname, &path, &source, &feed, &r.Class, &fires, &sum, &mlProb, &ucls, &llm, &scanned,
-			&title, &desc, &downloads, &feeds)
+			&title, &desc, &downloads, &feeds, &sighted)
 		if err != nil {
 			return r, err
 		}
 		r.Name, r.Type, r.LLMClass = deref(name), deref(fileType), deref(ucls)
-		r.Facets = facetsOf(r.Name, r.Type, feeds)
+		r.Facets = facetsOf(r.Name, r.Type, feeds, sighted)
 		r.Filename, r.RegistryTitle, r.RegistryDescription = fname, title, desc
 		r.Path, r.Source, r.Feed = deref(path), deref(source), deref(feed)
 		r.CreatedAt, r.FiresAt, r.MLProb = r.CreatedAt.UTC(), widen(fires), mlProb
@@ -745,7 +745,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 			coalesce(left(s.provenance->'registry'->'record'->>'description', 300), ''),
 			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'downloads_total') = 'number'
 				THEN (s.provenance->'registry'->'record'->>'downloads_total')::float8 END,
-			ARRAY(SELECT DISTINCT x.feed FROM locations x WHERE x.sample_id = s.id AND x.feed IS NOT NULL)
+			` + facetInputs + `
 		FROM page p
 		JOIN samples s ON s.id = p.id
 		JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = ` + atom + `
