@@ -108,8 +108,8 @@ func siteName(host string) string {
 // sourceAliases maps the other names of one source, once canonicalSource has
 // stripped their domains, onto the name it keeps. No name it keeps is a key.
 var sourceAliases = map[string]string{
-	"abuse":                         "abusech", // abuse.ch, datalake.abuse.ch
-	"datalake-abuse-ch":             "abusech",
+	"abuse":                         "abuse.ch", // abuse.ch, datalake.abuse.ch
+	"datalake-abuse-ch":             "abuse.ch",
 	"backstabbers-knife-collection": "backstabbers",
 	"bazaar":                        "malwarebazaar",
 	"dartlang":                      "pub",

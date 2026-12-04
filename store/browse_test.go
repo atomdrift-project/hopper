@@ -209,7 +209,8 @@ func TestFeedFilters(t *testing.T) {
 		}
 	}
 
-	ecosystems, sources, err := st.Facets(ctx, 1)
+	// The fixtures arrived within the hour; Facets dates a file by when it did.
+	ecosystems, sources, err := st.Facets(ctx, hourAgo, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,12 +218,15 @@ func TestFeedFilters(t *testing.T) {
 		t.Errorf("ecosystems %q, sources %q", ecosystems, sources)
 	}
 	// Two files are npm packages; the exe and the urlhaus file are one each.
-	if ecosystems, sources, err := st.Facets(ctx, 2); err != nil ||
+	if ecosystems, sources, err := st.Facets(ctx, hourAgo, 2); err != nil ||
 		!slices.Equal(ecosystems, []string{"javascript"}) || !slices.Equal(sources, []string{"npm"}) {
 		t.Errorf("facets with 2 files: %q %q %v, want javascript and npm", ecosystems, sources, err)
 	}
-	if ecosystems, sources, err := st.Facets(ctx, 100); err != nil || len(ecosystems)+len(sources) != 0 {
+	if ecosystems, sources, err := st.Facets(ctx, hourAgo, 100); err != nil || len(ecosystems)+len(sources) != 0 {
 		t.Errorf("facets with 100 files: %q %q %v, want none", ecosystems, sources, err)
+	}
+	if ecosystems, sources, err := st.Facets(ctx, inAnHour, 1); err != nil || len(ecosystems)+len(sources) != 0 {
+		t.Errorf("facets of files arrived since: %q %q %v, want none", ecosystems, sources, err)
 	}
 
 	named, err := st.Named(ctx, []string{"pkg:npm/bad", "pkg:npm/nothing"})

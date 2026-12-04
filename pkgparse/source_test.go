@@ -56,9 +56,9 @@ func TestFeedSource(t *testing.T) {
 		{"www.example.co.uk", "example"},
 		{"co.uk", "co.uk"},
 		// One dataset under several names is one source.
-		{"abuse.ch", "abusech"},
-		{"datalake.abuse.ch", "abusech"},
-		{"datalake-abuse-ch", "abusech"},
+		{"abuse.ch", "abuse.ch"},
+		{"datalake.abuse.ch", "abuse.ch"},
+		{"datalake-abuse-ch", "abuse.ch"},
 		{"bazaar", "malwarebazaar"},
 		{"raw.githubusercontent.com", "github"},
 		{"cran.r-project.org", "cran"},
