@@ -84,4 +84,21 @@ func TestFileFacets(t *testing.T) {
 	if got, want := facets(), []string{"eco:vscode", "source:openvsx", "source:vscode"}; !slices.Equal(got, want) {
 		t.Errorf("after refiling: %q, want %q", got, want)
 	}
+
+	// A source filed under a name the vocabulary has since renamed, as an
+	// older writer filed it, goes with the prune; the current names stay.
+	if _, err := st.pool.Exec(ctx, `WITH k AS (INSERT INTO facets (name) VALUES ('source:open-vsx.org') RETURNING id)
+		INSERT INTO sample_facets (facet_id, sample_id) SELECT k.id, s.id FROM k, samples s WHERE s.sha256 = $1`, digestOf("ext")); err != nil {
+		t.Fatal(err)
+	}
+	pruned, err := st.PruneFacets(ctx)
+	if err != nil || !slices.Equal(pruned, []string{"source:open-vsx.org"}) {
+		t.Fatalf("pruned %q, %v; want the renamed source", pruned, err)
+	}
+	if got, want := facets(), []string{"eco:vscode", "source:openvsx", "source:vscode"}; !slices.Equal(got, want) {
+		t.Errorf("after pruning: %q, want %q", got, want)
+	}
+	if pruned, err := st.PruneFacets(ctx); err != nil || len(pruned) != 0 {
+		t.Errorf("a second prune dropped %q, %v; want nothing", pruned, err)
+	}
 }

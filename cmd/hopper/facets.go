@@ -1,10 +1,12 @@
 package main
 
 // backfill-facets files every scanned file under its facets: its ecosystem
-// and the sources it came from (store/facets.go). Writers file each file as
-// they scan or see it, so this is needed once, after the facet tables are
-// created, and again only to settle a file whose name or file type changed.
-// It is resumable: -after continues past the last id a run logged.
+// and the sources it came from (store/facets.go), then prunes the sources the
+// vocabulary no longer spells. Writers file each file as they scan or see it,
+// so this is needed once, after the facet tables are created, and again to
+// settle a file whose name or file type changed, or after the source
+// vocabulary changes; run it once every writer runs the new vocabulary. It is
+// resumable: -after continues past the last id a run logged.
 
 import (
 	"context"
@@ -39,10 +41,23 @@ func cmdBackfillFacets(ctx context.Context) error {
 			return err
 		}
 		if next == last {
-			writeStdoutf("filed %d scanned files under their facets in %s\n", total, time.Since(start).Round(time.Second))
-			return nil
+			break
 		}
 		last, total = next, total+filed
 		slog.Info("backfill-facets", "filed", filed, "total", total, "last_id", last)
 	}
+	// Only a walk from the start has refiled every file under the names that
+	// replace the stale ones.
+	var pruned []string
+	if *after == 0 {
+		if pruned, err = st.PruneFacets(ctx); err != nil {
+			return err
+		}
+		for _, name := range pruned {
+			slog.Info("backfill-facets: pruned", "facet", name)
+		}
+	}
+	writeStdoutf("filed %d scanned files under their facets and pruned %d stale sources in %s\n",
+		total, len(pruned), time.Since(start).Round(time.Second))
+	return nil
 }

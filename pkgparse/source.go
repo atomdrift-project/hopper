@@ -3,13 +3,18 @@ package pkgparse
 import (
 	"net/url"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // A source is the registry or feed a file came from, named by its registry
 // key: the vocabulary buildTyped renders package URLs from and domainType
 // maps download hosts onto ("npm", "openvsx", "vscode", "fedora", "aur"). One
 // file can have several: its package URL names one, and every feed that
-// delivered it names another.
+// delivered it names another. A site that is no registry is named by its
+// registrable domain without the public suffix ("linuxmint" for
+// linuxmint.com), and a dataset known by several names by one of them
+// (sourceAliases). Every source is canonical: naming it again yields it.
 
 // Source returns the source a package URL names: "npm" for pkg:npm/left-pad,
 // "fedora" for pkg:rpm/fedora/curl, "openvsx" for a vscode-extension whose
@@ -18,6 +23,11 @@ import (
 // on a host that names a source outranks the type. "" when purl is not a
 // package URL.
 func Source(purl string) string {
+	return canonicalSource(purlSource(purl))
+}
+
+// purlSource is Source before canonicalSource.
+func purlSource(purl string) string {
 	purl = CanonicalizePURL(purl)
 	rest, ok := strings.CutPrefix(purl, "pkg:")
 	if !ok {
@@ -49,14 +59,73 @@ func Source(purl string) string {
 
 // FeedSource returns the source a delivering feed names: the key of a
 // registry host ("open-vsx.org" is "openvsx", "aur.archlinux.org" is "aur"),
-// else the feed itself, lowercased, for feeds that are no registry
-// ("urlhaus", "triage"). "" for a feed no key could spell.
+// the name of any other site ("linuxmint.com" is "linuxmint"), else the
+// feed itself, lowercased ("urlhaus", "triage"). "" for a feed no key could
+// spell.
 func FeedSource(feed string) string {
-	feed = asciiLower(strings.TrimSpace(feed))
-	if key, ok := hostSource(feed); ok {
+	return canonicalSource(feed)
+}
+
+// canonicalSource names the source s spells: a registry host as its key, any
+// other domain as its registrable name without the suffix, and a dataset's
+// other names as the one sourceAliases keeps.
+func canonicalSource(s string) string {
+	s = asciiLower(strings.TrimSpace(s))
+	if key, ok := hostSource(s); ok {
 		return key
 	}
-	return sourceKey(feed)
+	if strings.Contains(s, ".") {
+		s = siteName(s)
+	}
+	s = sourceKey(s)
+	if alias, ok := sourceAliases[s]; ok {
+		return alias
+	}
+	return s
+}
+
+// siteName returns the registrable name of host without its suffix:
+// "linuxmint" for linuxmint.com, "example" for www.example.co.uk. Only ICANN
+// suffixes count, so a host under a private one is named for who runs that
+// ("github" for raw.githubusercontent.com and extsentry.github.io). host as
+// it is when it is itself a suffix.
+func siteName(host string) string {
+	suffix, icann := publicsuffix.PublicSuffix(host)
+	for !icann {
+		_, parent, ok := strings.Cut(suffix, ".")
+		if !ok {
+			break
+		}
+		suffix, icann = publicsuffix.PublicSuffix(parent)
+	}
+	rest, ok := strings.CutSuffix(host, "."+suffix)
+	if !ok || rest == "" {
+		return host
+	}
+	return rest[strings.LastIndexByte(rest, '.')+1:]
+}
+
+// sourceAliases maps the other names of one source, once canonicalSource has
+// stripped their domains, onto the name it keeps. No name it keeps is a key.
+var sourceAliases = map[string]string{
+	"abuse":                         "abusech", // abuse.ch, datalake.abuse.ch
+	"datalake-abuse-ch":             "abusech",
+	"backstabbers-knife-collection": "backstabbers",
+	"bazaar":                        "malwarebazaar",
+	"dartlang":                      "pub",
+	"discordapp":                    "discord",
+	"github-advisories":             "ghsa",
+	"githubassets":                  "github",
+	"githubusercontent":             "github",
+	"haskell":                       "hackage",
+	"linux-malware-samples":         "linux-malware",
+	"metacpan":                      "cpan",
+	"ossf-malicious-packages":       "ossf",
+	"r-project":                     "cran",
+	"virussign-samples":             "virussign",
+	"vsmarketplace":                 "vscode",
+	"vxunderground-inthewild":       "vxug",
+	"webshell":                      "webshells",
 }
 
 // hostSource maps a host to the source it serves: the hosts that name a

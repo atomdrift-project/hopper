@@ -4746,7 +4746,8 @@ func rescanStaleType(ctx context.Context, st *store.Store, fileType, before, lab
 		slog.Log(ctx, levelNotice, "stale-type rescan dry-run", "type", fileType, "matched", n, "label", label, "before", cutoff.Format(time.RFC3339))
 		return nil
 	}
-	slog.Log(ctx, levelNotice, "queued stale files as operator rescans", "type", fileType, "queued", n, "limit", limit, "label", label, "before", cutoff.Format(time.RFC3339))
+	slog.Log(ctx, levelNotice, "queued stale files as operator rescans",
+		"type", fileType, "queued", n, "limit", limit, "label", label, "before", cutoff.Format(time.RFC3339))
 	return nil
 }
 

@@ -207,6 +207,47 @@ func (st *Store) FileFacets(ctx context.Context, after int64, limit int) (last i
 	return last, filed, nil
 }
 
+// PruneFacets drops the sources no writer files any more: a name the source
+// vocabulary now spells otherwise (linuxmint.com, now linuxmint), with every
+// file filed under it. Sources only accumulate, so a renamed one stays until
+// pruned; run it once FileFacets has refiled every file, so each holds the
+// name that replaced it. It returns the names it dropped, one transaction
+// each.
+func (st *Store) PruneFacets(ctx context.Context) ([]string, error) {
+	rows, err := st.pool.Query(ctx, `SELECT id, name FROM facets WHERE name LIKE 'source:%' ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: prune facets: %w", err)
+	}
+	type facet struct {
+		name string
+		id   int16
+	}
+	var stale []facet
+	var f facet
+	if _, err := pgx.ForEachRow(rows, []any{&f.id, &f.name}, func() error {
+		if src := strings.TrimPrefix(f.name, sourceFacet); pkgparse.FeedSource(src) != src {
+			stale = append(stale, f)
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("store: prune facets: %w", err)
+	}
+	pruned := make([]string, 0, len(stale))
+	for _, f := range stale {
+		if err := pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `DELETE FROM sample_facets WHERE facet_id = $1`, f.id); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `DELETE FROM facets WHERE id = $1`, f.id)
+			return err
+		}); err != nil {
+			return pruned, fmt.Errorf("store: prune facets: %s: %w", f.name, err)
+		}
+		pruned = append(pruned, f.name)
+	}
+	return pruned, nil
+}
+
 // Facets returns the ecosystems and sources that have at least minFiles files
 // filed under them: what a feed's filter menus offer, without the long tail of
 // names a few stray files carry. It reads the dictionary and at most minFiles

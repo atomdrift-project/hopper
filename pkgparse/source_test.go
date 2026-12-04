@@ -47,12 +47,37 @@ func TestFeedSource(t *testing.T) {
 		{"Open-VSX.org ", "openvsx"},
 		{"urlhaus", "urlhaus"},
 		{"triage", "triage"},
-		{"powershellgallery.com", "powershellgallery.com"},
+		// A site that is no registry is named without its public suffix.
+		{"powershellgallery.com", "powershellgallery"},
+		{"linuxmint.com", "linuxmint"},
+		{"rockylinux.org", "rockylinux"},
+		{"gitlab.freedesktop.org", "freedesktop"},
+		{"extsentry.github.io", "github"},
+		{"www.example.co.uk", "example"},
+		{"co.uk", "co.uk"},
+		// One dataset under several names is one source.
+		{"abuse.ch", "abusech"},
+		{"datalake.abuse.ch", "abusech"},
+		{"datalake-abuse-ch", "abusech"},
+		{"bazaar", "malwarebazaar"},
+		{"raw.githubusercontent.com", "github"},
+		{"cran.r-project.org", "cran"},
+		{"hackage.haskell.org", "hackage"},
+		{"vsmarketplace", "vscode"},
 		{"not a feed!", ""},
 		{"", ""},
 	} {
 		if got := FeedSource(tt.feed); got != tt.want {
 			t.Errorf("FeedSource(%q) = %q, want %q", tt.feed, got, tt.want)
+		}
+		// A source names itself: what the prune of stale facets relies on.
+		if got := FeedSource(tt.want); got != tt.want {
+			t.Errorf("FeedSource(%q) = %q, want it unchanged", tt.want, got)
+		}
+	}
+	for k, v := range sourceAliases {
+		if _, ok := sourceAliases[v]; ok || canonicalSource(v) != v {
+			t.Errorf("alias %q → %q: %q is not canonical", k, v, v)
 		}
 	}
 }
