@@ -127,6 +127,23 @@ func TestFeedFilters(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE samples SET label = 'good' WHERE sha256 = $1`, digestOf("benign npm")); err != nil {
 		t.Fatal(err)
 	}
+	for name, url := range map[string]string{
+		"suspicious exe": "https://mb-api.abuse.ch/api/v1/",
+		"member":         "https://user@CDN.example.com:8443/x.js",
+		"holder":         "not a url",
+	} {
+		if _, err := st.pool.Exec(ctx, `UPDATE samples SET url = $2 WHERE sha256 = $1`, digestOf(name), url); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tag, err := st.pool.Exec(ctx, `UPDATE locations SET feed = 'urlhaus'
+		WHERE sample_id = (SELECT id FROM samples WHERE sha256 = $1)`, digestOf("hostile npm")); err != nil || tag.RowsAffected() == 0 {
+		t.Fatalf("tag a feed: %v (%d rows)", err, tag.RowsAffected())
+	}
+	// Set behind the writers' backs, so filed by the backfill's walk.
+	if _, filed, err := st.FileFacets(ctx, 0, 100); err != nil || filed != 5 {
+		t.Fatalf("file facets: %d filed, %v", filed, err)
+	}
 	cite := Sighting{Source: "feed", Operator: "feed", Subject: hexOf(digestOf("hostile npm")), Claim: "malicious", Basis: "reviewed"}
 	if _, err := st.AddSightings(ctx, []Sighting{cite}); err != nil {
 		t.Fatal(err)
@@ -151,6 +168,7 @@ func TestFeedFilters(t *testing.T) {
 	}
 	all := []string{"holder", "member", "suspicious exe", "benign npm", "hostile npm"}
 	hourAgo, inAnHour := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	traced := func(untraced ...string) FeedQuery { return FeedQuery{Traceable: true, UntracedHosts: untraced} }
 	for _, c := range []struct {
 		name string
 		q    FeedQuery
@@ -162,8 +180,13 @@ func TestFeedFilters(t *testing.T) {
 		{"two classes", FeedQuery{Classes: []string{"benign", "suspicious"}}, []string{"suspicious exe", "benign npm"}},
 		// judge files everything as type npm, so a file with no name is
 		// javascript by its type.
-		{"by ecosystem", FeedQuery{Ecosystem: "javascript"}, []string{"holder", "member", "benign npm", "hostile npm"}},
-		{"by ecosystem of the file type", FeedQuery{Ecosystem: "windows"}, []string{"suspicious exe"}},
+		{"by ecosystem", FeedQuery{Facets: []string{"eco:javascript"}}, []string{"holder", "member", "benign npm", "hostile npm"}},
+		{"by ecosystem of the file type", FeedQuery{Facets: []string{"eco:windows"}}, []string{"suspicious exe"}},
+		{"by an ecosystem nothing has", FeedQuery{Facets: []string{"eco:nonsense"}}, nil},
+		{"by the source a purl names", FeedQuery{Facets: []string{"source:npm"}}, []string{"benign npm", "hostile npm"}},
+		{"by the source a feed names", FeedQuery{Facets: []string{"source:urlhaus"}}, []string{"hostile npm"}},
+		{"by ecosystem and source", FeedQuery{TopLevel: true, Facets: []string{"eco:javascript", "source:npm"}}, []string{"benign npm", "hostile npm"}},
+		{"by source, a page past it", FeedQuery{Facets: []string{"source:urlhaus"}, Offset: 1}, nil},
 		{"by name", FeedQuery{Name: "pkg:npm/bad"}, []string{"hostile npm"}},
 		{"by release", FeedQuery{Name: "pkg:npm/good", Version: "2.0.0"}, []string{"benign npm"}},
 		{"by names", FeedQuery{Names: []string{"pkg:npm/good", "pkg:npm/bad"}}, []string{"benign npm", "hostile npm"}},
@@ -176,22 +199,26 @@ func TestFeedFilters(t *testing.T) {
 		{"a page", FeedQuery{TopLevel: true, Limit: 2, Offset: 1}, []string{"suspicious exe", "benign npm"}},
 		{"a window that has nothing", FeedQuery{Until: time.Now().Add(-time.Hour)}, nil},
 		{"a window that has everything", FeedQuery{Since: hourAgo, Until: inAnHour}, all},
+		{"traceable: a package or any URL", traced(), all},
+		{"traceable: not a URL on a malware site", traced("abuse.ch"), []string{"holder", "member", "benign npm", "hostile npm"}},
+		{"traceable: under an untraced host, past user and port", traced("example.com"), []string{"holder", "suspicious exe", "benign npm", "hostile npm"}},
+		{"traceable: a suffix that is not a subdomain", traced("ample.com", "buse.ch"), all},
 	} {
 		if got := names(c.q); !slices.Equal(got, c.want) {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
 
-	// The fixtures were scanned on 2026-11-12.
-	ecosystems, feeds, err := st.Facets(ctx, time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC))
+	// The fixtures arrived within the hour; Facets dates a file by when it did.
+	ecosystems, sources, err := st.Facets(ctx, hourAgo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(ecosystems, []string{"javascript", "windows"}) || len(feeds) != 0 {
-		t.Errorf("ecosystems %q, feeds %q", ecosystems, feeds)
+	if !slices.Equal(ecosystems, []string{"javascript", "windows"}) || !slices.Equal(sources, []string{"npm", "urlhaus"}) {
+		t.Errorf("ecosystems %q, sources %q", ecosystems, sources)
 	}
-	if ecosystems, _, err := st.Facets(ctx, time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)); err != nil || len(ecosystems) != 0 {
-		t.Errorf("ecosystems scanned since: %q %v, want none", ecosystems, err)
+	if ecosystems, _, err := st.Facets(ctx, inAnHour); err != nil || len(ecosystems) != 0 {
+		t.Errorf("ecosystems arrived since: %q %v, want none", ecosystems, err)
 	}
 
 	named, err := st.Named(ctx, []string{"pkg:npm/bad", "pkg:npm/nothing"})

@@ -328,6 +328,21 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 			got.Displaced = tag.RowsAffected()
 		}
 
+		// A file scanned before may have arrived from another source, or
+		// under a name: its facets follow.
+		scanned, err := tx.Query(ctx, `SELECT s.id FROM samples s JOIN scans sc ON sc.sample_id = s.id
+			WHERE s.sha256 = ANY($1)`, shas)
+		if err != nil {
+			return fmt.Errorf("facets: %w", err)
+		}
+		ids, err := pgx.CollectRows(scanned, pgx.RowTo[int64])
+		if err != nil {
+			return fmt.Errorf("facets: %w", err)
+		}
+		if _, err := fileFacets(ctx, tx, ids); err != nil {
+			return err
+		}
+
 		// A file already queued at least this high is left out before the
 		// insert, so showing hopper its backlog again locks no queue rows.
 		tag, err = tx.Exec(ctx, `INSERT INTO queue (sample_id, priority)

@@ -151,7 +151,11 @@ func (st *Store) write(ctx context.Context, files []scanresult.File) (Stats, err
 			st.afterRead()
 		}
 		for _, step := range []func(context.Context) error{
-			w.verdicts, w.stamp, w.claims, w.contents, w.refs, w.queue, w.describe,
+			w.verdicts, w.stamp,
+			// Once stamp has recorded the scan: the feed lists scanned files,
+			// and filters them by their facets.
+			func(ctx context.Context) error { _, err := fileFacets(ctx, w.tx, w.ids[:1]); return err },
+			w.claims, w.contents, w.refs, w.queue, w.describe,
 		} {
 			if err := step(ctx); err != nil {
 				return err

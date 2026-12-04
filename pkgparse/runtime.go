@@ -1,7 +1,6 @@
 package pkgparse
 
 import (
-	"slices"
 	"strings"
 )
 
@@ -249,7 +248,11 @@ func NormalizeEcosystem(s string) string {
 
 // purlTypeAliases spells the package URL types whose registry goes by
 // another name in runtimeMap.
-var purlTypeAliases = map[string]string{"gem": "rubygems", "cargo": "crates", "composer": "packagist"}
+var purlTypeAliases = map[string]string{
+	"gem": "rubygems", "cargo": "crates", "composer": "packagist",
+	// The purl-spec's extension types, which buildTyped emits.
+	"chrome-extension": "chrome", "vscode-extension": "vscode",
+}
 
 // PURLEcosystem returns the runtime ecosystem of a package URL type ("npm",
 // "gem", …), or "" for a type it does not know.
@@ -259,23 +262,4 @@ func PURLEcosystem(purlType string) string {
 		t = alias
 	}
 	return NormalizeEcosystem(t)
-}
-
-// EcosystemSpellings returns every name that maps to the runtime ecosystem
-// eco, under NormalizeEcosystem or PURLEcosystem: the package URL types and
-// file types a filter on eco matches. Nil for an unknown ecosystem.
-func EcosystemSpellings(eco string) []string {
-	var out []string
-	for k := range runtimeMap {
-		if NormalizeEcosystem(k) == eco {
-			out = append(out, k)
-		}
-	}
-	for t := range purlTypeAliases {
-		if PURLEcosystem(t) == eco {
-			out = append(out, t)
-		}
-	}
-	slices.Sort(out)
-	return out
 }

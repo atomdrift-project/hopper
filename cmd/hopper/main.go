@@ -78,10 +78,14 @@ commands:
   purge-unsupported  delete analyzed rows cleave could not classify
   normalize-ecosystems  re-canonicalize stored ecosystem labels (dry-run)
   backfill-ecosystems   fill an empty ecosystem from the sample's analyzed file type (dry-run)
+  backfill-facets    file every scanned file under its ecosystem and sources, the feed's filters
+                     (verdict store; resumable with -after)
   cleanup            delete wonky samples by skip category (interactive)
   dedupe-locations   hard-link duplicate top-level files; --consolidate also retires copies across filesystems
   prune-locations    prune redundant/obsolete locations while preserving traversal edges (--apply to modify)
   prune              drop location rows for files gone from disk, mark orphaned samples missing (run on the full mirror)
+  drop-orphan-leaves drop the leaves scan uploaded with no parent (since 2026-12-03); writes their
+                     stored paths for removal (look by default; -apply; only once no client uploads them)
   repair-missing     re-check skip='missing' samples against known locations; revive + repoint
                      path if bytes are found (--dry-run by default; --apply to write)
   rescan             queue files for repair-tier re-analysis (--missing-members or SHA-256 args)
@@ -457,10 +461,14 @@ func run(ctx context.Context) error {
 		return cmdNormalizeEcosystems(ctx)
 	case "backfill-ecosystems":
 		return cmdBackfillEcosystems(ctx)
+	case "backfill-facets":
+		return cmdBackfillFacets(ctx)
 	case "cleanup":
 		return cmdCleanup(ctx)
 	case "prune-locations":
 		return cmdPruneLocations(ctx)
+	case "drop-orphan-leaves":
+		return cmdDropOrphanLeaves(ctx)
 	case "prune":
 		return cmdPrune(ctx)
 	case "repair-missing":

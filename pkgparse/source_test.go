@@ -1,0 +1,58 @@
+package pkgparse
+
+import "testing"
+
+func TestSource(t *testing.T) {
+	for _, tt := range []struct{ purl, want string }{
+		{"pkg:npm/left-pad@1.3.0", "npm"},
+		{"pkg:npm/%40babel/core", "npm"},
+		{"pkg:pypi/requests", "pypi"},
+		{"pkg:golang/github.com/foo/bar", "golang"},
+		{"pkg:rpm/fedora/3cpio", "fedora"},
+		{"pkg:rpm/redhat/openssl@3.0.7", "redhat"},
+		{"pkg:deb/debian/curl@8.5.0?arch=amd64", "debian"},
+		{"pkg:apk/wolfi/glibc", "wolfi"},
+		{"pkg:alpm/arch/389-ds-base", "arch"},
+		{"pkg:alpm/aur/yay", "aur"},
+		{"pkg:aur/yay?repository_url=https:%2F%2Faur.archlinux.org", "aur"},
+		{"pkg:vscode-extension/00index/remote-port-forward-ui?repository_url=https:%2F%2Fopen-vsx.org", "openvsx"},
+		{"pkg:vscode-extension/ms-python/python@2024.1.0", "vscode"},
+		{"pkg:chrome-extension/aaafpmgbaoknfgehjbjhpmlpmmifhhfp", "chrome"},
+		{"pkg:firefox/ublock-origin", "firefox"},
+		{"pkg:maven/org.example/lib?repository_url=https:%2F%2Frepo.example.com", "maven"},
+		{"pkg:huggingface/unsloth/model", "huggingface"},
+		{"not a purl", ""},
+		{"", ""},
+	} {
+		if got := Source(tt.purl); got != tt.want {
+			t.Errorf("Source(%q) = %q, want %q", tt.purl, got, tt.want)
+		}
+	}
+}
+
+func TestFeedSource(t *testing.T) {
+	for _, tt := range []struct{ feed, want string }{
+		{"open-vsx.org", "openvsx"},
+		{"npmjs.org", "npm"},
+		{"registry.npmjs.org", "npm"},
+		{"pkg.go.dev", "golang"},
+		{"aur.archlinux.org", "aur"},
+		{"archlinux.org", "arch"},
+		{"chromewebstore.google.com", "chrome"},
+		{"addons.mozilla.org", "firefox"},
+		{"fedoraproject.org", "fedora"},
+		{"gentoo.org", "gentoo"},
+		{"hub.docker.com", "oci"},
+		{"plugins.jetbrains.com", "jetbrains"},
+		{"Open-VSX.org ", "openvsx"},
+		{"urlhaus", "urlhaus"},
+		{"triage", "triage"},
+		{"powershellgallery.com", "powershellgallery.com"},
+		{"not a feed!", ""},
+		{"", ""},
+	} {
+		if got := FeedSource(tt.feed); got != tt.want {
+			t.Errorf("FeedSource(%q) = %q, want %q", tt.feed, got, tt.want)
+		}
+	}
+}

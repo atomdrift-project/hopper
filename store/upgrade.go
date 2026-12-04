@@ -45,6 +45,9 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		{"scans_describable", `CREATE INDEX scans_describable ON scans (scanned_at, sample_id) WHERE ` + describable},
 		// 2026-11-29: when each ruleset's traits were committed (schema.sql).
 		{"rulesets", rulesetsDDL},
+		// 2026-12-04: what a feed filters by without walking (store/facets.go).
+		{"facets", facetsDDL},
+		{"sample_facets", sampleFacetsDDL},
 	} {
 		var missing bool
 		if err := st.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NULL`, step.name).Scan(&missing); err != nil {

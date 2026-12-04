@@ -8,13 +8,12 @@ package store
 // megabytes.
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -101,24 +100,24 @@ type Sample struct {
 
 // EcosystemOf returns the runtime ecosystem of a file filed under name with
 // file type fileType (pkgparse's vocabulary: "javascript", "windows", …):
-// its package URL type's, else its file type's. "" when neither says.
+// its package URL's, else its file type's. "" when neither says. A distro
+// package's ecosystem is its distro, the type's namespace (pkg:apk/wolfi/curl
+// is wolfi, pkg:alpm/aur/yay arch), or linux for a distro no ecosystem names;
+// the apk type is Alpine's, never Android's.
 func EcosystemOf(name, fileType string) string {
-	if t := purlType(name); t != "" {
-		if eco := pkgparse.PURLEcosystem(t); eco != "" {
-			return eco
+	if rest, ok := strings.CutPrefix(name, "pkg:"); ok {
+		typ, path, _ := strings.Cut(rest, "/")
+		switch typ = strings.ToLower(typ); typ {
+		case "deb", "rpm", "apk", "alpm":
+			ns, _, _ := strings.Cut(path, "/")
+			return cmp.Or(pkgparse.NormalizeEcosystem(ns), "linux")
+		default:
+			if eco := pkgparse.PURLEcosystem(typ); eco != "" {
+				return eco
+			}
 		}
 	}
 	return pkgparse.NormalizeEcosystem(fileType)
-}
-
-// purlType returns the type of a package URL ("npm" for pkg:npm/left-pad).
-func purlType(name string) string {
-	rest, ok := strings.CutPrefix(name, "pkg:")
-	if !ok {
-		return ""
-	}
-	t, _, _ := strings.Cut(rest, "/")
-	return strings.ToLower(t)
 }
 
 // newestLocation is a LATERAL subquery for the newest path a sample (s) is
@@ -425,10 +424,10 @@ type FeedQuery struct {
 	// All are spelled as NameOf spells them.
 	Name    string
 	Version string
-	// Ecosystem is a runtime ecosystem, as EcosystemOf names them.
-	Ecosystem string
-	// Feed is the feed the file's newest location came from.
-	Feed string
+	// Facets are facet names, spelled as the query tokens that ask for them
+	// ("eco:vscode", "source:openvsx"; store/facets.go): a file must be
+	// filed under every one.
+	Facets []string
 	// Search matches an exact lowercase sha256, an exact name, or a
 	// case-insensitive substring of the name a file arrived under or a path
 	// it is held at.
@@ -443,12 +442,21 @@ type FeedQuery struct {
 	// Classes are atomscan classes to keep; empty keeps every file atomscan
 	// reached a class on.
 	Classes []string
-	Offset  int
-	Limit   int // clamped to 1–1000
+	// UntracedHosts are hosts whose URLs do not trace a file (see
+	// Traceable): the malware download sites a collector fetches samples
+	// from by hash. Lowercase.
+	UntracedHosts []string
+	Offset        int
+	Limit         int // clamped to 1–1000
 	// Cited keeps files some sighting names.
 	Cited bool
 	// TopLevel keeps files no archive lists among its members.
 	TopLevel bool
+	// Traceable keeps files someone else can trace: a package, named by a
+	// pkg: URL, or a file with a URL whose host is not one of UntracedHosts
+	// or under one. A URL whose host cannot be read still counts, so the
+	// caller can decide.
+	Traceable bool
 }
 
 // FeedRow is one file of a feed.
@@ -478,10 +486,13 @@ type FeedRow struct {
 	RegistryTitle       string
 	RegistryDescription string
 	Top                 []Finding // atomscan's strongest findings
-	SHA256              []byte
-	ID                  int64
-	RegistryDownloads   int64
-	Cited               bool
+	// Facets are what it is filed under, as facetsOf names them: what the
+	// feed's eco: and source: filters match.
+	Facets            []string
+	SHA256            []byte
+	ID                int64
+	RegistryDownloads int64
+	Cited             bool
 }
 
 // Feed returns the files a query selects, newest first (by sample id, the
@@ -501,7 +512,21 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 			return nil, err
 		}
 	}
-	query, args := feedSQL(q, ids)
+	var facets []int16
+	if len(q.Facets) > 0 {
+		known, err := facetIDs(ctx, st.pool, q.Facets)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range q.Facets {
+			id, ok := known[name]
+			if !ok {
+				return nil, nil // no file is filed under a facet nothing has
+			}
+			facets = append(facets, id)
+		}
+	}
+	query, args := feedSQL(q, ids, facets)
 	rows, err := st.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: feed: %w", err)
@@ -517,14 +542,16 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 			downloads            *float64
 			title, desc, fname   string
 			name, fileType, ucls *string
+			feeds                []string
 		)
 		err := row.Scan(&r.ID, &r.SHA256, &name, &r.Version, &fileType, &r.Label, &r.CreatedAt, &r.URL, &r.Cited,
 			&fname, &path, &source, &feed, &r.Class, &fires, &sum, &mlProb, &ucls, &llm, &scanned,
-			&title, &desc, &downloads)
+			&title, &desc, &downloads, &feeds)
 		if err != nil {
 			return r, err
 		}
 		r.Name, r.Type, r.LLMClass = deref(name), deref(fileType), deref(ucls)
+		r.Facets = facetsOf(r.Name, r.Type, feeds)
 		r.Filename, r.RegistryTitle, r.RegistryDescription = fname, title, desc
 		r.Path, r.Source, r.Feed = deref(path), deref(source), deref(feed)
 		r.CreatedAt, r.FiresAt, r.MLProb = r.CreatedAt.UTC(), widen(fires), mlProb
@@ -595,17 +622,28 @@ func (st *Store) idAt(ctx context.Context, t time.Time) (int64, error) {
 // feedSQL builds Feed's statement. Each filter is a literal predicate with its
 // value bound, so a generic plan still sees which ones apply; the label alone
 // is spelled out, for its selectivity (see there). ids is the window's id
-// range (idAt).
-func feedSQL(filter *FeedQuery, ids idRange) (query string, args []any) {
+// range (idAt); facets are the ids of filter.Facets.
+//
+// It runs in two steps. The page CTE picks the page's sample ids, joining only
+// what the filters read; the outer query then fetches the columns shown for
+// those ids alone. The planner misjudges how many rows a class filter keeps
+// (2 estimated, 25k actual, on galadriel 2026-12-03), so in one statement it
+// fetched every column for every match and sorted them to keep a page. A
+// fallout page went from 9.9M buffers and 20.7 s to 532k and 0.66 s.
+func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args []any) {
 	bind := func(v any) string {
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
 	}
-	from := `scans sc JOIN samples s ON s.id = sc.sample_id`
-	key := `sc.sample_id` // the driving table's, so its key serves the order and the window
+	// The verdict drives the walk, not the scan: verdicts_flagged holds each
+	// class's ids in order, so a class filter reads only its own rows, where
+	// walking scans probed every file in the window to find them. The joins
+	// are inner, so the order is the same.
+	from := `verdicts v JOIN scans sc ON sc.sample_id = v.sample_id JOIN samples s ON s.id = v.sample_id`
+	key := `v.sample_id` // the driving table's, so its key serves the order and the window
 	var where []string
 	if filter.ClaimName != "" || filter.ClaimSigner != "" {
-		from = `claims c JOIN samples s ON s.id = c.sample_id LEFT JOIN scans sc ON sc.sample_id = s.id`
+		from = `claims c JOIN samples s ON s.id = c.sample_id JOIN verdicts v ON v.sample_id = s.id`
 		key = `c.sample_id`
 		if filter.ClaimName != "" {
 			where = append(where, "c.name = "+bind(filter.ClaimName))
@@ -615,6 +653,7 @@ func feedSQL(filter *FeedQuery, ids idRange) (query string, args []any) {
 		}
 	}
 	atom := bind(int16(atomscan))
+	where = append(where, "v.scanner_id = "+atom)
 	if len(filter.Classes) > 0 {
 		// The enum, not its text, so verdicts_flagged can serve a class.
 		where = append(where, "v.class = ANY ("+bind(filter.Classes)+"::class[])")
@@ -622,14 +661,17 @@ func feedSQL(filter *FeedQuery, ids idRange) (query string, args []any) {
 		where = append(where, "v.class IS NOT NULL")
 	}
 	where = append(where, "s.file_type IS DISTINCT FROM 'registry'")
-	if filter.Ecosystem != "" {
-		spellings := pkgparse.EcosystemSpellings(filter.Ecosystem)
-		where = append(where, `CASE WHEN n.name LIKE 'pkg:%'
-			THEN lower(split_part(substr(n.name, 5), '/', 1)) = ANY (`+bind(spellings)+`)
-			ELSE s.file_type = ANY (`+bind(spellings)+`) END`)
-	}
-	if filter.Feed != "" {
-		where = append(where, "l.feed = "+bind(filter.Feed))
+	// Each facet joins its own range of sample_facets' key. The id is spelled
+	// out, not bound, for the same reason as the label below: a generic plan
+	// would take any facet for an average one, and a rare facet is the one
+	// that must drive the walk.
+	if len(facets) > 0 {
+		var b strings.Builder
+		b.WriteString(from)
+		for i, id := range facets {
+			fmt.Fprintf(&b, " JOIN sample_facets f%[1]d ON f%[1]d.sample_id = s.id AND f%[1]d.facet_id = %[2]d", i, id)
+		}
+		from = b.String()
 	}
 	if filter.Name != "" {
 		where = append(where, "n.name = "+bind(filter.Name))
@@ -673,13 +715,28 @@ func feedSQL(filter *FeedQuery, ids idRange) (query string, args []any) {
 	if filter.TopLevel {
 		where = append(where, "NOT EXISTS (SELECT 1 FROM contents k WHERE k.child_ids @> ARRAY[s.id])")
 	}
+	if filter.Traceable {
+		// The host is what follows the scheme and any user info, up to a
+		// port, path, query or fragment. No match yields NULL, which no host
+		// equals, so an unreadable URL is kept.
+		where = append(where, `(n.name LIKE 'pkg:%' OR (s.url <> '' AND NOT EXISTS (
+			SELECT 1 FROM unnest(`+bind(filter.UntracedHosts)+`::text[]) AS h(site),
+				lower(substring(s.url FROM '^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@]*@)?([^/?#:]+)')) AS u(host)
+			WHERE u.host = h.site OR u.host LIKE '%.' || h.site)))`)
+	}
 	if !filter.Since.IsZero() {
 		where = append(where, key+" >= "+bind(ids.lo-windowSlack), "s.created_at >= "+bind(filter.Since))
 	}
 	if !filter.Until.IsZero() {
 		where = append(where, key+" < "+bind(ids.hi+windowSlack), "s.created_at < "+bind(filter.Until))
 	}
-	query = `SELECT s.id, s.sha256, n.name, s.version, s.file_type, s.label::text, s.created_at, coalesce(s.url, ''), s.cited,
+	query = `WITH page AS MATERIALIZED (
+			SELECT ` + key + ` AS id FROM ` + from + `
+			LEFT JOIN names n ON n.id = s.name_id
+			WHERE ` + strings.Join(where, " AND ") + `
+			ORDER BY ` + key + ` DESC
+			LIMIT ` + bind(max(1, min(filter.Limit, 1000))) + ` OFFSET ` + bind(max(filter.Offset, 0)) + `)
+		SELECT s.id, s.sha256, n.name, s.version, s.file_type, s.label::text, s.created_at, coalesce(s.url, ''), s.cited,
 			coalesce(s.provenance->'artifact'->>'filename', ''), l.path, l.source, l.feed,
 			coalesce(v.class::text, ''), v.fires_at, v.summary,
 			CASE WHEN jsonb_typeof(ml.summary->'prob') = 'number' THEN (ml.summary->>'prob')::float8 END,
@@ -687,57 +744,18 @@ func feedSQL(filter *FeedQuery, ids idRange) (query string, args []any) {
 			coalesce(s.provenance->'registry'->'record'->>'title', ''),
 			coalesce(left(s.provenance->'registry'->'record'->>'description', 300), ''),
 			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'downloads_total') = 'number'
-				THEN (s.provenance->'registry'->'record'->>'downloads_total')::float8 END
-		FROM ` + from + `
-		LEFT JOIN names n ON n.id = s.name_id
+				THEN (s.provenance->'registry'->'record'->>'downloads_total')::float8 END,
+			ARRAY(SELECT DISTINCT x.feed FROM locations x WHERE x.sample_id = s.id AND x.feed IS NOT NULL)
+		FROM page p
+		JOIN samples s ON s.id = p.id
 		JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = ` + atom + `
+		LEFT JOIN scans sc ON sc.sample_id = s.id
+		LEFT JOIN names n ON n.id = s.name_id
 		LEFT JOIN verdicts ml ON ml.sample_id = s.id AND ml.scanner_id = 3
 		LEFT JOIN verdicts llm ON llm.sample_id = s.id AND llm.scanner_id = 4
 		` + newestLocation + `
-		WHERE ` + strings.Join(where, " AND ") + `
-		ORDER BY ` + key + ` DESC
-		LIMIT ` + bind(max(1, min(filter.Limit, 1000))) + ` OFFSET ` + bind(max(filter.Offset, 0))
+		ORDER BY p.id DESC`
 	return query, args
-}
-
-// Facets returns the runtime ecosystems and feeds of the files scanned since:
-// the choices a feed offers to filter by, sorted.
-func (st *Store) Facets(ctx context.Context, since time.Time) (ecosystems, feeds []string, err error) {
-	rows, err := st.pool.Query(ctx, `SELECT DISTINCT coalesce(n.name LIKE 'pkg:%', false),
-			coalesce(lower(split_part(substr(n.name, 5), '/', 1)), ''),
-			coalesce(s.file_type, ''), coalesce(l.feed, '')
-		FROM scans sc JOIN samples s ON s.id = sc.sample_id
-		LEFT JOIN names n ON n.id = s.name_id
-		`+newestLocation+`
-		WHERE sc.scanned_at >= $1`, since)
-	if err != nil {
-		return nil, nil, fmt.Errorf("store: facets: %w", err)
-	}
-	defer rows.Close()
-	ecos, fds := map[string]bool{}, map[string]bool{}
-	for rows.Next() {
-		var (
-			pkg         bool
-			t, ft, feed string
-		)
-		if err := rows.Scan(&pkg, &t, &ft, &feed); err != nil {
-			return nil, nil, fmt.Errorf("store: facets: %w", err)
-		}
-		name := ""
-		if pkg {
-			name = "pkg:" + t + "/"
-		}
-		if eco := EcosystemOf(name, ft); eco != "" {
-			ecos[eco] = true
-		}
-		if feed != "" {
-			fds[feed] = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, fmt.Errorf("store: facets: %w", err)
-	}
-	return slices.Sorted(maps.Keys(ecos)), slices.Sorted(maps.Keys(fds)), nil
 }
 
 func deref(p *string) string {
