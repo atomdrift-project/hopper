@@ -6,7 +6,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/atomdrift-project/hopper/pkgparse"
 	"github.com/jackc/pgx/v5"
@@ -208,17 +207,14 @@ func (st *Store) FileFacets(ctx context.Context, after int64, limit int) (last i
 	return last, filed, nil
 }
 
-// Facets returns the ecosystems and sources of the files scanned since: what
-// a feed's filter menus offer. It reads the dictionary, one probe of
-// sample_facets per facet, not the files.
-func (st *Store) Facets(ctx context.Context, since time.Time) (ecosystems, sources []string, err error) {
-	lo, err := st.idAt(ctx, since)
-	if err != nil {
-		return nil, nil, fmt.Errorf("store: facets: %w", err)
-	}
+// Facets returns the ecosystems and sources that have at least minFiles files
+// filed under them: what a feed's filter menus offer, without the long tail of
+// names a few stray files carry. It reads the dictionary and at most minFiles
+// keys of sample_facets per facet, not the files.
+func (st *Store) Facets(ctx context.Context, minFiles int) (ecosystems, sources []string, err error) {
 	rows, err := st.pool.Query(ctx, `SELECT k.name FROM facets k
-		WHERE EXISTS (SELECT 1 FROM sample_facets f WHERE f.facet_id = k.id AND f.sample_id >= $1)
-		ORDER BY k.name`, lo)
+		WHERE (SELECT count(*) FROM (SELECT FROM sample_facets f WHERE f.facet_id = k.id LIMIT $1) x) >= $1
+		ORDER BY k.name`, max(minFiles, 1))
 	if err != nil {
 		return nil, nil, fmt.Errorf("store: facets: %w", err)
 	}

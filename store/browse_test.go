@@ -209,16 +209,20 @@ func TestFeedFilters(t *testing.T) {
 		}
 	}
 
-	// The fixtures arrived within the hour; Facets dates a file by when it did.
-	ecosystems, sources, err := st.Facets(ctx, hourAgo)
+	ecosystems, sources, err := st.Facets(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(ecosystems, []string{"javascript", "windows"}) || !slices.Equal(sources, []string{"npm", "urlhaus"}) {
 		t.Errorf("ecosystems %q, sources %q", ecosystems, sources)
 	}
-	if ecosystems, _, err := st.Facets(ctx, inAnHour); err != nil || len(ecosystems) != 0 {
-		t.Errorf("ecosystems arrived since: %q %v, want none", ecosystems, err)
+	// Two files are npm packages; the exe and the urlhaus file are one each.
+	if ecosystems, sources, err := st.Facets(ctx, 2); err != nil ||
+		!slices.Equal(ecosystems, []string{"javascript"}) || !slices.Equal(sources, []string{"npm"}) {
+		t.Errorf("facets with 2 files: %q %q %v, want javascript and npm", ecosystems, sources, err)
+	}
+	if ecosystems, sources, err := st.Facets(ctx, 100); err != nil || len(ecosystems)+len(sources) != 0 {
+		t.Errorf("facets with 100 files: %q %q %v, want none", ecosystems, sources, err)
 	}
 
 	named, err := st.Named(ctx, []string{"pkg:npm/bad", "pkg:npm/nothing"})
