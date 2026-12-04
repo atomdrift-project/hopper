@@ -2,3 +2,5 @@
 # added by lint-install
 out/
 /hopper
+scripts/__pycache__/
+scripts/replica/tests/__pycache__/

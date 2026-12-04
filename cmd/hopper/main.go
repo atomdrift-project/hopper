@@ -4599,7 +4599,9 @@ func cmdRepairMissing(ctx context.Context) error {
 // --pre-ident it flags every active top-level sample whose stored envelope
 // predates the per-file identity block (claims backfill; --types narrows the
 // sweep for a tiered rollout, --dry-run counts without flagging). Otherwise it
-// flags the SHA-256s given as arguments. For an interactive, ahead-of-new rescan
+// flags the SHA-256s given as arguments. With --type it queues labeled files of
+// one type scanned before --before as operator rescans in the verdict store
+// (store.QueueStaleType). For an interactive, ahead-of-new rescan
 // of a single file, use prism's per-file rescan button (RequestRescan).
 func cmdRescan(ctx context.Context) error {
 	f := flag.NewFlagSet("rescan", flag.ExitOnError)
@@ -4614,10 +4616,28 @@ func cmdRescan(ctx context.Context) error {
 	before := f.String("before", store.GoModuleRollout.Format(time.DateOnly),
 		"with --go-modules: queue only files last scanned before this, RFC3339 or YYYY-MM-DD "+
 			"(default: when the fleet came to recognize go_module); keep it fixed across runs")
-	label := f.String("label", "", "with --go-modules: only files with this label, e.g. bad (default: any)")
-	storeSchema := f.String("store", "verdict", "with --go-modules: schema holding the verdict tables")
-	dryRun := f.Bool("dry-run", false, "with --pre-ident or --go-modules: count matching rows without queueing them")
+	staleType := f.String("type", "",
+		"queue labeled top-level files of this file_type last scanned before --before (required), "+
+			"as operator rescans in the verdict store, so training reads their current traits")
+	label := f.String("label", "", "with --go-modules or --type: only files with this label, e.g. bad (default: any)")
+	storeSchema := f.String("store", "verdict", "with --go-modules or --type: schema holding the verdict tables")
+	dryRun := f.Bool("dry-run", false, "with --pre-ident, --go-modules or --type: count matching rows without queueing them")
 	parseFlags(f, os.Args[2:])
+
+	if *staleType != "" {
+		if *goModules {
+			return errors.New("rescan: --type and --go-modules are separate backfills; pass one")
+		}
+		if !flagWasSet(f, "before") {
+			return errors.New("rescan: --type needs an explicit --before: the cutoff of the rules change, kept fixed across runs")
+		}
+		st, pool, err := openExistingStore(ctx, databaseDSN(*dsn), *storeSchema)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		return rescanStaleType(ctx, st, *staleType, *before, *label, *limit, *dryRun)
+	}
 
 	if *goModules {
 		st, pool, err := openExistingStore(ctx, databaseDSN(*dsn), *storeSchema)
@@ -4694,17 +4714,9 @@ func cmdRescan(ctx context.Context) error {
 // runs: a zip that is not a module is rescanned once, and its new scan keeps it
 // out of later runs only while it is later than the cutoff (store.GoModuleRollout).
 func rescanGoModules(ctx context.Context, st *store.Store, before, label string, limit int, dryRun bool) error {
-	cutoff, err := time.Parse(time.RFC3339, before)
+	cutoff, err := rescanCutoff(before, limit, dryRun)
 	if err != nil {
-		if cutoff, err = time.Parse(time.DateOnly, before); err != nil {
-			return fmt.Errorf("rescan: --before %q: want RFC3339 or YYYY-MM-DD", before)
-		}
-	}
-	if cutoff.After(time.Now()) {
-		return fmt.Errorf("rescan: --before %s is in the future", before)
-	}
-	if !dryRun && limit <= 0 {
-		return fmt.Errorf("rescan: --limit must be positive, got %d", limit)
+		return err
 	}
 	n, err := st.QueueGoModules(ctx, cutoff, label, limit, dryRun)
 	if err != nil {
@@ -4716,6 +4728,43 @@ func rescanGoModules(ctx context.Context, st *store.Store, before, label string,
 	}
 	slog.Info("queued go-module candidates as operator rescans", "queued", n, "limit", limit, "label", label, "before", cutoff.Format(time.RFC3339))
 	return nil
+}
+
+// rescanStaleType runs rescan --type: labeled files of one type whose last scan
+// predates a rules change. Like --go-modules, the cutoff must not move between
+// runs, so a rescanned file's new scan keeps it out of later runs.
+func rescanStaleType(ctx context.Context, st *store.Store, fileType, before, label string, limit int, dryRun bool) error {
+	cutoff, err := rescanCutoff(before, limit, dryRun)
+	if err != nil {
+		return err
+	}
+	n, err := st.QueueStaleType(ctx, fileType, cutoff, label, limit, dryRun)
+	if err != nil {
+		return err
+	}
+	if dryRun {
+		slog.Log(ctx, levelNotice, "stale-type rescan dry-run", "type", fileType, "matched", n, "label", label, "before", cutoff.Format(time.RFC3339))
+		return nil
+	}
+	slog.Log(ctx, levelNotice, "queued stale files as operator rescans", "type", fileType, "queued", n, "limit", limit, "label", label, "before", cutoff.Format(time.RFC3339))
+	return nil
+}
+
+// rescanCutoff parses a backfill's --before and checks --limit.
+func rescanCutoff(before string, limit int, dryRun bool) (time.Time, error) {
+	cutoff, err := time.Parse(time.RFC3339, before)
+	if err != nil {
+		if cutoff, err = time.Parse(time.DateOnly, before); err != nil {
+			return time.Time{}, fmt.Errorf("rescan: --before %q: want RFC3339 or YYYY-MM-DD", before)
+		}
+	}
+	if cutoff.After(time.Now()) {
+		return time.Time{}, fmt.Errorf("rescan: --before %s is in the future", before)
+	}
+	if !dryRun && limit <= 0 {
+		return time.Time{}, fmt.Errorf("rescan: --limit must be positive, got %d", limit)
+	}
+	return cutoff, nil
 }
 
 func logBackfillPending(p hopper.BackfillPending) {
