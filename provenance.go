@@ -202,6 +202,9 @@ func (sc *Sidecar) MergeRefresh(newer *Sidecar) {
 	if sc.Package.Feed == "" && newer.Package.Feed != "" {
 		sc.Package.Feed = newer.Package.Feed
 	}
+	if sc.Fetch.URL == "" && newer.Fetch.URL != "" {
+		sc.Fetch.URL = newer.Fetch.URL
+	}
 }
 
 // isSHA256Hex reports whether s is exactly 64 lowercase hexadecimal digits.

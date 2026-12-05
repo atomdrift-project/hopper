@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -924,9 +923,8 @@ func TestHandleIncomingLocationsClassified(t *testing.T) {
 }
 
 // seedSamePathRuling stores a "bad" sample whose artifact (and provenance
-// sidecar) already sits at its inconclusive destination. With corrupt, the
-// bytes on disk do not hash to the sample's sha256.
-func seedSamePathRuling(t *testing.T, corrupt bool) (api *apiServer, sha, rel string, actual []byte) {
+// sidecar) already sits at its inconclusive destination.
+func seedSamePathRuling(t *testing.T) (api *apiServer, sha, rel string, content []byte) {
 	t.Helper()
 	ctx := t.Context()
 	root := t.TempDir()
@@ -935,18 +933,14 @@ func seedSamePathRuling(t *testing.T, corrupt bool) (api *apiServer, sha, rel st
 	if err := db.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	content := []byte("reviewed bytes")
+	content = []byte("reviewed bytes")
 	sha = testSHA256(content)
 	rel = "inconclusive/example.bin"
 	abs := filepath.Join(root, rel)
 	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	actual = content
-	if corrupt {
-		actual = []byte("different bytes")
-	}
-	if err := os.WriteFile(abs, actual, 0o600); err != nil {
+	if err := os.WriteFile(abs, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(abs+hopper.ProvenanceSidecarSuffix, []byte("provenance"), 0o600); err != nil {
@@ -955,57 +949,43 @@ func seedSamePathRuling(t *testing.T, corrupt bool) (api *apiServer, sha, rel st
 	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: sha, Path: rel, Label: "bad", LabelSource: "old"}); err != nil {
 		t.Fatal(err)
 	}
-	return &apiServer{db: db, dataRoot: root, tracker: newWorkerTracker()}, sha, rel, actual
+	return &apiServer{db: db, dataRoot: root, tracker: newWorkerTracker()}, sha, rel, content
 }
 
 func TestHandleTriageSamePathRuling(t *testing.T) {
-	for _, corrupt := range []bool{false, true} {
-		t.Run(fmt.Sprint(corrupt), func(t *testing.T) {
-			ctx := t.Context()
-			api, sha, rel, actual := seedSamePathRuling(t, corrupt)
-			db := api.db
-			abs := filepath.Join(api.dataRoot, rel)
-			request := triageRequest{Verdicts: []triageVerdict{{SHA256: sha, OldPath: rel, Ruling: "inconclusive", Source: "csv-review"}}, DryRun: true}
-			preview := callTriage(t, api, request)
-			if preview.Results[0].Status != "plan" {
-				t.Fatalf("preview: %+v", preview)
-			}
-			before, err := db.SampleBySHA256(ctx, sha)
-			if err != nil || before.Label != "bad" {
-				t.Fatalf("preview mutated sample: %+v %v", before, err)
-			}
-			request.DryRun = false
-			result := callTriage(t, api, request)
-			if corrupt {
-				if result.Failed != 1 {
-					t.Fatalf("accepted wrong bytes: %+v", result)
-				}
-			} else if result.Moved != 1 || result.Results[0].SourceRemoved || result.Results[0].BytesFreed != 0 {
-				t.Fatalf("ruling: %+v", result)
-			}
-			after, err := db.SampleBySHA256(ctx, sha)
-			want := "inconclusive"
-			if corrupt {
-				want = "bad"
-			}
-			if err != nil || after.Label != want || after.Path != rel {
-				t.Fatalf("sample: %+v %v", after, err)
-			}
-			data, err := os.ReadFile(abs)
-			if err != nil || !bytes.Equal(data, actual) {
-				t.Fatalf("artifact changed: %q %v", data, err)
-			}
-			data, err = os.ReadFile(abs + hopper.ProvenanceSidecarSuffix)
-			if err != nil || string(data) != "provenance" {
-				t.Fatalf("sidecar changed: %q %v", data, err)
-			}
-			if !corrupt {
-				again := callTriage(t, api, request)
-				if again.Noop != 1 {
-					t.Fatalf("retry: %+v", again)
-				}
-			}
-		})
+	ctx := t.Context()
+	api, sha, rel, content := seedSamePathRuling(t)
+	db := api.db
+	abs := filepath.Join(api.dataRoot, rel)
+	request := triageRequest{Verdicts: []triageVerdict{{SHA256: sha, OldPath: rel, Ruling: "inconclusive", Source: "csv-review"}}, DryRun: true}
+	preview := callTriage(t, api, request)
+	if preview.Results[0].Status != "plan" {
+		t.Fatalf("preview: %+v", preview)
+	}
+	before, err := db.SampleBySHA256(ctx, sha)
+	if err != nil || before.Label != "bad" {
+		t.Fatalf("preview mutated sample: %+v %v", before, err)
+	}
+	request.DryRun = false
+	result := callTriage(t, api, request)
+	if result.Moved != 1 || result.Results[0].SourceRemoved || result.Results[0].BytesFreed != 0 {
+		t.Fatalf("ruling: %+v", result)
+	}
+	after, err := db.SampleBySHA256(ctx, sha)
+	if err != nil || after.Label != "inconclusive" || after.Path != rel {
+		t.Fatalf("sample: %+v %v", after, err)
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil || !bytes.Equal(data, content) {
+		t.Fatalf("artifact changed: %q %v", data, err)
+	}
+	data, err = os.ReadFile(abs + hopper.ProvenanceSidecarSuffix)
+	if err != nil || string(data) != "provenance" {
+		t.Fatalf("sidecar changed: %q %v", data, err)
+	}
+	again := callTriage(t, api, request)
+	if again.Noop != 1 {
+		t.Fatalf("retry: %+v", again)
 	}
 }
 
@@ -1062,7 +1042,7 @@ func TestTriageLongDestReservesSidecarSpace(t *testing.T) {
 	api := &apiServer{dataRoot: t.TempDir()}
 	for _, name := range []string{strings.Repeat("a", 250), strings.Repeat("\u754c", 80) + ".tgz"} {
 		sha := strings.Repeat("b", 64)
-		rel, err := api.disambiguateDest("sighted/"+name, sha)
+		rel, err := api.disambiguateDest("sighted/"+name, sha, "")
 		if err != nil {
 			t.Fatal(err)
 		}

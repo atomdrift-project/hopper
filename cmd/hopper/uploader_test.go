@@ -21,6 +21,7 @@ func TestUploaderOf(t *testing.T) {
 		want                string
 	}{
 		{name: "origin wins over the relay's agent", origin: "poppy", agent: "atomdrift-scan/3.1.0", want: "poppy"},
+		{name: "confusshion origin", origin: "confusshion", agent: "atomdrift-scan/3.1.0", want: "confusshion"},
 		{name: "origin from postdoc's beamline caller", origin: "beamline", agent: "atomdrift-scan/3.1.0", want: "beamline"},
 		{name: "origin wins over a browser", origin: "scan", agent: browser, want: "scan"},
 		{name: "origin is sanitized as relays do", origin: " PoP_PY!\x00 ", agent: "postdoc/1", want: "poppy"},

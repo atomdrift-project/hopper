@@ -37,7 +37,7 @@ func TestIntake(t *testing.T) {
 	if _, err := st.Provenance(ctx, nowhere); !errors.Is(err, ErrNotFound) {
 		t.Errorf("provenance of an unknown file: %v, want ErrNotFound", err)
 	}
-	ok, err := st.SetProvenance(ctx, pkg, []byte(`{"registry":{"downloads":3}}`), "pkg:npm/left-pad@1.3.0", "1.3.0")
+	ok, err := st.SetProvenance(ctx, pkg, []byte(`{"registry":{"downloads":3}}`), "pkg:npm/left-pad@1.3.0", "1.3.0", "https://example.test/left-pad-1.3.0.tgz")
 	if err != nil || !ok {
 		t.Fatalf("set provenance: %v, %v", ok, err)
 	}
@@ -48,16 +48,16 @@ func TestIntake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Name != "pkg:npm/left-pad" || s.Version != "1.3.0" {
-		t.Errorf("release %q %q, want the first sidecar's", s.Name, s.Version)
+	if s.Name != "pkg:npm/left-pad" || s.Version != "1.3.0" || s.URL != "https://example.test/left-pad-1.3.0.tgz" {
+		t.Errorf("release %q %q url=%q, want the first sidecar's", s.Name, s.Version, s.URL)
 	}
-	if ok, err := st.SetProvenance(ctx, pkg, []byte(`{}`), "pkg:npm/other", "9"); err != nil || !ok {
+	if ok, err := st.SetProvenance(ctx, pkg, []byte(`{}`), "pkg:npm/other", "9", "https://other.test/other.tgz"); err != nil || !ok {
 		t.Fatalf("refresh: %v, %v", ok, err)
 	}
-	if s, err = st.Sample(ctx, pkg); err != nil || s.Name != "pkg:npm/left-pad" || s.Version != "1.3.0" {
-		t.Errorf("release after a refresh %q %q (%v), want the first sidecar's kept", s.Name, s.Version, err)
+	if s, err = st.Sample(ctx, pkg); err != nil || s.Name != "pkg:npm/left-pad" || s.Version != "1.3.0" || s.URL != "https://example.test/left-pad-1.3.0.tgz" {
+		t.Errorf("release after a refresh %q %q url=%q (%v), want the first sidecar's kept", s.Name, s.Version, s.URL, err)
 	}
-	if ok, err := st.SetProvenance(ctx, nowhere, []byte(`{}`), "", ""); err != nil || ok {
+	if ok, err := st.SetProvenance(ctx, nowhere, []byte(`{}`), "", "", ""); err != nil || ok {
 		t.Errorf("set provenance of an unknown file: %v, %v; want false", ok, err)
 	}
 

@@ -45,7 +45,7 @@ func (s *apiServer) setProvenance(ctx context.Context, sample *hopper.Sample) (b
 	if err != nil {
 		return false, fmt.Errorf("set provenance: %w", err)
 	}
-	return s.results.SetProvenance(ctx, digest, sample.Provenance, sample.PURLBase, sample.Version)
+	return s.results.SetProvenance(ctx, digest, sample.Provenance, sample.PURLBase, sample.Version, sample.URL)
 }
 
 // held returns the digests among shas whose bytes hopper can produce.

@@ -97,6 +97,17 @@ func TestSidecarMergeRefresh(t *testing.T) {
 	if noFeed.Registry != oldReg {
 		t.Error("a newer sidecar without a registry must not erase the existing one")
 	}
+
+	// A prior sidecar without a fetch URL adopts one observed later, without overwriting an existing one.
+	noURL := Sidecar{}
+	noURL.MergeRefresh(&Sidecar{Fetch: Fetch{URL: "http://198.51.100.7/dropper"}})
+	if noURL.Fetch.URL != "http://198.51.100.7/dropper" {
+		t.Errorf("fetch.url = %q, want adopted URL", noURL.Fetch.URL)
+	}
+	noURL.MergeRefresh(&Sidecar{Fetch: Fetch{URL: "http://198.51.100.8/other"}})
+	if noURL.Fetch.URL != "http://198.51.100.7/dropper" {
+		t.Errorf("fetch.url = %q, want first URL preserved", noURL.Fetch.URL)
+	}
 }
 
 // TestProvenanceBySHA256 covers the three outcomes the provenance endpoint maps

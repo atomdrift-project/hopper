@@ -472,18 +472,17 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 		return res
 	}
 
-	newRel, err := s.disambiguateDest(plan.newRel, sha)
-	if err != nil {
-		res.Status, res.Error = "error", err.Error()
-		return res
-	}
-	plan.newRel, res.NewPath = newRel, newRel
-
 	oldAbs, err := s.resolveDataPath(oldRel)
 	if err != nil {
 		res.Status, res.Error = "error", err.Error()
 		return res
 	}
+	newRel, err := s.disambiguateDest(plan.newRel, sha, oldAbs)
+	if err != nil {
+		res.Status, res.Error = "error", err.Error()
+		return res
+	}
+	plan.newRel, res.NewPath = newRel, newRel
 	newAbs, err := s.resolveDataPath(plan.newRel)
 	if err != nil {
 		res.Status, res.Error = "error", err.Error()
@@ -671,7 +670,12 @@ func recoveredFileResult(err error) string {
 // package build with the same human-readable path. Preserve both by suffixing
 // the basename with a deterministic SHA prefix, independently of whether the
 // move also changes the sample's classification.
-func (s *apiServer) disambiguateDest(newRel, sha string) (string, error) {
+//
+// An occupant is told apart from the source at oldAbs by metadata where it
+// can be: the same inode is this sample, a different size is another one. Only
+// a separate file of the same size, or an occupant with no source left to
+// compare against, is hashed.
+func (s *apiServer) disambiguateDest(newRel, sha, oldAbs string) (string, error) {
 	// Reserve space for both the digest qualifier and provenance suffix.
 	// Existing forager files can have basenames too long to append a sidecar.
 	dir, base := filepath.Split(newRel)
@@ -691,12 +695,20 @@ func (s *apiServer) disambiguateDest(newRel, sha string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	exists, err := pathExists(newAbs)
+	occupant, err := os.Stat(newAbs)
+	if errors.Is(err, os.ErrNotExist) {
+		return newRel, nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("stat destination: %w", err)
 	}
-	if !exists {
-		return newRel, nil
+	if src, err := os.Stat(oldAbs); err == nil {
+		if os.SameFile(src, occupant) {
+			return newRel, nil
+		}
+		if src.Size() != occupant.Size() {
+			return shaSuffixedRel(newRel, sha), nil
+		}
 	}
 	same, err := fileMatchesSHA256(newAbs, sha)
 	if err != nil {

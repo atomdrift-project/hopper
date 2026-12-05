@@ -443,9 +443,9 @@ func TestPublishMoveFilePrefersDonorOverCopy(t *testing.T) {
 	}
 }
 
-// TestPublishMoveFileRejectsWrongDonor: a donor is trusted only after the bytes
-// that actually appear at the destination are hashed. A catalog row claiming a
-// sha it does not have must never publish those bytes.
+// TestPublishMoveFileRejectsWrongDonor: a donor is kept only if the file that
+// actually appears at the destination is the source's size. A catalog row whose
+// file was since replaced by another build must not publish those bytes.
 func TestPublishMoveFileRejectsWrongDonor(t *testing.T) {
 	ctx := context.Background()
 	dstRoot := t.TempDir()
@@ -975,5 +975,93 @@ func TestMoveLegacyLongNameWithoutSidecar(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, oldRel)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("source remains: %v", err)
+	}
+}
+
+// TestCheckPublished pins which destinations are settled by metadata alone.
+// The unreadable destination is the proof that the same-inode and
+// different-size cases never read sample bytes: hashing it would fail.
+func TestCheckPublished(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	content := []byte("sample bytes")
+	sha := moveTestSHA(content)
+	src := filepath.Join(dir, "src")
+	if err := os.WriteFile(src, content, 0o440); err != nil {
+		t.Fatal(err)
+	}
+	srcInfo, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, data []byte, mode os.FileMode) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, data, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Link(src, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(src, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(src, 0o640) }) //nolint:errcheck // best-effort so TempDir can clean up
+
+	if err := checkPublished(ctx, srcInfo, link, sha); err != nil {
+		t.Errorf("same inode: %v", err)
+	}
+	if err := checkPublished(ctx, srcInfo, write("short", []byte("x"), 0), sha); err == nil {
+		t.Error("different size accepted")
+	}
+	if err := checkPublished(ctx, srcInfo, filepath.Join(dir, "absent"), sha); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("absent = %v, want ErrNotExist", err)
+	}
+	if err := checkPublished(ctx, srcInfo, write("copy", content, 0o440), sha); err != nil {
+		t.Errorf("equal copy: %v", err)
+	}
+	if err := checkPublished(ctx, srcInfo, write("impostor", []byte("SAMPLE BYTES"), 0o440), sha); err == nil {
+		t.Error("same-size impostor accepted")
+	}
+}
+
+func TestCopyMoveFile(t *testing.T) {
+	dir := t.TempDir()
+	content := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+	src := filepath.Join(dir, "src")
+	if err := os.WriteFile(src, content, 0o440); err != nil {
+		t.Fatal(err)
+	}
+	copyTo := func(ctx context.Context) (int64, []byte, error) {
+		t.Helper()
+		in, err := os.Open(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer in.Close() //nolint:errcheck // read-only
+		out, err := os.CreateTemp(dir, "dst")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer out.Close() //nolint:errcheck // test file
+		n, copyErr := copyMoveFile(ctx, out, in)
+		got, err := os.ReadFile(out.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n, got, copyErr
+	}
+
+	n, got, err := copyTo(context.Background())
+	if err != nil || n != int64(len(content)) || !bytes.Equal(got, content) {
+		t.Fatalf("copy = %d bytes, equal=%v, err=%v", n, bytes.Equal(got, content), err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if n, _, err := copyTo(ctx); !errors.Is(err, context.Canceled) || n != 0 {
+		t.Fatalf("cancelled copy = %d bytes, err=%v", n, err)
 	}
 }

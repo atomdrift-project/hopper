@@ -176,23 +176,23 @@ func (db *DB) migratePurgatoryLocation(ctx context.Context, root string, item pu
 	}
 	// The preview also checks that at least one end contains the expected
 	// bytes, including a destination published by an interrupted earlier run.
-	return verifyPurgatoryMigrationFile(root, item.path, newRel, item.sha, false)
+	return verifyPurgatoryMigrationFile(ctx, root, item.path, newRel, item.sha, false)
 }
 
-func verifyPurgatoryMigrationFile(root, oldRel, newRel, sha string, destinationOnly bool) error {
+func verifyPurgatoryMigrationFile(ctx context.Context, root, oldRel, newRel, sha string, destinationOnly bool) error {
 	_, newAbs, err := resolveMovePath(root, newRel)
 	if err != nil {
 		return err
 	}
 	if destinationOnly {
-		return verifyMoveFile(newAbs, sha)
+		return verifyMoveFile(ctx, newAbs, sha)
 	}
 	_, oldAbs, err := resolveMovePath(root, oldRel)
 	if err != nil {
 		return err
 	}
 	if _, err := os.Lstat(oldAbs); err == nil {
-		if err := verifyMoveFile(oldAbs, sha); err != nil {
+		if err := verifyMoveFile(ctx, oldAbs, sha); err != nil {
 			return err
 		}
 		// An existing destination must match too; a real move never clobbers it.
@@ -202,7 +202,7 @@ func verifyPurgatoryMigrationFile(root, oldRel, newRel, sha string, destinationO
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return verifyMoveFile(newAbs, sha)
+	return verifyMoveFile(ctx, newAbs, sha)
 }
 
 func (db *DB) migratePurgatoryMember(ctx context.Context, root string, item purgatoryMigrationItem, newRel string, apply bool) error {
@@ -238,7 +238,7 @@ func (db *DB) migratePurgatoryMember(ctx context.Context, root string, item purg
 	if sha == "" {
 		return errors.New("containing archive is not catalogued at either end of the migration")
 	}
-	if err := verifyPurgatoryMigrationFile(root, oldArchive, newArchive, sha, apply); err != nil {
+	if err := verifyPurgatoryMigrationFile(ctx, root, oldArchive, newArchive, sha, apply); err != nil {
 		return fmt.Errorf("verify containing archive: %w", err)
 	}
 	if !apply {

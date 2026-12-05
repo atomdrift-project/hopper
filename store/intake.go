@@ -64,9 +64,10 @@ func (st *Store) Provenance(ctx context.Context, sha256 []byte) (json.RawMessage
 // file. The release it names (name, a package URL with or without its
 // version, and version) is the file's when the file had no sidecar before or
 // no release: the first sidecar supersedes a release guessed from a filename,
-// as [Store.Ingest] has it, and a later one only fills what is missing.
-func (st *Store) SetProvenance(ctx context.Context, sha256, sidecar []byte, name, version string) (bool, error) {
-	name, version = NameOf(storable(name)), storable(version)
+// as [Store.Ingest] has it, and a later one only fills what is missing. url
+// fills samples.url only when currently unset, matching [Store.Ingest].
+func (st *Store) SetProvenance(ctx context.Context, sha256, sidecar []byte, name, version, url string) (bool, error) {
+	name, version, url = NameOf(storable(name)), storable(version), storable(url)
 	var (
 		found   bool
 		renamed *int64
@@ -79,11 +80,12 @@ func (st *Store) SetProvenance(ctx context.Context, sha256, sidecar []byte, name
 		}
 		err := tx.QueryRow(ctx, `UPDATE samples s SET provenance = $2,
 				name_id = CASE WHEN n.id IS NOT NULL AND (s.name_id IS NULL OR s.provenance IS NULL) THEN n.id ELSE s.name_id END,
-				version = CASE WHEN $4 <> '' AND (s.version = '' OR s.provenance IS NULL) THEN $4 ELSE s.version END
+				version = CASE WHEN $4 <> '' AND (s.version = '' OR s.provenance IS NULL) THEN $4 ELSE s.version END,
+				url = coalesce(s.url, nullif($5, ''))
 			FROM (SELECT (SELECT id FROM names WHERE name = $3 AND $3 <> '') AS id) n
 			WHERE s.sha256 = $1
 			RETURNING CASE WHEN (old.name_id, old.version) IS DISTINCT FROM (s.name_id, s.version) THEN s.id END`,
-			sha256, sidecar, name, version).Scan(&renamed)
+			sha256, sidecar, name, version, url).Scan(&renamed)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}

@@ -49,6 +49,7 @@ var uploaders = map[string]string{
 	"poppy":                         "poppy",
 	"forager":                       "forager",
 	"atomdrift-supplychain-forager": "forager",
+	"confusshion":                   "confusshion",
 }
 
 // sanitizeOrigin is name with everything outside [A-Za-z0-9-] dropped,

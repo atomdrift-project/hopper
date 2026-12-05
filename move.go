@@ -107,7 +107,15 @@ func MoveLocation(ctx context.Context, cat MoveCatalog, opts MoveLocationOptions
 }
 
 // Unverified consolidation can only adopt an existing catalogued destination;
-// it never publishes or copies sample bytes. Ordinary moves always verify.
+// it never publishes or copies sample bytes. Ordinary moves publish it.
+//
+// Neither hashes the bytes it moves. The catalogued sha256 was computed when
+// the source was ingested, ZFS checksums every block since, and the source is
+// locked and identity-checked here, so rereading a sample would only confirm
+// what is already known — at the cost of a full read through the busiest
+// disks on the host. Bytes are hashed only where metadata cannot decide: a
+// destination that already holds a different inode of the same size, or a
+// destination left behind by a move whose source is gone.
 func moveLocation(ctx context.Context, cat MoveCatalog, opts MoveLocationOptions, verify bool) (MoveLocationResult, error) {
 	var result MoveLocationResult
 	sha := strings.ToLower(strings.TrimSpace(opts.SHA256))
@@ -167,12 +175,9 @@ func moveLocation(ctx context.Context, cat MoveCatalog, opts MoveLocationOptions
 		return result, fmt.Errorf("hopper: source changed while waiting for lock: %s", oldAbs)
 	}
 	// A renamed pool can already hold the correct bytes while the content's
-	// label still needs its ruling. Verify and audit that transition without
-	// publishing or removing the artifact or its provenance sidecar.
+	// label still needs its ruling. Audit that transition without publishing
+	// or removing the artifact or its provenance sidecar.
 	if opts.OldPath == opts.NewPath {
-		if _, err := checkMoveDestination(oldAbs, sha, verify); err != nil {
-			return result, err
-		}
 		prepared, err := cat.PrepareLocationMove(ctx, sha, opts.OldPath, opts.NewPath, opts.Relabel, opts.ExpectedLabel)
 		if err != nil {
 			return result, err
@@ -195,7 +200,7 @@ func moveLocation(ctx context.Context, cat MoveCatalog, opts MoveLocationOptions
 		donors := moveDonors(ctx, cat, root, sha, opts.OldPath, opts.NewPath)
 		artifactCreated, err = publishMoveFile(ctx, oldAbs, newAbs, sha, donors)
 	} else {
-		destinationInfo, err = checkMoveDestination(newAbs, sha, false)
+		destinationInfo, err = checkMoveDestination(ctx, newAbs, sha, false)
 		if err == nil && destinationInfo.Size() != info.Size() {
 			err = fmt.Errorf("%w: copies have different sizes", errDedupeMetadata)
 		}
@@ -281,7 +286,7 @@ func recoverMissingLocationMove(
 	var result MoveLocationResult
 	newAbs := filepath.Join(root, filepath.FromSlash(opts.NewPath))
 	oldAbs := filepath.Join(root, filepath.FromSlash(opts.OldPath))
-	if _, err := checkMoveDestination(newAbs, sha, verify); err != nil {
+	if _, err := checkMoveDestination(ctx, newAbs, sha, verify); err != nil {
 		return result, fmt.Errorf("hopper: source missing and destination unusable: %w", err)
 	}
 	prepared, err := cat.PrepareLocationMove(ctx, sha, opts.OldPath, opts.NewPath, opts.Relabel, opts.ExpectedLabel)
@@ -410,7 +415,7 @@ func publishMoveSidecar(ctx context.Context, src, dst string) (created, present 
 		}
 		return false, false, err
 	}
-	expected, err := hashMoveFile(src)
+	expected, err := hashMoveFile(ctx, src)
 	if err != nil {
 		return false, true, err
 	}
@@ -421,7 +426,7 @@ func publishMoveSidecar(ctx context.Context, src, dst string) (created, present 
 	// it cannot verify and would otherwise abort the move forever — 8,243
 	// samples were retrying that way on 2026-09-08, each attempt re-hashing
 	// both copies of the artifact.
-	if dstHash, err := hashMoveFile(dst); err == nil && dstHash != expected {
+	if dstHash, err := hashMoveFile(ctx, dst); err == nil && dstHash != expected {
 		return false, true, resolveSidecarCollision(ctx, src, dst)
 	}
 	// No donors: only the artifact bytes are shareable. Linking two locations'
@@ -535,8 +540,12 @@ func writeSidecarTemp(tmp *os.File, data []byte, mode os.FileMode) error {
 }
 
 // publishMoveFile creates dst without clobbering an existing path. A same-device
-// hard link is preferred; cross-device moves copy once through a verified,
-// fsynced temporary file and publish it with an atomic hard link.
+// hard link is preferred, then a hard link to a donor already on dst's
+// filesystem; failing both, the bytes are copied once into an fsynced
+// temporary file and published with an atomic hard link.
+//
+// None of these read the sample. expected is hashed only to settle an existing
+// destination that metadata cannot (see checkPublished).
 func publishMoveFile(ctx context.Context, src, dst, expected string, donors []string) (bool, error) {
 	info, err := os.Lstat(src)
 	if err != nil {
@@ -545,10 +554,7 @@ func publishMoveFile(ctx context.Context, src, dst, expected string, donors []st
 	if !info.Mode().IsRegular() {
 		return false, fmt.Errorf("not a regular file: %s", src)
 	}
-	if err := verifyMoveFile(dst, expected); err == nil {
-		if err := verifyMoveFile(src, expected); err != nil {
-			return false, fmt.Errorf("source no longer matches catalog: %w", err)
-		}
+	if err := checkPublished(ctx, info, dst, expected); err == nil {
 		return false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
@@ -561,10 +567,12 @@ func publishMoveFile(ctx context.Context, src, dst, expected string, donors []st
 		return false, err
 	}
 	if err := os.Link(src, dst); err == nil {
-		if err := verifyMoveFile(dst, expected); err != nil {
+		// The link names whatever src resolved to when it was made. Keep it only
+		// if that was the inode the caller locked.
+		if err := checkPublished(ctx, info, dst, expected); err != nil {
 			if rmErr := os.Remove(dst); rmErr != nil {
-				// The link is corrupt and now unremovable: leaving it would let
-				// a later move take the ErrExist path and adopt bad bytes.
+				// The link is wrong and now unremovable: leaving it would let a
+				// later move take the ErrExist path and adopt it.
 				slog.ErrorContext(ctx, "cannot remove unverifiable destination link",
 					"dst", dst, "error", rmErr)
 			} else if syncErr := syncMoveDir(dir); syncErr != nil {
@@ -578,16 +586,15 @@ func publishMoveFile(ctx context.Context, src, dst, expected string, donors []st
 		}
 		return true, nil
 	} else if errors.Is(err, os.ErrExist) {
-		return false, verifyMoveFile(dst, expected)
+		return false, checkPublished(ctx, info, dst, expected)
 	} else if !moveCopyFallback(err) {
 		return false, err
 	}
 
-	// src is on another filesystem, which is the ordinary case for a move off
-	// the hot pool. Before spending a read plus a write on copying its bytes,
-	// look for a copy that is already on this one.
+	// src is on another filesystem, which is the ordinary case for a move
+	// between pools. Before copying, look for a copy already on this one.
 	for _, donor := range donors {
-		created, err := publishMoveLink(ctx, donor, dst, expected, dir)
+		created, err := publishMoveLink(ctx, donor, dst, info.Size(), dir)
 		if created {
 			return true, err
 		}
@@ -627,14 +634,14 @@ func publishMoveFile(ctx context.Context, src, dst, expected string, donors []st
 		tmp.Close() //nolint:errcheck,gosec // abandoning the partial copy, which the defer removes
 		return false, err
 	}
-	h := sha256.New()
-	copyErr := copyMoveContext(ctx, io.MultiWriter(tmp, h), in)
+	start := time.Now()
+	n, copyErr := copyMoveFile(ctx, tmp, in)
 	closeInErr := in.Close()
 	if copyErr == nil {
 		copyErr = closeInErr
 	}
-	if copyErr == nil && hex.EncodeToString(h.Sum(nil)) != expected {
-		copyErr = fmt.Errorf("sha256 changed while copying %s", src)
+	if copyErr == nil && n != info.Size() {
+		copyErr = fmt.Errorf("copied %d of %d bytes from %s", n, info.Size(), src)
 	}
 	if copyErr == nil {
 		copyErr = os.Chtimes(tmpName, info.ModTime(), info.ModTime())
@@ -649,9 +656,11 @@ func publishMoveFile(ctx context.Context, src, dst, expected string, donors []st
 	if copyErr != nil {
 		return false, copyErr
 	}
+	slog.DebugContext(ctx, "move copied sample", "src", src, "dst", dst,
+		"bytes", n, "elapsed", time.Since(start))
 	if err := os.Link(tmpName, dst); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return false, verifyMoveFile(dst, expected)
+			return false, checkPublished(ctx, info, dst, expected)
 		}
 		return false, err
 	}
@@ -663,6 +672,57 @@ func publishMoveFile(ctx context.Context, src, dst, expected string, donors []st
 		return true, err
 	}
 	return true, nil
+}
+
+// checkPublished reports whether dst already holds the bytes of src, the
+// locked source: nil if it does, an error wrapping os.ErrNotExist if dst is
+// absent, and any other error if it holds something else.
+//
+// The same inode proves it and a different size disproves it, so dst is read
+// only in the case between: a separate file of the same size, which is a retry
+// finding its own earlier copy or a collision with an unrelated sample.
+func checkPublished(ctx context.Context, src os.FileInfo, dst, expected string) error {
+	info, err := os.Lstat(dst)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !info.Mode().IsRegular():
+		return fmt.Errorf("not a regular file: %s", dst)
+	case os.SameFile(src, info):
+		return nil
+	case info.Size() != src.Size():
+		return fmt.Errorf("size %d, want %d: %s", info.Size(), src.Size(), dst)
+	}
+	return verifyMoveFile(ctx, dst, expected)
+}
+
+// moveCopyRound bounds one copy_file_range round, so a cancelled move stops
+// between rounds rather than after the whole file. It is a multiple of every
+// ZFS recordsize, which keeps each round eligible for block cloning.
+const moveCopyRound = 64 << 20
+
+// copyMoveFile copies src into dst. Both are *os.File, so io.CopyN hands each
+// round to copy_file_range(2) where the kernel has it. Within one ZFS pool
+// that clones block pointers instead of reading and rewriting the bytes —
+// moving a sample between pool datasets costs metadata, not a read and a write
+// of the file — and elsewhere the kernel copies without a trip through user
+// space. Other platforms fall back to an ordinary read/write copy.
+func copyMoveFile(ctx context.Context, dst, src *os.File) (int64, error) {
+	var copied int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return copied, err
+		}
+		n, err := io.CopyN(dst, src, moveCopyRound)
+		copied += n
+		if errors.Is(err, io.EOF) {
+			return copied, nil
+		}
+		if err != nil {
+			return copied, err
+		}
+	}
 }
 
 // DedupeResult reports what one sample's dedupe pass did.
@@ -866,7 +926,7 @@ func replaceWithLink(
 		return false, errors.New("dedupe file metadata changed or sizes differ")
 	}
 	if verify {
-		if err := verifyMoveFile(victim, sha); err != nil {
+		if err := verifyMoveFile(ctx, victim, sha); err != nil {
 			return false, fmt.Errorf("victim does not match catalog: %w", err)
 		}
 	}
@@ -931,35 +991,36 @@ func hashMoveReader(ctx context.Context, f *os.File) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// maxMoveDonors bounds how many candidate copies one move will try. A donor
-// that links but fails verification costs a hash of the whole file, so this is
-// the ceiling on wasted I/O when a sha's other locations are damaged. Hitting
-// it just means the copy fallback runs, which is what would have happened
-// anyway.
+// maxMoveDonors bounds how many candidate copies one move will try. Hitting it
+// just means the copy fallback runs, which is what would have happened anyway.
 const maxMoveDonors = 4
 
-// errDestinationPoisoned reports that dst holds bytes that failed verification
-// and could not be removed. The move must abort: leaving them would let a later
-// move take publishMoveFile's ErrExist path and adopt them as genuine.
+// errDestinationPoisoned reports that dst holds a link that failed its check
+// and could not be removed. The move must abort: leaving it would let a later
+// move take publishMoveFile's ErrExist path and adopt it as genuine.
 var errDestinationPoisoned = errors.New("hopper: destination holds unverifiable bytes")
 
-// publishMoveLink publishes dst as a hard link to donor, then verifies the bytes
-// that appear there and removes the link if they do not match.
+// publishMoveLink publishes dst as a hard link to donor, keeping it only if
+// what appears there is a regular file of the source's size.
 //
-// The hash is taken AFTER the link, never before. Hashing a donor path and then
-// linking that path leaves a window in which the donor is renamed away and some
-// other inode inherits its name — the link would then publish bytes nobody
-// checked. Hashing through the link instead hashes the exact inode this process
-// now holds a reference to, and no other writer can substitute it. That
-// ordering is the whole reason this is safe to do on a live tree.
+// A donor is another catalogued location of the same sha256, so it is trusted
+// as the source is. The size is what can be checked without reading it, and it
+// catches the realistic failure: a path whose file was replaced by another
+// version after it was catalogued. The check goes through the new link, never
+// the donor path, so a donor renamed away in the meantime cannot substitute an
+// inode nobody looked at.
 //
 // A donor that fails is simply not used: the caller still holds the source and
 // can copy. Only an unremovable bad link is fatal.
-func publishMoveLink(ctx context.Context, donor, dst, expected, dir string) (bool, error) {
+func publishMoveLink(ctx context.Context, donor, dst string, size int64, dir string) (bool, error) {
 	if err := os.Link(donor, dst); err != nil {
 		return false, err
 	}
-	if err := verifyMoveFile(dst, expected); err != nil {
+	info, err := os.Lstat(dst)
+	if err == nil && (!info.Mode().IsRegular() || info.Size() != size) {
+		err = fmt.Errorf("donor is not a regular file of %d bytes: %s", size, donor)
+	}
+	if err != nil {
 		if rmErr := os.Remove(dst); rmErr != nil {
 			slog.ErrorContext(ctx, "cannot remove unverifiable donor link",
 				"dst", dst, "donor", donor, "error", rmErr)
@@ -1078,17 +1139,16 @@ func copyMoveContext(ctx context.Context, dst io.Writer, src io.Reader) error {
 	}
 }
 
-func hashMoveFile(name string) (string, error) {
+// hashMoveFile hashes name in 1 MiB reads, stopping when ctx is cancelled. The
+// large reads matter on a busy pool: each one fetches several records at once,
+// where io.Copy's 32 KiB reads wait out the disk queue once per record.
+func hashMoveFile(ctx context.Context, name string) (string, error) {
 	f, err := os.Open(name)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close() //nolint:errcheck // read-only handle
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hashMoveReader(ctx, f)
 }
 
 // sameDedupeFile checks identity and observable in-place changes without
@@ -1098,7 +1158,7 @@ func sameDedupeFile(before, after os.FileInfo) bool {
 		os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
 }
 
-func checkMoveDestination(name, sha string, verify bool) (os.FileInfo, error) {
+func checkMoveDestination(ctx context.Context, name, sha string, verify bool) (os.FileInfo, error) {
 	info, err := os.Lstat(name)
 	if err != nil {
 		return nil, err
@@ -1107,15 +1167,15 @@ func checkMoveDestination(name, sha string, verify bool) (os.FileInfo, error) {
 		return nil, fmt.Errorf("not a regular file: %s", name)
 	}
 	if verify {
-		if err := verifyMoveFile(name, sha); err != nil {
+		if err := verifyMoveFile(ctx, name, sha); err != nil {
 			return nil, err
 		}
 	}
 	return info, nil
 }
 
-func verifyMoveFile(name, expected string) error {
-	got, err := hashMoveFile(name)
+func verifyMoveFile(ctx context.Context, name, expected string) error {
+	got, err := hashMoveFile(ctx, name)
 	if err != nil {
 		return err
 	}

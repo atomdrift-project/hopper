@@ -2987,7 +2987,7 @@ func (db *DB) LocationsForSHA(ctx context.Context, sha256 string) ([]*SampleLoca
 // pool — link candidates for a move whose destination is in that pool.
 //
 // Unordered on purpose. The caller wants any live copy on the destination's
-// dataset, not a particular one, and every candidate is verified after linking
+// dataset, not a particular one, and every candidate is checked after linking
 // and falls back to a copy if it fails (see publishMoveLink). Ordering the
 // matches would reintroduce the cost this exists to avoid: the empty file has
 // ~363k locations under incoming/ alone, so "sort them and take four" is a sort
