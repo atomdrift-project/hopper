@@ -641,6 +641,46 @@ func TestTriageSighted(t *testing.T) {
 	}
 }
 
+func TestTriageConfusshion(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	names := world(ctx, t, st,
+		base("older", "unknown"),
+		base("newer", "bad"),
+		base("tiny", "unknown"),
+		base("at the floor", "unknown"),
+		base("reviewed", "unknown"),
+		base("went missing", "unknown"),
+		base("missing again", "unknown"),
+		with(base("ruled", "good"), func(f *fixture) { f.labelSource = "cyclotron:bad" }),
+		base("another feed", "unknown"),
+	)
+	if _, err := st.pool.Exec(ctx, `UPDATE locations SET feed = 'confusshion' WHERE path <> 'pool/another feed'`); err != nil {
+		t.Fatal(err)
+	}
+	for name, size := range map[string]int{"tiny": 31, "at the floor": 32} {
+		if _, err := st.pool.Exec(ctx, `UPDATE samples SET size_bytes = $2 WHERE sha256 = $1`, digestOf(name), size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := st.FileFacets(ctx, 0, 100); err != nil {
+		t.Fatal(err)
+	}
+	report(ctx, t, st, "reviewed", "bad", 200*hour)
+	report(ctx, t, st, "went missing", "missing", 100*hour)
+	report(ctx, t, st, "missing again", "missing", hour)
+
+	want := []string{"went missing", "at the floor", "newer", "older"}
+	if got := queued(ctx, t, st, "confusshion", names...); !slices.Equal(got, want) {
+		t.Errorf("confusshion handed out %q, want %q", got, want)
+	}
+	report(ctx, t, st, "newer", "confusshion", 0)
+	want = []string{"went missing", "at the floor", "older"}
+	if got := queued(ctx, t, st, "confusshion", names...); !slices.Equal(got, want) {
+		t.Errorf("after a review, confusshion handed out %q, want %q", got, want)
+	}
+}
+
 // The sighted-pinned wait measures the files the queue would hand out, from
 // when both the claim and the bytes were here, and nothing else.
 func TestSightedPinnedWait(t *testing.T) {
@@ -886,9 +926,10 @@ func TestTriageCandidatesAndDepth(t *testing.T) {
 	if _, err := st.Triage(ctx, "no-such-queue", 1, nil); err == nil {
 		t.Error("an unknown queue was accepted")
 	}
-	// The legacy registry's 24 queues, less bad-shared and stranded (PLAN.md).
-	if n := len(TriageQueueNames()); n != 22 {
-		t.Errorf("%d queues, want 22", n)
+	// The legacy registry's 24 queues, less bad-shared and stranded (PLAN.md),
+	// plus confusshion.
+	if n := len(TriageQueueNames()); n != 23 {
+		t.Errorf("%d queues, want 23", n)
 	}
 }
 

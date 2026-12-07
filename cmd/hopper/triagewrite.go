@@ -82,7 +82,7 @@ func (s *apiServer) handleReport(w http.ResponseWriter, r *http.Request) {
 		v1Error(w, http.StatusBadRequest, "type_is_required", "Type is required.")
 		return
 	}
-	if _, known := hopper.TriageQueues[reportType]; !known && reportType != hopper.ReportTypeMissing {
+	if _, known := hopper.TriageQueues[reportType]; !known && !triageKnown(reportType) && reportType != hopper.ReportTypeMissing {
 		slog.WarnContext(r.Context(), "report type is not a registered queue or a known marker",
 			"type", reportType, "sha256", sha, "remote", r.RemoteAddr)
 	}

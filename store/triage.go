@@ -61,6 +61,7 @@ const (
 	reviewWindow             = 3 * day  // review-72h: files created this recently; review-30d the rest
 	reviewFreshness          = 30 * day // review-30d: files created this recently
 	gauntletWindow           = 3 * day  // gauntlet-72h: observations this recent; gauntlet the rest
+	confusshionMinBytes      = 32       // confusshion: smaller files hold nothing to review
 )
 
 // gauntletQueues are the queues Store.gauntlet reads, each true when it holds
@@ -323,6 +324,26 @@ var triageQueues = map[string]triageQueue{
 	"review":         review,
 	"sighted":        sighted,
 	"sighted-pinned": sightedPinned,
+	"confusshion":    confusshion,
+}
+
+// confusshion: files confuSSHion delivered that nobody has reviewed, newest
+// first. Reviewed means a report from any queue or a cyclotron ruling; a
+// missing-file report only parks the file for 72 hours. No time window: the
+// facet bounds the walk, and a file waits until someone judges it.
+func confusshion(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
+	return st.sampleIDs(ctx, `SELECT s.id
+		FROM facets k
+		JOIN sample_facets x ON x.facet_id = k.id
+		JOIN samples s ON s.id = x.sample_id
+		JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = 1
+		LEFT JOIN scans sc ON sc.sample_id = s.id
+		WHERE k.name = $4 AND s.size_bytes >= $5 AND `+triageShared+` AND `+triageServable+` AND `+triageSettled+`
+		  AND NOT starts_with(coalesce(s.label_source, ''), 'cyclotron:')
+		  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
+		                  AND (r.report_type <> 'missing' OR r.created_at > now() - interval '72 hours'))
+		ORDER BY x.sample_id DESC LIMIT $3`,
+		queue, excluded, n, sourceFacet+"confusshion", confusshionMinBytes)
 }
 
 // fpTrait: every file in the batch fires the same trait, the one on the most
