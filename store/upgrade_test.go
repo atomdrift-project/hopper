@@ -123,7 +123,7 @@ func TestUpgrade(t *testing.T) {
 }
 
 // Upgrade gives samples made before 2026-11-28 the label and route indexes
-// and the insert-driven vacuum setting, exactly as schema.sql spells them,
+// and the vacuum settings, exactly as schema.sql spells them,
 // rebuilds an index a failed concurrent build left invalid, and leaves a
 // valid one alone.
 func TestUpgradeSamplesIndexes(t *testing.T) {
@@ -155,6 +155,7 @@ func TestUpgradeSamplesIndexes(t *testing.T) {
 	}
 	if _, err := st.pool.Exec(ctx, `DROP INDEX samples_label; DROP INDEX samples_labeled_route;
 		ALTER TABLE samples RESET (autovacuum_vacuum_insert_scale_factor);
+		ALTER TABLE samples SET (autovacuum_vacuum_scale_factor = 0.2);
 		ALTER TABLE contents RESET (autovacuum_vacuum_insert_scale_factor);
 		ALTER TABLE locations RESET (autovacuum_vacuum_insert_scale_factor)`); err != nil {
 		t.Fatal(err)

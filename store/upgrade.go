@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -81,15 +82,29 @@ func (st *Store) Upgrade(ctx context.Context) error {
 			return fmt.Errorf("store: upgrade: %s: %w", step.name, err)
 		}
 	}
-	// 2026-11-28: insert-driven vacuum at 1% for the tables that are mostly
-	// appended to (schema.sql, samples). Storage parameters are not
-	// replicated; a logical replica is set by hand or made from schema.sql.
-	for _, table := range []string{"samples", "contents", "locations"} {
-		if err := st.insertVacuum(ctx, table); err != nil {
-			return fmt.Errorf("store: upgrade: %s: %w", table, err)
+	// Autovacuum tuning, as schema.sql spells it: 2026-11-28, insert-driven
+	// vacuum at 1% for the tables that are mostly appended to; 2026-12-10,
+	// update-driven vacuum at 1% for samples, whose rewritten rows clear the
+	// visibility map its index-only scans rely on. Storage parameters are not
+	// replicated; scripts/replica/replica-heal.sh copies the publisher's.
+	for _, t := range vacuumTuning {
+		if err := st.storageParams(ctx, t.table, t.params); err != nil {
+			return fmt.Errorf("store: upgrade: %s: %w", t.table, err)
 		}
 	}
 	return nil
+}
+
+// vacuumTuning is each tuned table's storage parameters, in schema.sql's
+// order. Order matters beyond tidiness: replica-heal.sh compares a table's
+// parameters with the publisher's as one string.
+var vacuumTuning = []struct {
+	table  string
+	params []string
+}{
+	{"samples", []string{"autovacuum_vacuum_insert_scale_factor=0.01", "autovacuum_vacuum_scale_factor=0.01"}},
+	{"contents", []string{"autovacuum_vacuum_insert_scale_factor=0.01"}},
+	{"locations", []string{"autovacuum_vacuum_insert_scale_factor=0.01"}},
 }
 
 // concurrentIndex builds an index with ddl, a CREATE INDEX CONCURRENTLY, unless
@@ -120,23 +135,23 @@ func (st *Store) concurrentIndex(ctx context.Context, name, ddl string) error {
 	return nil
 }
 
-// insertVacuum sets table's autovacuum_vacuum_insert_scale_factor to
-// schema.sql's 0.01 where it is not already. ALTER TABLE SET takes a lock
-// that blocks neither reads nor writes.
-func (st *Store) insertVacuum(ctx context.Context, table string) error {
-	const opt = "autovacuum_vacuum_insert_scale_factor=0.01"
+// storageParams sets table's storage parameters to params where any is
+// missing. One ALTER sets them all, which leaves them in params' order
+// whatever the table carried before. ALTER TABLE SET takes a lock that blocks
+// neither reads nor writes.
+func (st *Store) storageParams(ctx context.Context, table string, params []string) error {
 	var set bool
-	if err := st.pool.QueryRow(ctx, `SELECT coalesce($2 = ANY (reloptions), false) FROM pg_class
-		WHERE oid = to_regclass($1)`, table, opt).Scan(&set); err != nil {
+	if err := st.pool.QueryRow(ctx, `SELECT coalesce($2::text[] <@ reloptions, false) FROM pg_class
+		WHERE oid = to_regclass($1)`, table, params).Scan(&set); err != nil {
 		return err
 	}
 	if set {
 		return nil
 	}
-	if _, err := st.pool.Exec(ctx, `ALTER TABLE `+pgx.Identifier{table}.Sanitize()+` SET (`+opt+`)`); err != nil {
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE `+pgx.Identifier{table}.Sanitize()+` SET (`+strings.Join(params, ", ")+`)`); err != nil {
 		return err
 	}
-	slog.InfoContext(ctx, "store: upgrade: set", "table", table, "option", opt)
+	slog.InfoContext(ctx, "store: upgrade: set", "table", table, "params", params)
 	return nil
 }
 

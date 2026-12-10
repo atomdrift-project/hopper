@@ -51,8 +51,12 @@ CREATE TABLE samples (
 -- 2026-11 sizes): index-only scans of samples rely on its visibility map, and
 -- a logical replica's copy, filled by tablesync and then only appended to,
 -- would otherwise go weeks without one, longer when a restart zeroes the
--- counter.
-) WITH (autovacuum_vacuum_insert_scale_factor = 0.01);
+-- counter. And every ~1% of dead rows: labels, routes and cited are rewritten
+-- in place, nearly all of them as non-HOT updates (indexed columns), each
+-- clearing its page's all-visible bit. At the default 20% (~67M dead) the
+-- replica sat at 71% all-visible with 31.6M dead (2026-12-10), so an
+-- index-only count fetched the heap for 40% of even its oldest rows.
+) WITH (autovacuum_vacuum_insert_scale_factor = 0.01, autovacuum_vacuum_scale_factor = 0.01);
 -- The files of one label in id order, under any label. A feed filtered by
 -- label (prism, FeedQuery.Label) merges it with scans' key instead of reading
 -- every sample between two scanned ones: measured 2026-11-28 on galadriel, a
