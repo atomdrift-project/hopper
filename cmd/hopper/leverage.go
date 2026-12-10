@@ -71,15 +71,10 @@ func leverageRows(in leverageRequest) ([]store.LeverageRow, error) {
 //
 //	POST /v1/intake/leverage  leverageRequest → {"rows", "matched"}
 //
-// Posting again is harmless, so a producer can retry until it hears back. The
-// legacy schema has no leverage queue.
+// Posting again is harmless, so a producer can retry until it hears back.
 func (s *apiServer) handleLeverage(w http.ResponseWriter, r *http.Request) {
 	if s.results == nil {
-		if s.db == nil {
-			writeRetryable(w, retryAfterStarting, "starting", "Starting.")
-			return
-		}
-		v1Error(w, http.StatusNotImplemented, "unsupported", "The legacy schema has no leverage queue.")
+		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
 	var in leverageRequest
