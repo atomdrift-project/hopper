@@ -51,21 +51,21 @@ const (
 // Stamp says which scan produced a verdict. It is the only part of a result
 // that differs between two scans of the same bytes under the same rules.
 type Stamp struct {
-	At      time.Time `json:"at"`
-	Engine  string    `json:"engine"`
-	Ruleset string    `json:"ruleset"`
+	At         time.Time `json:"at"`
+	Cutoff     *uint16   `json:"cutoff"`
+	DefaultFPR *uint16   `json:"default_fpr"` // accepted for wire compatibility with older v8 uploads
+	MaxFPR     *uint16   `json:"max_fpr"`     // accepted for wire compatibility; ceiling is fixed at 32767
+	Engine     string    `json:"engine"`
+	Ruleset    string    `json:"ruleset"`
 	// RulesetAt is when the ruleset's traits were committed (RFC 3339), and
 	// Feed the rule feed they came from, when the scanner's install says.
 	// Kept as sent: a value hopper cannot read is ignored, never a reason to
 	// refuse the result.
-	RulesetAt  string  `json:"ruleset_at"`
-	Feed       string  `json:"feed"`
-	Worker     string  `json:"worker"`
-	Level      int     `json:"level"`
-	Cutoff     *uint16 `json:"cutoff"`
-	DefaultFPR *uint16 `json:"default_fpr"` // accepted for wire compatibility with older v8 uploads
-	MaxFPR     *uint16 `json:"max_fpr"`     // accepted for wire compatibility; ceiling is fixed at 32767
-	MS         int64   `json:"ms"`
+	RulesetAt string `json:"ruleset_at"`
+	Feed      string `json:"feed"`
+	Worker    string `json:"worker"`
+	Level     int    `json:"level"`
+	MS        int64  `json:"ms"`
 }
 
 // PolicyCutoff returns the bundle's recommended hostile cutoff, preferring
@@ -92,9 +92,6 @@ type Ref struct {
 
 // File is everything one result says about one file.
 type File struct {
-	// Verdict is atomscan's verdict object. Nil means the file is only named,
-	// as a member or a reference target, and was not judged by this scan.
-	Verdict json.RawMessage
 	// Jurors holds one object per juror that ran, keyed by juror name.
 	Jurors map[string]json.RawMessage
 	// Scanners holds one object per third-party scanner that ran, keyed by
@@ -104,7 +101,10 @@ type File struct {
 	// --hopper, a worker without clamd) cannot erase what it found.
 	Scanners map[string]json.RawMessage
 	Type     string
-	SHA256   []byte
+	// Verdict is atomscan's verdict object. Nil means the file is only named,
+	// as a member or a reference target, and was not judged by this scan.
+	Verdict json.RawMessage
+	SHA256  []byte
 	// Report is the sha256 of this file's report, and ReportLine the report
 	// itself as it was uploaded; both nil if it has none.
 	Report     []byte

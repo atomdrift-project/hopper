@@ -94,7 +94,7 @@ commands:
   mv                 relabel SHA-256s (-target=good|bad|sighted|inconclusive|dual-use|pending|review)
   migrate-purgatory  move the legacy pool to inconclusive (dry-run; --apply; run on the corpus host)
   demote-sighted     move uncorroborated feed-claimed samples from bad/ to sighted/ (dry-run; -apply)
-  cascade-backfill   propagate good/bad archive labels to their members (dry-run)
+  cascade-backfill   pass good/bad archive labels to the files inside (dry-run)
   stats              show sample counts
 `
 
@@ -4612,7 +4612,9 @@ func cmdRescan(ctx context.Context) error {
 	types := f.String("types", "", "with --pre-ident: comma-separated file_type filter, e.g. pe,macho,elf (empty = every type)")
 	goModules := f.Bool("go-modules", false,
 		"queue Go-named files still typed zip, scanned before go_module was recognized, as operator rescans in the verdict store")
-	limit := f.Int("limit", 1000, "with --go-modules: queue at most this many files, newest first")
+	goodWithHostile := f.Bool("good-with-hostile", false,
+		"queue good archives holding a hostile file, last scanned before --before (required), as operator rescans in the verdict store")
+	limit := f.Int("limit", 1000, "with --go-modules, --type or --good-with-hostile: queue at most this many files, newest first")
 	before := f.String("before", store.GoModuleRollout.Format(time.DateOnly),
 		"with --go-modules: queue only files last scanned before this, RFC3339 or YYYY-MM-DD "+
 			"(default: when the fleet came to recognize go_module); keep it fixed across runs")
@@ -4620,9 +4622,34 @@ func cmdRescan(ctx context.Context) error {
 		"queue labeled top-level files of this file_type last scanned before --before (required), "+
 			"as operator rescans in the verdict store, so training reads their current traits")
 	label := f.String("label", "", "with --go-modules or --type: only files with this label, e.g. bad (default: any)")
-	storeSchema := f.String("store", "verdict", "with --go-modules or --type: schema holding the verdict tables")
-	dryRun := f.Bool("dry-run", false, "with --pre-ident, --go-modules or --type: count matching rows without queueing them")
+	storeSchema := f.String("store", "verdict", "with --go-modules, --type or --good-with-hostile: schema holding the verdict tables")
+	dryRun := f.Bool("dry-run", false, "with --pre-ident, --go-modules, --type or --good-with-hostile: count matching rows without queueing them")
 	parseFlags(f, os.Args[2:])
+
+	if *goodWithHostile {
+		if *goModules || *staleType != "" || *label != "" {
+			return errors.New("rescan: --good-with-hostile takes none of --go-modules, --type or --label")
+		}
+		if !flagWasSet(f, "before") {
+			return errors.New("rescan: --good-with-hostile needs an explicit --before, kept fixed across runs")
+		}
+		cutoff, err := rescanCutoff(*before, *limit, *dryRun)
+		if err != nil {
+			return err
+		}
+		st, pool, err := openExistingStore(ctx, databaseDSN(*dsn), *storeSchema)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		n, err := st.QueueGoodWithHostile(ctx, cutoff, *limit, *dryRun)
+		if err != nil {
+			return err
+		}
+		slog.Log(ctx, levelNotice, "good-with-hostile rescan",
+			"archives", n, "dry_run", *dryRun, "before", cutoff.Format(time.RFC3339))
+		return nil
+	}
 
 	if *staleType != "" {
 		if *goModules {
@@ -4692,7 +4719,8 @@ func cmdRescan(ctx context.Context) error {
 
 	shas := f.Args()
 	if len(shas) == 0 {
-		return errors.New("rescan: pass --missing-members, --missing-litmus, --pre-ident, --go-modules, or one or more SHA-256 arguments")
+		return errors.New("rescan: pass --missing-members, --missing-litmus, --pre-ident, " +
+			"--go-modules, --type, --good-with-hostile, or one or more SHA-256 arguments")
 	}
 	norm := make([]string, len(shas))
 	for i, s := range shas {
@@ -4929,48 +4957,43 @@ func cmdBackfillEcosystems(ctx context.Context) error {
 	return nil
 }
 
-// cmdCascadeBackfill propagates existing good/bad archive labels onto their
-// members for archives labeled before CascadeLabel existed: bad archives demote
-// their suspicious (score >= 30) unknown members, good archives promote their
-// unknown members. Dry-run by default — it reports the member counts that would
-// change; re-run with --apply to write. Idempotent and safe to re-run.
+// cmdCascadeBackfill passes the good and bad labels archives already carry to
+// the files inside them, for archives labeled before their contents were (see
+// store.Cascade). Dry-run by default; re-run with --apply to write. Idempotent.
 func cmdCascadeBackfill(ctx context.Context) error {
 	f := flag.NewFlagSet("cascade-backfill", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	apply := f.Bool("apply", false, "actually relabel members (default is dry-run)")
+	dsn := f.String("db", "", "database connection string (default: $DATABASE_URL)")
+	storeSchema := f.String("store", "verdict", "schema holding the verdict tables")
+	apply := f.Bool("apply", false, "actually relabel files (default is dry-run)")
+	since := f.String("since", "", "only archives scanned or relabelled since: a date (UTC), or a duration ago such as 2h")
 	parseFlags(f, os.Args[2:])
 
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	pending, err := db.CascadeBackfillPending(ctx)
-	if err != nil {
-		return err
-	}
-	if !pending {
-		slog.Info("cascade backfill: nothing to do")
-		writeStdoutf("no good/bad archive has unknown members; nothing to cascade\n")
-		return nil
+	var from time.Time // zero: every archive
+	if *since != "" {
+		if ago, err := time.ParseDuration(*since); err == nil {
+			from = time.Now().UTC().Add(-ago)
+		} else if from, err = time.Parse(time.DateOnly, *since); err != nil {
+			return fmt.Errorf("cascade-backfill: -since %q is neither a date nor a duration", *since)
+		}
 	}
 
-	slog.Info("cascade backfill starting", "apply", *apply)
-	st, err := db.CascadeBackfill(ctx, !*apply)
+	st, pool, err := openExistingStore(ctx, databaseDSN(*dsn), *storeSchema)
 	if err != nil {
 		return err
 	}
+	defer pool.Close()
+
+	archives, got, err := st.CascadeAll(ctx, from, !*apply)
+	if err != nil {
+		return err
+	}
+	slog.Info("cascade backfill complete", "since", from, "archives", archives,
+		"good", got.Good, "bad", got.Bad, "unknown", got.Unknown, "apply", *apply)
 	if !*apply {
-		writeStdoutf("would demote %d member(s) across %d bad archive(s) and promote %d across %d good archive(s); re-run with --apply to write\n",
-			st.MembersDemoted, st.BadArchives, st.MembersPromoted, st.GoodArchives)
-		writeStdoutf("note: dry-run sums each archive independently; a member shared by a bad and a good\n")
-		writeStdoutf("      archive is counted in both, but --apply resolves it bad (bad-first)\n")
-		return nil
+		writeStdoutf("would relabel %d file(s) across %d archive(s): %d to good, %d to bad, %d back to unknown\n",
+			got.Total(), archives, got.Good, got.Bad, got.Unknown)
+		writeStdoutf("a file in several archives is counted under each; re-run with --apply to write\n")
 	}
-	slog.Info("cascade backfill complete",
-		"bad_archives", st.BadArchives, "members_demoted", st.MembersDemoted,
-		"good_archives", st.GoodArchives, "members_promoted", st.MembersPromoted)
 	return nil
 }
 

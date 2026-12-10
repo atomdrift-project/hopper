@@ -142,7 +142,7 @@ func TestUpgradeBuildsDefaultFPRIndexOverExistingVerdicts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(ctx) //nolint:errcheck // read-only EXPLAIN, never committed
 	if _, err = tx.Exec(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
 		t.Fatal(err)
 	}

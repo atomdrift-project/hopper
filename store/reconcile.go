@@ -231,6 +231,7 @@ func (st *Store) relabelFromPools(ctx context.Context, started time.Time, limit 
 			" this likely means an incomplete walk or a missing mount", relabelled, limit, maxChangePercent)
 	}
 	st.notify(ctx, "label", rl.serving())
+	st.cascade(ctx, rl.ids...)
 	return changed, nil
 }
 

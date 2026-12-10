@@ -186,6 +186,9 @@ func (st *Store) PrepareMove(ctx context.Context, sha256 []byte, oldRel, newRel 
 	if prepared && served {
 		st.notify(ctx, "label", []int64{id})
 	}
+	if prepared && relabel != nil {
+		st.cascade(ctx, id)
+	}
 	return prepared, nil
 }
 
@@ -217,6 +220,9 @@ func (st *Store) SetLabel(ctx context.Context, sha256 []byte, to Relabel) (bool,
 	}
 	if served {
 		st.notify(ctx, "label", []int64{id})
+	}
+	if known {
+		st.cascade(ctx, id)
 	}
 	return known, nil
 }

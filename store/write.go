@@ -170,6 +170,11 @@ func (st *Store) write(ctx context.Context, files []scanresult.File) (Stats, err
 	if !w.stats.Late {
 		// The feed lists scanned files, and filters them by their facets.
 		st.refile(ctx, w.ids[:1])
+		// Contents listed under an archive already labelled take its label.
+		// Few are, and asking that of an unlabelled one costs a walk.
+		if len(w.files[0].Children) > 0 && w.labelled {
+			st.cascade(ctx, w.ids[0])
+		}
 	}
 	if w.moved {
 		w.policyChanges = append(w.policyChanges, w.ids[0])
@@ -180,29 +185,32 @@ func (st *Store) write(ctx context.Context, files []scanresult.File) (Stats, err
 
 // writer carries one Write through its statements.
 type writer struct {
-	tx      pgx.Tx
-	enc     *zstd.Encoder
-	rose    map[int64]string // sample id to the class it rose to
-	files   []scanresult.File
-	ids     []int64   // sample id of files[i]
-	own     []bool    // files[i] holds an opinion only a scan of the file itself gives
-	stored  [][]int16 // the jurors files[i] has rows for, as samples read them
-	scanned []bool    // files[i] has been scanned on its own: it has a scans row
-	settled []bool    // member files[i] holds an opinion formed by this scan's time or later
-	thinner []bool    // member files[i]'s line would replace a richer opinion with a looser one
-	same    []bool    // files[i]'s line is the stored opinion, and would write nothing (sameAs)
-	stale   []int     // files whose type or size the scan sets, as first read; lock sets them
 	// reclaim is set when the scanned artifact's own opinion replaces a newer
 	// one that came from an archive's line and would have been held back had
 	// the two arrived in order (heldBack): its rows are written as formed at
 	// that newer time, so the line, seen again, is settled.
 	reclaim time.Time
+	tx      pgx.Tx
+	enc     *zstd.Encoder
+	rose    map[int64]string // sample id to the class it rose to
+	files   []scanresult.File
+	ids     []int64      // sample id of files[i]
+	own     []bool       // files[i] holds an opinion only a scan of the file itself gives
+	stored  [][]int16    // the jurors files[i] has rows for, as samples read them
+	scanned []bool       // files[i] has been scanned on its own: it has a scans row
+	settled []bool       // member files[i] holds an opinion formed by this scan's time or later
+	thinner []bool       // member files[i]'s line would replace a richer opinion with a looser one
+	same    []bool       // files[i]'s line is the stored opinion, and would write nothing (sameAs)
+	stale   []int        // files whose type or size the scan sets, as first read; lock sets them
 	outcome []conclusion // what this scan concluded about files[i]
-	stats   Stats
+	// policyChanges are changes that can affect even a member's independent lookup.
+	policyChanges []int64
+	stats         Stats
 	// moved is set when the artifact's atomscan verdict replaced one of
 	// another class or level.
-	moved         bool
-	policyChanges []int64 // changes that can affect even a member's independent lookup
+	moved bool
+	// labelled is set when the scanned artifact is labelled good or bad.
+	labelled bool
 }
 
 // conclusion is the outcome of a verdict, its class, and its error text when
@@ -223,8 +231,9 @@ func (w *writer) late(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("artifact lock: %w", err)
 	}
 	var late bool
-	err := w.tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM scans WHERE sample_id = $1 AND scanned_at > $2)`,
-		w.ids[0], w.files[0].Scan.At).Scan(&late)
+	err := w.tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM scans WHERE sample_id = $1 AND scanned_at > $2),
+		EXISTS (SELECT 1 FROM samples WHERE id = $1 AND label IN ('good', 'bad'))`,
+		w.ids[0], w.files[0].Scan.At).Scan(&late, &w.labelled)
 	if err != nil {
 		return false, fmt.Errorf("artifact lock: %w", err)
 	}
@@ -460,12 +469,19 @@ var classRank = map[string]int{"benign": 1, "suspicious": 2, "hostile": 3}
 // verdict replaces it at any level, as a newer opinion should, and a tighter
 // one replaces it however thin, so newer rules still convict.
 //
+// An older verdict with no level and no reason is not held: it predates the
+// levels the newer one is compared by, and kept, no scan of its archive could
+// ever correct it.
+//
 // The writer asks it both ways, so arrival order does not decide: a member's
 // line that is held back against the stored opinion is not written
 // (writer.thinner), and the scanned artifact's own opinion replaces a newer
 // one from an archive's line that would have been held back against it
 // (writer.reclaim).
 func heldBack(older, newer opinionFacts) bool {
+	if older.firesAt == nil && !older.reason {
+		return false
+	}
 	if (!older.reason || newer.reason) && (!older.top || newer.top) {
 		return false // says as much
 	}
@@ -735,10 +751,10 @@ func (w *writer) fileRows(i int, r *verdictRows) error {
 		level = 0
 	}
 	extra, err := json.Marshal(struct {
+		Cutoff *uint16 `json:"cutoff,omitempty"`
 		Engine string  `json:"eng,omitempty"`
 		Level  int     `json:"level,omitempty"`
-		Cutoff *uint16 `json:"cutoff,omitempty"`
-	}{f.Scan.Engine, level, f.Scan.PolicyCutoff()})
+	}{f.Scan.PolicyCutoff(), f.Scan.Engine, level})
 	if err != nil {
 		return err
 	}

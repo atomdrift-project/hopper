@@ -374,6 +374,7 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 		return Ingested{}, fmt.Errorf("store: ingest: %w", err)
 	}
 	st.notify(ctx, "label", rl.serving())
+	st.cascade(ctx, rl.ids...)
 	st.refile(ctx, refiling)
 	if err := st.cite(ctx, named); err != nil {
 		return got, fmt.Errorf("store: ingest: %w", err)

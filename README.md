@@ -230,6 +230,7 @@ members) that were ingested as samples. Dry-run by default.
 # --dry-run counts the backlog).
 ./hopper rescan --db "$DATABASE_URL" --go-modules --dry-run
 ./hopper rescan --db "$DATABASE_URL" --go-modules --limit 1000
+./hopper rescan --db "$DATABASE_URL" --good-with-hostile --before 2026-12-11 --dry-run
 ./hopper import --from old.db --db "$DATABASE_URL"
 
 # Relabel by SHA-256. The master moves the bytes into the corrected pool

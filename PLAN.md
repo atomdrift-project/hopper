@@ -962,9 +962,19 @@ records in whichever is set.
   paths for file serving to recover from; a move here retires its source
   only after the destination is recorded in the same catalog. Revisit when
   file serving is ported.
-- **Rule 8 is not service behaviour.** Legacy cascades labels to members
-  only in the `cascade-backfill` CLI, never in the service, so the cascade
-  is a migration-time step, not part of this port.
+- **Labels pass to contents** (`store/cascade.go`), as a service behaviour,
+  which legacy never had. A good archive makes its unknown and sighted
+  contents good, but not those its scan holds hostile, nor anything inside them.
+  A bad one marks at most three files:
+  those its scan rates hostile, and those the archive's report cites that look
+  like the attacker's own (a hidden payload, or a hostile or sole-source
+  finding of their own, and no claimed product name or signer). The files the
+  findings rest on most go first. A file with a platform vendor's verified
+  signature is never marked. `store/cascade_corpus_test.go` checks this
+  against the cases in `../hostile-corpus/hopper/`.
+  The label source names the archive (`cascade:<sha256>`), so
+  relabelling the archive takes it back. `cascade-backfill` catches up
+  archives labelled before.
 
 `TestMove`, `TestQueueSiblings`, `TestRulingFromStore` (a ruling moves a real
 file and records it).
