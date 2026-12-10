@@ -928,8 +928,8 @@ func TestTriageCandidatesAndDepth(t *testing.T) {
 	}
 	// The legacy registry's 24 queues, less bad-shared and stranded (PLAN.md),
 	// plus confusshion.
-	if n := len(TriageQueueNames()); n != 23 {
-		t.Errorf("%d queues, want 23", n)
+	if n := len(TriageQueueNames()); n != 24 {
+		t.Errorf("%d queues, want 24", n)
 	}
 }
 

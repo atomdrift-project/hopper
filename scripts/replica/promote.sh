@@ -209,6 +209,20 @@ PGDATA=$(admin -tAc 'SHOW data_directory' 2>/dev/null | tr -d '[:space:]') \
     "$SCRIPT_DIR/zfs-tune.sh" revert \
     || log "warning: could not revert ZFS tuning — do it by hand: zfs set sync=standard <pgdata dataset>"
 
+# Check whether any primary-only indexes skipped on the replica are absent so
+# the operator knows to rebuild them (store.Upgrade handles queue_newest and
+# scans_describable automatically on hopper start; others come from schema.sql).
+missing_primary_idxs=''
+for idx in ${REPLICA_SKIP_INDEXES:-}; do
+    have=$(admin -d "$LOCAL_DB" -tAc \
+        "SELECT 1 FROM pg_indexes WHERE schemaname = '$REPLICA_SCHEMA' AND indexname = '$idx'" \
+        2>/dev/null | tr -d '[:space:]')
+    if [ "$have" != "1" ]; then
+        missing_primary_idxs="$missing_primary_idxs $idx"
+    fi
+done
+missing_primary_idxs="${missing_primary_idxs# }"
+
 # --- 7. Manual steps left ------------------------------------------------
 cat <<EOF
 
@@ -239,6 +253,17 @@ What's left (manual):
 
   5. Optional: set up reverse replication so the old primary becomes the
      warm replica going forward (publish from here, subscribe there).
+EOF
+if [ -n "$missing_primary_idxs" ]; then
+    cat <<EOF
+
+  6. Rebuild primary-only indexes that were slimmed on the replica:
+       missing: $missing_primary_idxs
+     (hopper recreates queue_newest and scans_describable on startup; create
+     any remaining ones CONCURRENTLY from store/schema.sql.)
+EOF
+fi
+cat <<EOF
 
 If anything looks wrong, the old primary is still intact and unchanged —
 flip /etc/hosts back and you're rolled back.

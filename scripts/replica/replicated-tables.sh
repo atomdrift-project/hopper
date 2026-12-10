@@ -32,6 +32,28 @@ esac
 # describes those files by scanning them again.
 UNREPLICATED_TABLES='llm_inputs'
 
+# Non-PK, non-unique secondary indexes that only the primary's write/queue
+# paths read. setup.sh skips creating them on a replica and drops them if
+# present (saving disk, RAM, and apply-side B-tree maintenance). Unique and
+# constraint-backing indexes are never skipped even if listed here.
+#   queue_next, queue_newest: worker dequeue queues (store/queue.go)
+#   scans_describable:        LLM describer sweep queue (store/describe.go)
+#   sighting_acquisitions_due, sighting_acquisitions_unfinished:
+#                             acquisition scheduler (primary-only)
+#   refs_referrers:           49 GB reverse-ref index; 0 scans on replica
+# Set REPLICA_SKIP_INDEXES='' to keep every publisher index on the replica.
+# shellcheck disable=SC2034
+REPLICA_SKIP_INDEXES="${REPLICA_SKIP_INDEXES-queue_next queue_newest scans_describable sighting_acquisitions_due sighting_acquisitions_unfinished refs_referrers}"
+
+# replica_index_skipped INDEX_NAME returns 0 when INDEX_NAME is listed in
+# REPLICA_SKIP_INDEXES.
+replica_index_skipped() {
+    case " $REPLICA_SKIP_INDEXES " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # replicated_tables_sql prints a query for the replicated set in whichever
 # catalog runs it — the publisher's when reconciling its publication, the
 # replica's own on promotion — as sorted, schema-qualified, quoted names.

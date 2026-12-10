@@ -340,6 +340,9 @@ var triageQueues = map[string]triageQueue{
 	"sighted":        sighted,
 	"sighted-pinned": sightedPinned,
 	"confusshion":    confusshion,
+	// leverage: collimator's ranking of the good files that most decide the
+	// model's default false-positive budget (store/leverage.go).
+	"leverage": leverage,
 }
 
 // confusshion: files confuSSHion delivered that nobody has reviewed, newest

@@ -10,8 +10,9 @@
 # UNREPLICATED_TABLES (replicated-tables.sh). A replica without that schema gets it from
 # store/schema.sql, the same DDL hopper runs on an empty database, owned by
 # LOCAL_USER; its secondary indexes are dropped for the initial copy and rebuilt
-# after it (bulkload.sh), so the replica ends with every index schema.sql
-# defines.
+# after it (bulkload.sh), and subsequent runs reconcile non-PK secondary indexes
+# against the publisher CONCURRENTLY while slimming REPLICA_SKIP_INDEXES
+# (indexes.sh).
 #
 # Assumes:
 #   * Local postgres is running (pg_isready ok) but otherwise unconfigured.
@@ -23,7 +24,8 @@
 #
 # Overridable via env: REMOTE_HOST, REMOTE_USER, REMOTE_DB, LOCAL_DB,
 # LOCAL_USER, PUBLICATION, SUBSCRIPTION, COPY_DATA, PGPASSFILE, SCHEMA_SQL,
-# REPLICA_SCHEMA, ZFS_TUNE, REPLICA_TUNE, REPLICA_MAX_PARALLEL_PER_GATHER.
+# REPLICA_SCHEMA, REPLICA_SKIP_INDEXES, SYNC_INDEXES, ZFS_TUNE, REPLICA_TUNE,
+# REPLICA_MAX_PARALLEL_PER_GATHER.
 
 set -eu
 
@@ -259,6 +261,14 @@ maint_on
 # indexed tables). Sourced here so admin()/pg_sh()/log()/HEAL_DIR are defined.
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/bulkload.sh"
+# Secondary-index parity and replica slimming (pulls new/changed publisher
+# indexes CONCURRENTLY and drops REPLICA_SKIP_INDEXES).
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/indexes.sh"
+case "$SYNC_INDEXES" in
+    true|false) ;;
+    *) die "SYNC_INDEXES must be true or false, got '$SYNC_INDEXES'" ;;
+esac
 trap 'bulkload_cleanup; maint_off' EXIT
 
 # Readers may remain connected while setup reconciles the replica. Most runs
@@ -700,6 +710,10 @@ CONN="host=$REMOTE_HOST dbname=$REMOTE_DB user=$REMOTE_USER password=$REMOTE_PW 
 sub_exists=$(admin -d "$LOCAL_DB" -tAc \
     "SELECT 1 FROM pg_subscription WHERE subname = '$SUBSCRIPTION'" | tr -d '[:space:]')
 
+# Slim primary-only secondary indexes before fast-sync defer so a fresh copy
+# never captures or rebuilds indexes in REPLICA_SKIP_INDEXES (e.g. refs_referrers).
+replica_slim_indexes
+
 # --- fast-sync: defer secondary-index maintenance during the copy ----------
 # Drop each to-be-copied table's non-PK indexes before tablesync so the COPY
 # runs index-light; they're rebuilt in bulk after (see bulkload.sh). The set
@@ -927,6 +941,13 @@ if [ -n "${BULK_DEFERRED:-}" ]; then
         log "warning: fast-sync did not finish cleanly — check messages above and $( { [ -n "${HEAL_DIR:-}" ] && printf '%s/bulkload' "$HEAL_DIR"; } || printf 'the bulkload state dir')"
         SETUP_FAILED=1
     fi
+fi
+
+# --- Secondary-index parity (minus REPLICA_SKIP_INDEXES) -------------------
+# Pull in any secondary indexes added or changed on the publisher since this
+# replica was created, using CONCURRENTLY so readers and apply stay unblocked.
+if ! replica_reconcile_indexes; then
+    log "warning: secondary-index reconcile had errors (see above); re-run make replica after resolving"
 fi
 
 # The worker can disable the subscription asynchronously after the initial

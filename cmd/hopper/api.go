@@ -846,7 +846,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 		// read goes with its write: llm_inputs is kept on the primary alone
 		// (not published), so the replica has none to serve.
 		clientWrites := []string{
-			"POST /v1/intake/upload", "POST /v1/intake/held", "POST /v1/intake/popular",
+			"POST /v1/intake/upload", "POST /v1/intake/held", "POST /v1/intake/popular", "POST /v1/intake/leverage",
 			"POST /v1/sightings", "POST /v1/sightings/attempted", "POST /v1/sightings/retract",
 			"POST /v1/acquisitions/claim", "POST /v1/acquisitions/finish", "POST /v1/acquisitions/release",
 			"POST /v1/triage/rulings", "POST /v1/triage/reports", "POST /v1/gauntlet/runs",
@@ -872,6 +872,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 	handle("POST /v1/intake/upload", s.handleUpload)
 	handle("POST /v1/intake/held", s.handleKnown)
 	handle("POST /v1/intake/popular", s.handlePopular)
+	handle("POST /v1/intake/leverage", s.handleLeverage)
 	handle("POST /v1/sightings", s.handleSightings)
 	handle("POST /v1/sightings/attempted", s.handleSightingKeys(markAttempted))
 	handle("POST /v1/sightings/retract", s.handleSightingKeys(retract))

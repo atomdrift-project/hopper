@@ -499,6 +499,19 @@ CREATE TABLE popular_packages (
 	updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Collimator's leverage ranking: the good files that most decide the model's
+-- default false-positive budget, in the order the leverage queue serves them.
+-- Shaped like popular_packages; each post replaces it. See store/leverage.go.
+CREATE TABLE leverage_ranks (
+	sample_id  bigint PRIMARY KEY,
+	rank       integer NOT NULL,
+	points     double precision NOT NULL,
+	channel    text NOT NULL CHECK (channel IN ('fp', 'cut')),
+	detail     text NOT NULL,
+	source     text NOT NULL,
+	updated_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- Gauntlet's published scan runs, carried over as they are: keyed by text
 -- sha256 because the history outlives the corpus (pruning samples must not
 -- erase it). See gauntlet_schema.sql.

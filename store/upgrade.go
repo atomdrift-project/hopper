@@ -48,6 +48,8 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		// 2026-12-04: what a feed filters by without walking (store/facets.go).
 		{"facets", facetsDDL},
 		{"sample_facets", sampleFacetsDDL},
+		// 2026-12-10: collimator's leverage ranking (store/leverage.go).
+		{"leverage_ranks", leverageRanksDDL},
 	} {
 		var missing bool
 		if err := st.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NULL`, step.name).Scan(&missing); err != nil {
