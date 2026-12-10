@@ -60,34 +60,6 @@ func xzTar(t *testing.T, contents map[string]string) []byte {
 	return out.Bytes()
 }
 
-func TestDecompressTar(t *testing.T) {
-	contents := map[string]string{
-		"a/first.txt":  "hello\n",
-		"a/second.txt": "world\n",
-	}
-	archive := xzTar(t, contents)
-	src := bytes.NewReader(archive)
-
-	var out bytes.Buffer
-	n, err := DecompressTar(src, int64(len(archive)), "tar.xz", -1, &out)
-	if err != nil {
-		t.Fatalf("DecompressTar: %v", err)
-	}
-	if n != int64(out.Len()) {
-		t.Fatalf("returned n=%d but wrote %d bytes", n, out.Len())
-	}
-	// The decompressed bytes are a plain tar: every member must extract from it.
-	for name, body := range contents {
-		got, err := ExtractFromArchive(out.Bytes(), "tar", name, 1<<20)
-		if err != nil {
-			t.Fatalf("extract %q from decompressed tar: %v", name, err)
-		}
-		if string(got) != body {
-			t.Errorf("%q = %q, want %q", name, got, body)
-		}
-	}
-}
-
 func TestDecompressTarRejectsNonCompressedTar(t *testing.T) {
 	if _, err := DecompressTar(bytes.NewReader([]byte("PK\x03\x04")), 4, "zip", -1, io.Discard); !errors.Is(err, ErrUnsupportedArchive) {
 		t.Errorf("DecompressTar(zip) = %v, want ErrUnsupportedArchive", err)
@@ -101,21 +73,6 @@ func TestDecompressTarEnforcesCap(t *testing.T) {
 	_, err := DecompressTar(bytes.NewReader(archive), int64(len(archive)), "tar.xz", 8, io.Discard)
 	if !errors.Is(err, ErrArchiveMemberTooLarge) {
 		t.Errorf("DecompressTar with small cap = %v, want ErrArchiveMemberTooLarge", err)
-	}
-}
-
-func TestPathInsideArchive(t *testing.T) {
-	cases := map[string]string{
-		"archive.tgz!!package/index.js": "package/index.js",
-		"a.zip!!b.zip!!inner.txt":       "inner.txt", // last separator wins
-		"plain/path/no/separator":       "",
-		"":                              "",
-		"!!leading":                     "leading",
-	}
-	for in, want := range cases {
-		if got := PathInsideArchive(in); got != want {
-			t.Errorf("PathInsideArchive(%q) = %q, want %q", in, got, want)
-		}
 	}
 }
 
@@ -136,94 +93,6 @@ func TestArchivePathMatches(t *testing.T) {
 		if got := archivePathMatches(tc.header, tc.want); got != tc.match {
 			t.Errorf("archivePathMatches(%q, %q) = %v, want %v", tc.header, tc.want, got, tc.match)
 		}
-	}
-}
-
-func TestExtractFromArchiveTarGz(t *testing.T) {
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gw)
-	contents := map[string]string{
-		"package/index.js":   "console.log('hi');\n",
-		"package/inner/a.go": "package main\n",
-	}
-	for name, body := range contents {
-		if err := tw.WriteHeader(&tar.Header{Name: name, Size: int64(len(body)), Mode: 0o644}); err != nil {
-			t.Fatalf("write header %q: %v", name, err)
-		}
-		if _, err := tw.Write([]byte(body)); err != nil {
-			t.Fatalf("write body %q: %v", name, err)
-		}
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatalf("tar close: %v", err)
-	}
-	if err := gw.Close(); err != nil {
-		t.Fatalf("gzip close: %v", err)
-	}
-
-	got, err := ExtractFromArchive(buf.Bytes(), "tar.gz", "index.js", 1<<20)
-	if err != nil {
-		t.Fatalf("extract index.js: %v", err)
-	}
-	if string(got) != contents["package/index.js"] {
-		t.Errorf("index.js body = %q, want %q", got, contents["package/index.js"])
-	}
-
-	if _, err := ExtractFromArchive(buf.Bytes(), "tar.gz", "missing.txt", 1<<20); err == nil {
-		t.Error("expected not-found error for missing path")
-	}
-}
-
-func TestExtractFromArchiveZip(t *testing.T) {
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	w, err := zw.Create("foo/bar.json")
-	if err != nil {
-		t.Fatalf("zip create: %v", err)
-	}
-	if _, err := w.Write([]byte(`{"name":"bar"}`)); err != nil {
-		t.Fatalf("zip write: %v", err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("zip close: %v", err)
-	}
-
-	got, err := ExtractFromArchive(buf.Bytes(), "zip", "bar.json", 1<<20)
-	if err != nil {
-		t.Fatalf("extract bar.json: %v", err)
-	}
-	if string(got) != `{"name":"bar"}` {
-		t.Errorf("got %q", got)
-	}
-
-	if _, err := ExtractFromArchive(buf.Bytes(), "whl", "missing", 1<<20); err == nil {
-		t.Error("expected not-found error for missing path (zip-family)")
-	}
-}
-
-func TestExtractFromArchiveUnsupported(t *testing.T) {
-	if _, err := ExtractFromArchive([]byte("xx"), "rar", "x", 1024); err == nil {
-		t.Error("expected unsupported-archive error for rar")
-	}
-}
-
-func TestExtractFromArchiveTooLarge(t *testing.T) {
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	w, err := zw.Create("big.txt")
-	if err != nil {
-		t.Fatalf("zip create: %v", err)
-	}
-	if _, err := w.Write(bytes.Repeat([]byte("A"), 1024)); err != nil {
-		t.Fatalf("zip write: %v", err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("zip close: %v", err)
-	}
-
-	if _, err := ExtractFromArchive(buf.Bytes(), "zip", "big.txt", 100); err == nil {
-		t.Error("expected too-large error when entry exceeds maxBytes")
 	}
 }
 
@@ -329,5 +198,133 @@ func TestStreamArchiveMemberErrors(t *testing.T) {
 	}
 	if err := StreamArchiveMember(src, size, "rar", "only.txt", 1<<20, mustNotSetLen, io.Discard); err == nil {
 		t.Error("unsupported type: expected error")
+	}
+}
+
+// extractMember buffers one archive member through StreamArchiveMember.
+func extractMember(archive []byte, fileType, innerPath string, maxBytes int64) ([]byte, error) {
+	var buf bytes.Buffer
+	err := StreamArchiveMember(bytes.NewReader(archive), int64(len(archive)), fileType, innerPath, maxBytes, func(n int64) {
+		buf.Grow(int(n))
+	}, &buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func TestDecompressTar(t *testing.T) {
+	contents := map[string]string{
+		"a/first.txt":  "hello\n",
+		"a/second.txt": "world\n",
+	}
+	archive := xzTar(t, contents)
+	src := bytes.NewReader(archive)
+
+	var out bytes.Buffer
+	n, err := DecompressTar(src, int64(len(archive)), "tar.xz", -1, &out)
+	if err != nil {
+		t.Fatalf("DecompressTar: %v", err)
+	}
+	if n != int64(out.Len()) {
+		t.Fatalf("returned n=%d but wrote %d bytes", n, out.Len())
+	}
+	// The decompressed bytes are a plain tar: every member must extract from it.
+	for name, body := range contents {
+		got, err := extractMember(out.Bytes(), "tar", name, 1<<20)
+		if err != nil {
+			t.Fatalf("extract %q from decompressed tar: %v", name, err)
+		}
+		if string(got) != body {
+			t.Errorf("%q = %q, want %q", name, got, body)
+		}
+	}
+}
+
+func TestExtractFromArchiveTarGz(t *testing.T) {
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	contents := map[string]string{
+		"package/index.js":   "console.log('hi');\n",
+		"package/inner/a.go": "package main\n",
+	}
+	for name, body := range contents {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Size: int64(len(body)), Mode: 0o644}); err != nil {
+			t.Fatalf("write header %q: %v", name, err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatalf("write body %q: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+
+	got, err := extractMember(buf.Bytes(), "tar.gz", "index.js", 1<<20)
+	if err != nil {
+		t.Fatalf("extract index.js: %v", err)
+	}
+	if string(got) != contents["package/index.js"] {
+		t.Errorf("index.js body = %q, want %q", got, contents["package/index.js"])
+	}
+
+	if _, err := extractMember(buf.Bytes(), "tar.gz", "missing.txt", 1<<20); err == nil {
+		t.Error("expected not-found error for missing path")
+	}
+}
+
+func TestExtractFromArchiveZip(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("foo/bar.json")
+	if err != nil {
+		t.Fatalf("zip create: %v", err)
+	}
+	if _, err := w.Write([]byte(`{"name":"bar"}`)); err != nil {
+		t.Fatalf("zip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+
+	got, err := extractMember(buf.Bytes(), "zip", "bar.json", 1<<20)
+	if err != nil {
+		t.Fatalf("extract bar.json: %v", err)
+	}
+	if string(got) != `{"name":"bar"}` {
+		t.Errorf("got %q", got)
+	}
+
+	if _, err := extractMember(buf.Bytes(), "whl", "missing", 1<<20); err == nil {
+		t.Error("expected not-found error for missing path (zip-family)")
+	}
+}
+
+func TestExtractFromArchiveUnsupported(t *testing.T) {
+	if _, err := extractMember([]byte("xx"), "rar", "x", 1024); err == nil {
+		t.Error("expected unsupported-archive error for rar")
+	}
+}
+
+func TestExtractFromArchiveTooLarge(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("big.txt")
+	if err != nil {
+		t.Fatalf("zip create: %v", err)
+	}
+	if _, err := w.Write(bytes.Repeat([]byte("A"), 1024)); err != nil {
+		t.Fatalf("zip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+
+	if _, err := extractMember(buf.Bytes(), "zip", "big.txt", 100); err == nil {
+		t.Error("expected too-large error when entry exceeds maxBytes")
 	}
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/atomdrift-project/hopper"
+	"github.com/atomdrift-project/hopper/store"
 )
 
 func TestCollectMvSHAs(t *testing.T) {
@@ -77,136 +77,12 @@ func TestCollectMvSHAs(t *testing.T) {
 	}
 }
 
-// mvTestServer stands up the one route cmdMv talks to, backed by a real
-// database and data root, and returns its base URL.
-func mvTestServer(t *testing.T, ctx context.Context, root string) (db *hopper.DB, baseURL string) {
-	t.Helper()
-	db = mustOpenDB(t, ctx, filepath.Join(root, "hopper.db"))
-	t.Cleanup(func() { db.Close() })
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	api := &apiServer{db: db, dataRoot: root, tracker: newWorkerTracker()}
-	api.ready.Store(true)
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/triage/rulings", api.handleTriage)
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return db, srv.URL
-}
-
-func writeMvSample(t *testing.T, db *hopper.DB, ctx context.Context, root, rel, label, content string) string {
-	t.Helper()
-	abs := filepath.Join(root, rel)
-	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {
-		t.Fatalf("write sample: %v", err)
-	}
-	sha := testSHA256([]byte(content))
-	if err := db.InsertSample(ctx, &hopper.Sample{
-		SHA256: sha, Source: "test", Path: rel, Label: label, LabelSource: "test",
-	}); err != nil {
-		t.Fatalf("InsertSample: %v", err)
-	}
-	return sha
-}
-
-// The point of -target=good|bad is the operator-correction placement: the
-// sample lands in a bucket that records the label it was rescued from, which
-// is what makes a relabel auditable after the fact. A ruling with the same
-// spelling would put it in the promoter tree instead, so this pins which of
-// the two cmdMv sends.
-func TestCmdMvVerdictMovesAndRelabels(t *testing.T) {
-	ctx := t.Context()
-	root := t.TempDir()
-	db, url := mvTestServer(t, ctx, root)
-
-	sha := writeMvSample(t, db, ctx, root, filepath.Join("good", "sample.js"), "good", "payload")
-
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", "bad", sha}, func() {
-		if err := cmdMv(ctx); err != nil {
-			t.Fatalf("cmdMv: %v", err)
-		}
-	})
-
-	wantRel := filepath.Join("bad", "mislabeled-good", "sample.js")
-	if _, err := os.Stat(filepath.Join(root, wantRel)); err != nil {
-		t.Fatalf("expected moved file at %s: %v", wantRel, err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "good", "sample.js")); !os.IsNotExist(err) {
-		t.Fatalf("old path should be gone, stat err = %v", err)
-	}
-	samp, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
-	if samp.Label != "bad" || samp.Path != wantRel {
-		t.Fatalf("row not updated: label=%q path=%q", samp.Label, samp.Path)
-	}
-}
-
-// sighted/pending/review are the other flow: they ride triageVerdict.Ruling
-// and land in the pool tree with the source subpath preserved.
-func TestCmdMvRulingUsesPoolTree(t *testing.T) {
-	ctx := t.Context()
-	root := t.TempDir()
-	db, url := mvTestServer(t, ctx, root)
-
-	sha := writeMvSample(t, db, ctx, root, filepath.Join("bad", "foraged", "npm", "pkg.tgz"), "bad", "sighted-bytes")
-
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", "sighted", sha}, func() {
-		if err := cmdMv(ctx); err != nil {
-			t.Fatalf("cmdMv: %v", err)
-		}
-	})
-
-	wantRel := filepath.Join("sighted", "foraged", "npm", "pkg.tgz")
-	if _, err := os.Stat(filepath.Join(root, wantRel)); err != nil {
-		t.Fatalf("expected moved file at %s: %v", wantRel, err)
-	}
-	samp, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
-	if samp.Label != "sighted" || samp.Path != wantRel {
-		t.Fatalf("row not updated: label=%q path=%q", samp.Label, samp.Path)
-	}
-}
-
-func TestCmdMvDryRunDoesNotMove(t *testing.T) {
-	ctx := t.Context()
-	root := t.TempDir()
-	db, url := mvTestServer(t, ctx, root)
-
-	oldRel := filepath.Join("good", "keep.bin")
-	sha := writeMvSample(t, db, ctx, root, oldRel, "good", "dry-run-bytes")
-
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", "bad", "-dry-run", sha}, func() {
-		if err := cmdMv(ctx); err != nil {
-			t.Fatalf("cmdMv: %v", err)
-		}
-	})
-
-	if _, err := os.Stat(filepath.Join(root, oldRel)); err != nil {
-		t.Fatalf("dry run must not move the file: %v", err)
-	}
-	samp, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
-	if samp.Label != "good" {
-		t.Fatalf("dry run must not flip the label, got %q", samp.Label)
-	}
-}
-
 // A sha the master has never catalogued reports not_found, which counts as a
 // failure so a scripted run stops instead of reporting success over a typo.
 func TestCmdMvUnknownSHAFails(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
-	_, url := mvTestServer(t, ctx, root)
+	_, url := mvTestServer(t, root)
 
 	withArgs([]string{"hopper", "mv", "-url", url, "-target", "bad", strings.Repeat("c", 64)}, func() {
 		if err := cmdMv(ctx); err == nil {
@@ -258,23 +134,151 @@ func TestCmdMvReviewedPools(t *testing.T) {
 	}
 }
 
+// mvTestServer stands up the one route cmdMv talks to, backed by a disposable
+// verdict store and data root, and returns its base URL.
+func mvTestServer(t *testing.T, root string) (st *store.Store, url string) {
+	t.Helper()
+	api, st, _ := verdictAPI(t)
+	api.dataRoot = root
+	api.ready.Store(true)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/triage/rulings", api.handleTriage)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return st, srv.URL
+}
+
+// writeMvSample lays content down at rel under root and catalogues it with label.
+func writeMvSample(t *testing.T, st *store.Store, root, rel, label, content string) string {
+	t.Helper()
+	abs := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {
+		t.Fatalf("write sample: %v", err)
+	}
+	sha := testSHA256([]byte(content))
+	if _, err := st.Ingest(t.Context(), []store.Arrival{{
+		SHA256: digestOf(sha), Size: int64(len(content)), Path: rel, Source: "test", Label: label, LabelSource: "test",
+	}}, store.QueueNew); err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+	return sha
+}
+
+// mvFile is a catalogued file's label and newest path.
+type mvFile struct{ Label, Path string }
+
+func mvSample(t *testing.T, st *store.Store, sha string) mvFile {
+	t.Helper()
+	l, err := st.LabelOf(t.Context(), digestOf(sha))
+	if err != nil {
+		t.Fatalf("LabelOf: %v", err)
+	}
+	f := mvFile{Label: l.Label}
+	if len(l.Paths) > 0 {
+		f.Path = l.Paths[0]
+	}
+	return f
+}
+
+// The point of -target=good|bad is the operator-correction placement: the
+// sample lands in a bucket that records the label it was rescued from, which
+// is what makes a relabel auditable after the fact. A ruling with the same
+// spelling would put it in the promoter tree instead, so this pins which of
+// the two cmdMv sends.
+func TestCmdMvVerdictMovesAndRelabels(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	st, url := mvTestServer(t, root)
+
+	sha := writeMvSample(t, st, root, filepath.Join("good", "sample.js"), "good", "payload")
+
+	withArgs([]string{"hopper", "mv", "-url", url, "-target", "bad", sha}, func() {
+		if err := cmdMv(ctx); err != nil {
+			t.Fatalf("cmdMv: %v", err)
+		}
+	})
+
+	wantRel := filepath.Join("bad", "mislabeled-good", "sample.js")
+	if _, err := os.Stat(filepath.Join(root, wantRel)); err != nil {
+		t.Fatalf("expected moved file at %s: %v", wantRel, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "good", "sample.js")); !os.IsNotExist(err) {
+		t.Fatalf("old path should be gone, stat err = %v", err)
+	}
+	samp := mvSample(t, st, sha)
+	if samp.Label != "bad" || samp.Path != wantRel {
+		t.Fatalf("row not updated: label=%q path=%q", samp.Label, samp.Path)
+	}
+}
+
+// sighted/pending/review are the other flow: they ride triageVerdict.Ruling
+// and land in the pool tree with the source subpath preserved.
+func TestCmdMvRulingUsesPoolTree(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	st, url := mvTestServer(t, root)
+
+	sha := writeMvSample(t, st, root, filepath.Join("bad", "foraged", "npm", "pkg.tgz"), "bad", "sighted-bytes")
+
+	withArgs([]string{"hopper", "mv", "-url", url, "-target", "sighted", sha}, func() {
+		if err := cmdMv(ctx); err != nil {
+			t.Fatalf("cmdMv: %v", err)
+		}
+	})
+
+	wantRel := filepath.Join("sighted", "foraged", "npm", "pkg.tgz")
+	if _, err := os.Stat(filepath.Join(root, wantRel)); err != nil {
+		t.Fatalf("expected moved file at %s: %v", wantRel, err)
+	}
+	samp := mvSample(t, st, sha)
+	if samp.Label != "sighted" || samp.Path != wantRel {
+		t.Fatalf("row not updated: label=%q path=%q", samp.Label, samp.Path)
+	}
+}
+
+func TestCmdMvDryRunDoesNotMove(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	st, url := mvTestServer(t, root)
+
+	oldRel := filepath.Join("good", "keep.bin")
+	sha := writeMvSample(t, st, root, oldRel, "good", "dry-run-bytes")
+
+	withArgs([]string{"hopper", "mv", "-url", url, "-target", "bad", "-dry-run", sha}, func() {
+		if err := cmdMv(ctx); err != nil {
+			t.Fatalf("cmdMv: %v", err)
+		}
+	})
+
+	if _, err := os.Stat(filepath.Join(root, oldRel)); err != nil {
+		t.Fatalf("dry run must not move the file: %v", err)
+	}
+	samp := mvSample(t, st, sha)
+	if samp.Label != "good" {
+		t.Fatalf("dry run must not flip the label, got %q", samp.Label)
+	}
+}
+
 func testCmdMvReviewedPool(t *testing.T, target string) {
 	t.Helper()
 	ctx := t.Context()
 	root := t.TempDir()
-	db, url := mvTestServer(t, ctx, root)
+	st, url := mvTestServer(t, root)
 
 	oldRel := filepath.Join("good", "datasets", "PE", "dual-use.exe")
-	sha := writeMvSample(t, db, ctx, root, oldRel, "good", "greyware-bytes")
+	sha := writeMvSample(t, st, root, oldRel, "good", "greyware-bytes")
 
 	withArgs([]string{"hopper", "mv", "-url", url, "-target", target, "-dry-run", sha}, func() {
 		if err := cmdMv(ctx); err != nil {
 			t.Fatalf("cmdMv preview: %v", err)
 		}
 	})
-	before, err := db.SampleBySHA256(ctx, sha)
-	if err != nil || before.Label != "good" || before.Path != oldRel {
-		t.Fatalf("preview changed sample: %+v, %v", before, err)
+	before := mvSample(t, st, sha)
+	if before.Label != "good" || before.Path != oldRel {
+		t.Fatalf("preview changed sample: %+v, %v", before, nil)
 	}
 	if _, err := os.Stat(filepath.Join(root, oldRel)); err != nil {
 		t.Fatalf("preview disturbed source: %v", err)
@@ -293,10 +297,7 @@ func testCmdMvReviewedPool(t *testing.T, target string) {
 	if _, err := os.Stat(filepath.Join(root, oldRel)); !os.IsNotExist(err) {
 		t.Fatalf("old path should be gone, stat err = %v", err)
 	}
-	samp, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
+	samp := mvSample(t, st, sha)
 	if samp.Label != wantLabel || samp.Path != wantRel {
 		t.Fatalf("row not updated: label=%q path=%q", samp.Label, samp.Path)
 	}
@@ -321,9 +322,9 @@ func testCmdMvReviewedPool(t *testing.T, target string) {
 func TestCmdMvPurgatoryRoundTrip(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
-	db, url := mvTestServer(t, ctx, root)
+	st, url := mvTestServer(t, root)
 
-	sha := writeMvSample(t, db, ctx, root,
+	sha := writeMvSample(t, st, root,
 		filepath.Join("purgatory", "npm", "pkg.tgz"), "purgatory", "round-trip-bytes")
 
 	withArgs([]string{"hopper", "mv", "-url", url, "-target", "bad", sha}, func() {
@@ -336,10 +337,7 @@ func TestCmdMvPurgatoryRoundTrip(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, wantRel)); err != nil {
 		t.Fatalf("expected moved file at %s: %v", wantRel, err)
 	}
-	samp, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
+	samp := mvSample(t, st, sha)
 	if samp.Label != "bad" {
 		t.Fatalf("label = %q, want bad", samp.Label)
 	}
@@ -348,8 +346,8 @@ func TestCmdMvPurgatoryRoundTrip(t *testing.T) {
 func TestCmdMvBetweenReviewedPools(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
-	db, url := mvTestServer(t, ctx, root)
-	sha := writeMvSample(t, db, ctx, root, "inconclusive/npm/pkg.tgz", "inconclusive", "reviewed-bytes")
+	st, url := mvTestServer(t, root)
+	sha := writeMvSample(t, st, root, "inconclusive/npm/pkg.tgz", "inconclusive", "reviewed-bytes")
 	for _, target := range []string{"dual-use", "inconclusive", "sighted"} {
 		withArgs([]string{"hopper", "mv", "-url", url, "-target", target, sha}, func() {
 			if err := cmdMv(ctx); err != nil {
@@ -360,9 +358,9 @@ func TestCmdMvBetweenReviewedPools(t *testing.T) {
 		if target == "sighted" {
 			wantPath = "sighted/foraged/npm/pkg.tgz"
 		}
-		sample, err := db.SampleBySHA256(ctx, sha)
-		if err != nil || sample.Label != target || sample.Path != wantPath {
-			t.Fatalf("move to %s: %+v, %v", target, sample, err)
+		sample := mvSample(t, st, sha)
+		if sample.Label != target || sample.Path != wantPath {
+			t.Fatalf("move to %s: %+v", target, sample)
 		}
 	}
 }

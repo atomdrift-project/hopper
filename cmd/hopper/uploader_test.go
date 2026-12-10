@@ -2,14 +2,13 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/atomdrift-project/hopper"
+	"github.com/atomdrift-project/hopper/store"
 )
 
 func TestUploaderOf(t *testing.T) {
@@ -122,78 +121,54 @@ func TestDashboardShowsUploader(t *testing.T) {
 }
 
 // An upload is stored under the source "upload" with its uploader in the
-// feed, in the legacy schema and in the verdict store; a producer's own feed
-// is kept over it.
+// location's feed; a producer's own feed is kept over it.
 func TestUploadRecordsUploader(t *testing.T) {
-	t.Parallel()
-	post := func(api *apiServer, file []byte, headers map[string]string) string {
+	api, st, _ := verdictAPI(t)
+	api.dataRoot = t.TempDir()
+	located := func(sha string) *store.Location {
 		t.Helper()
-		r := httptest.NewRequest(http.MethodPost, "/v1/intake/upload?filename=x.bin", bytes.NewReader(file))
+		got, err := st.Sample(t.Context(), digestOf(sha))
+		if err != nil || got.Location == nil {
+			t.Fatalf("sample %s: %+v, %v", sha, got, err)
+		}
+		return got.Location
+	}
+	for _, tc := range []struct {
+		file    string
+		headers map[string]string
+		want    string
+	}{
+		{"bytes a browser sent", map[string]string{"User-Agent": "Mozilla/5.0"}, "website"},
+		{"bytes poppy asked about", map[string]string{originHeader: "poppy", "User-Agent": "atomdrift-scan/3.1.0"}, "poppy"},
+		{"bytes postdoc serve filed", map[string]string{"User-Agent": "atomdrift-scan/3.1.0"}, "scan"},
+		{"bytes a stranger sent", map[string]string{originHeader: "evil-tool", "User-Agent": "atomdrift-scan/3.1.0"}, otherUploader},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/intake/upload?filename=x.bin", bytes.NewReader([]byte(tc.file)))
 		r.Header.Set("Content-Type", "application/octet-stream")
-		for k, v := range headers {
+		for k, v := range tc.headers {
 			r.Header.Set(k, v)
 		}
 		w := httptest.NewRecorder()
 		api.handleUpload(w, r)
 		if w.Code != http.StatusOK {
-			t.Fatalf("upload: code %d body %s", w.Code, w.Body.String())
+			t.Fatalf("%s: code %d body %s", tc.file, w.Code, w.Body.String())
 		}
-		h := sha256.Sum256(file)
-		return hex.EncodeToString(h[:])
+		if l := located(hexSum([]byte(tc.file))); l.Source != "upload" || l.Feed != tc.want {
+			t.Errorf("%s: source %q, feed %q; want upload, %s", tc.file, l.Source, l.Feed, tc.want)
+		}
 	}
 
-	t.Run("legacy schema", func(t *testing.T) {
-		t.Parallel()
-		api := uploadAPI(t)
-		sha := post(api, []byte("bytes a browser sent"), map[string]string{"User-Agent": "Mozilla/5.0"})
-		got, err := api.db.SampleBySHA256(t.Context(), sha)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.Source != "upload" || got.LabelSource != "upload" || got.Feed != "website" {
-			t.Errorf("source %q, label source %q, feed %q; want upload, upload, website", got.Source, got.LabelSource, got.Feed)
-		}
-
-		file := []byte("bytes forager fetched from npm")
-		body, ct := multipartUpload(t, validProvenance(t, file, hexSum(file)), file, true)
-		r := httptest.NewRequest(http.MethodPost, "/v1/intake/upload", body)
-		r.Header.Set("Content-Type", ct)
-		r.Header.Set("User-Agent", "atomdrift-supplychain-forager/1.1")
-		w := httptest.NewRecorder()
-		api.handleUpload(w, r)
-		if w.Code != http.StatusOK {
-			t.Fatalf("upload: code %d body %s", w.Code, w.Body.String())
-		}
-		if got, err := api.db.SampleBySHA256(t.Context(), hexSum(file)); err != nil || got.Feed != "npm" {
-			t.Errorf("feed %q, %v; want the producer's own feed, npm", got.Feed, err)
-		}
-	})
-
-	t.Run("verdict store", func(t *testing.T) {
-		t.Parallel()
-		api, st, _ := verdictAPI(t)
-		api.dataRoot = t.TempDir()
-		for _, tc := range []struct {
-			file    string
-			headers map[string]string
-			want    string
-		}{
-			{"bytes poppy asked about", map[string]string{originHeader: "poppy", "User-Agent": "atomdrift-scan/3.1.0"}, "poppy"},
-			{"bytes postdoc serve filed", map[string]string{"User-Agent": "atomdrift-scan/3.1.0"}, "scan"},
-			{"bytes a stranger sent", map[string]string{originHeader: "evil-tool", "User-Agent": "atomdrift-scan/3.1.0"}, otherUploader},
-		} {
-			sha := post(api, []byte(tc.file), tc.headers)
-			sum, err := hex.DecodeString(sha)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := st.Sample(t.Context(), sum)
-			if err != nil || got.Location == nil {
-				t.Fatalf("%s: sample %+v, %v", tc.file, got, err)
-			}
-			if got.Location.Source != "upload" || got.Location.Feed != tc.want {
-				t.Errorf("%s: source %q, feed %q; want upload, %s", tc.file, got.Location.Source, got.Location.Feed, tc.want)
-			}
-		}
-	})
+	file := []byte("bytes forager fetched from npm")
+	body, ct := multipartUpload(t, validProvenance(t, file, hexSum(file)), file, true)
+	r := httptest.NewRequest(http.MethodPost, "/v1/intake/upload", body)
+	r.Header.Set("Content-Type", ct)
+	r.Header.Set("User-Agent", "atomdrift-supplychain-forager/1.1")
+	w := httptest.NewRecorder()
+	api.handleUpload(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("forager upload: code %d body %s", w.Code, w.Body.String())
+	}
+	if l := located(hexSum(file)); l.Feed != "npm" {
+		t.Errorf("feed %q; want the producer's own feed, npm", l.Feed)
+	}
 }

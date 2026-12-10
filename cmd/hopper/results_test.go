@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,15 @@ import (
 
 // verdictAPI returns an apiServer storing results in a fresh verdict schema
 // of the disposable database HOPPER_TEST_PG_DSN.
+// schemaSeq tells apart schemas named in the same clock tick: parallel tests
+// do, and a coarse clock (macOS's is microseconds) makes it likely.
+var schemaSeq atomic.Int64
+
+// testSchema is a schema name no other test in this process uses.
+func testSchema(prefix string) string {
+	return fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), schemaSeq.Add(1))
+}
+
 func verdictAPI(t *testing.T) (*apiServer, *store.Store, *pgxpool.Pool) {
 	t.Helper()
 	dsn := strings.TrimSpace(os.Getenv("HOPPER_TEST_PG_DSN"))
@@ -40,7 +50,7 @@ func verdictAPI(t *testing.T) (*apiServer, *store.Store, *pgxpool.Pool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schema := fmt.Sprintf("results_%d", time.Now().UnixNano())
+	schema := testSchema("results")
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -61,8 +71,7 @@ func verdictAPI(t *testing.T) (*apiServer, *store.Store, *pgxpool.Pool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// db is never touched on this path; it only has to be non-nil.
-	api := &apiServer{db: mustOpenDB(t, ctx, t.TempDir()+"/hopper.db"), results: st, tracker: newWorkerTracker(), progress: &loadProgress{}}
+	api := &apiServer{results: st, tracker: newWorkerTracker(), progress: &loadProgress{}}
 	return api, st, pool
 }
 
@@ -252,7 +261,7 @@ func TestQueueHandout(t *testing.T) {
 		t.Fatalf("claim %+v, %v", jobs, err)
 	}
 	// Another hopper, with its own tracker, sees the lease.
-	other := &apiServer{db: api.db, results: st, tracker: newWorkerTracker(), progress: &loadProgress{}}
+	other := &apiServer{results: st, tracker: newWorkerTracker(), progress: &loadProgress{}}
 	if jobs, err := other.claimJobs(ctx, "w2", 4, nil, 0, 8, true); err != nil || len(jobs) != 0 {
 		t.Errorf("a leased file was handed out again: %+v, %v", jobs, err)
 	}
@@ -589,7 +598,7 @@ func TestRulingOnMemberFromStore(t *testing.T) {
 // its path.
 func TestWalkReconcilesStore(t *testing.T) {
 	useTestClassifier(t)
-	api, st, _ := verdictAPI(t)
+	_, st, _ := verdictAPI(t)
 	ctx := t.Context()
 	root := t.TempDir()
 	write := func(rel string, content []byte) {
@@ -606,7 +615,7 @@ func TestWalkReconcilesStore(t *testing.T) {
 	write("good/a.bin", a)
 	write("bad/b.bin", b)
 	pass := &walkPass{
-		db: api.db, results: st, progress: &loadProgress{}, source: "walk", nworkers: 2, markMissing: true,
+		results: st, progress: &loadProgress{}, source: "walk", nworkers: 2, markMissing: true,
 		dirs: []struct{ dir, label string }{{filepath.Join(root, "good"), "good"}, {filepath.Join(root, "bad"), "bad"}},
 	}
 	pass.run(ctx, time.Time{}, true)

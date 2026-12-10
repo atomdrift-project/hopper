@@ -176,9 +176,6 @@ func TestParseNPMRegistryDocumentRejectsMismatch(t *testing.T) {
 		if !errors.Is(err, tc.want) {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
 		}
-		if err != nil && skipReason(err) != tc.want.Error() {
-			t.Errorf("%s: skipReason = %q", name, skipReason(err))
-		}
 	}
 }
 

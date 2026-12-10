@@ -13,9 +13,9 @@ import (
 
 // In Prometheus, as the grafana repo graphs them:
 //
-//	hopper_beamline_flush_total{outcome="ok|error|dropped", by="sha256|purl", evicted="yes|no"}
+//	hopper_beamline_flush_total{outcome="ok|error|dropped", why="label|verdict", by="sha256|purl", evicted="yes|no"}
 //	hopper_beamline_flush_queued_total{why="label|verdict"}
-//	hopper_beamline_flush_queue
+//	hopper_beamline_flush_queue{queue="label|verdict"}
 //	hopper_beamline_flush_evicted_total
 var (
 	meter = sync.OnceValue(func() metric.Meter { return otel.Meter("github.com/atomdrift-project/hopper/beamline") })
@@ -51,13 +51,14 @@ var (
 	})
 )
 
-// recordFlush counts one flush of locator by outcome and by the kind of
-// locator. An acknowledged flush (evicted >= 0) also says whether beamline
-// held anything to drop, and adds what it dropped to the evicted counter, so
-// the share of flushes that found a cached answer can be read off.
-func recordFlush(ctx context.Context, locator, outcome string, evicted int64) {
+// recordFlush counts one flush of locator by outcome, by why it was queued
+// and by the kind of locator. An acknowledged flush (evicted >= 0) also says
+// whether beamline held anything to drop, and adds what it dropped to the
+// evicted counter, so the share of flushes that found a cached answer can be
+// read off.
+func recordFlush(ctx context.Context, locator, why, outcome string, evicted int64) {
 	by, _, _ := strings.Cut(locator, "=")
-	attrs := []attribute.KeyValue{attribute.String("outcome", outcome), attribute.String("by", by)}
+	attrs := []attribute.KeyValue{attribute.String("outcome", outcome), attribute.String("why", why), attribute.String("by", by)}
 	if evicted >= 0 {
 		hit := "no"
 		if evicted > 0 {
@@ -79,13 +80,15 @@ func recordQueued(ctx context.Context, why string) {
 	}
 }
 
-// observeQueue exports how many flushes are waiting to be sent. A process
-// runs one Client; a second would report its own queue beside the first.
-func observeQueue(queue chan string) {
+// observeQueues exports how many flushes are waiting to be sent, in each
+// queue. A process runs one Client; a second would report its own queues
+// beside the first.
+func observeQueues(labels, verdicts chan flush) {
 	_, err := meter().Int64ObservableGauge("hopper.beamline_flush_queue",
-		metric.WithDescription("Beamline cache flushes waiting to be sent."),
+		metric.WithDescription("Beamline cache flushes waiting to be sent, by queue: label (reviews, sent first) or verdict."),
 		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-			o.Observe(int64(len(queue)))
+			o.Observe(int64(len(labels)), metric.WithAttributes(attribute.String("queue", "label")))
+			o.Observe(int64(len(verdicts)), metric.WithAttributes(attribute.String("queue", "verdict")))
 			return nil
 		}))
 	if err != nil {

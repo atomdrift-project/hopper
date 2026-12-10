@@ -31,7 +31,7 @@ const v1LookupTimeout = 5 * time.Second
 // rule is a security bug rather than a duplication. Hopper reports what it
 // stored; see [hopper.LookupRecord].
 func (s *apiServer) handleV1Lookup(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}

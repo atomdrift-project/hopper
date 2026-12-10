@@ -32,7 +32,7 @@ type gauntletRunResponse struct {
 // inserted false, so a producer can retry until it hears back; a run whose
 // identity is stored with other content is 409 and changes nothing.
 func (s *apiServer) handleGauntletRun(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil && s.results == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -58,13 +58,8 @@ func (s *apiServer) handleGauntletRun(w http.ResponseWriter, r *http.Request) {
 	// Detached: a producer that hangs up must not abort a run half-written.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), apiQueryTimeout)
 	defer cancel()
-	var fresh bool
-	if s.results != nil {
-		fresh, err = s.results.AddGauntletRun(ctx, run)
-	} else {
-		fresh, err = s.db.StoreGauntletRun(ctx, in)
-	}
-	if errors.Is(err, store.ErrGauntletConflict) || errors.Is(err, hopper.ErrGauntletConflict) {
+	fresh, err := s.results.AddGauntletRun(ctx, run)
+	if errors.Is(err, store.ErrGauntletConflict) {
 		slog.WarnContext(ctx, "gauntlet run conflicts with the stored run", "id", run.ID,
 			"producer", run.Producer, "observed_at", run.ObservedAt, "remote", r.RemoteAddr)
 		v1Error(w, http.StatusConflict, "run_conflict", "Run identity is stored with different content.", "id", run.ID)

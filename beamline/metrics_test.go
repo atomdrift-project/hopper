@@ -18,9 +18,9 @@ func TestRecordFlush(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
 	ctx := context.Background()
-	recordFlush(ctx, "purl=pkg%3Apypi%2Fty%401.0.0", "ok", 2)
-	recordFlush(ctx, "sha256=ab", "ok", 0)
-	recordFlush(ctx, "sha256=ab", "error", -1)
+	recordFlush(ctx, "purl=pkg%3Apypi%2Fty%401.0.0", "label", "ok", 2)
+	recordFlush(ctx, "sha256=ab", "verdict", "ok", 0)
+	recordFlush(ctx, "sha256=ab", "verdict", "error", -1)
 
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(ctx, &rm); err != nil {
@@ -45,9 +45,9 @@ func TestRecordFlush(t *testing.T) {
 	}
 	want := map[string][]string{
 		"hopper.beamline_flush": {
-			"by=purl,evicted=yes,outcome=ok:1",
-			"by=sha256,evicted=no,outcome=ok:1",
-			"by=sha256,outcome=error:1",
+			"by=purl,evicted=yes,outcome=ok,why=label:1",
+			"by=sha256,evicted=no,outcome=ok,why=verdict:1",
+			"by=sha256,outcome=error,why=verdict:1",
 		},
 		"hopper.beamline_flush_evicted": {"by=purl:2"},
 	}

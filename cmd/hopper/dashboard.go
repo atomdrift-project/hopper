@@ -40,17 +40,6 @@ const dashCacheTTL = 45 * time.Second
 // first-time analysis, so a short window swings between zero and a spike.
 const analysisRateWindow = 60 * time.Minute
 
-// etaWindow is the trailing span of sampled queue depths whose slope drives the
-// queue ETAs, and etaMinSpan/etaMinPoints are the least history that slope is
-// trusted on. Six hours smooths the bursty way rescans are serviced -- they run
-// on capacity left over after first-time analysis -- while still tracking
-// today's conditions rather than last week's.
-const (
-	etaWindow    = 6 * time.Hour
-	etaMinSpan   = time.Hour
-	etaMinPoints = 4
-)
-
 // etaMax caps a reported ETA, and exists to keep the arithmetic in range rather
 // than to shape the display. depth/drain is unbounded as drain approaches zero:
 // a 3.2M backlog draining at 1e-4/s is 3.2e10 seconds, and 3.2e10 * 1e9 ns
@@ -67,31 +56,23 @@ const flowWindow = 6 * time.Hour
 // Fields guarded by cfgMu are set once via configure() after the load session
 // begins; the handler renders a startup-status page until then.
 type webDashboard struct {
-	start        time.Time
-	db           *hopper.DB
-	progress     *loadProgress
-	tracker      *workerTracker
-	api          *apiServer // for live traits-version reads from the local worker
-	rescanCache  *fido.Cache[string, hopper.RescanDepths]
-	rates        *rateSampler
-	pendingCache *fido.Cache[string, int64]
-	healthCache  *fido.Cache[string, hopper.WorkflowHealth]
+	start    time.Time
+	progress *loadProgress
+	tracker  *workerTracker
+	api      *apiServer // for live traits-version reads from the local worker
 	// storeHealthCache holds the verdict store's corpus gauges (observeStore).
 	storeHealthCache *fido.Cache[string, *corpusReading]
 	storeWorkCache   *fido.Cache[string, *store.Work]
 	backlogCache     *fido.Cache[string, []hopper.WorkflowBacklog]
 	samplesCache     *fido.Cache[string, []hopper.WorkflowSample]
 	seriesCache      *fido.Cache[string, []queuePoint]
-	newestATCache    *fido.Cache[string, time.Time]
 	metrics          *metricsStore
 	litmus           *litmusServer
 	rulesets         rulesetDater // dates workers' rules for the rules-age gauges
 	traitsVersion    string
 	samples          []throughputSample
 	stages           []*startupStage
-	maxAnalyzed      int
 	ndirs            int
-	rescanAge        time.Duration
 	cfgMu            sync.RWMutex
 	mu               sync.Mutex
 	stagesMu         sync.Mutex
@@ -182,9 +163,9 @@ func (wd *webDashboard) snapshotStages() []startupStage {
 // configure is called once the load session is ready. It sets the fields the
 // handler needs to render progress and is safe to call concurrently with the
 // HTTP server already running.
-func (wd *webDashboard) configure( //nolint:revive // argument-limit: dashboard needs all session state at once
+func (wd *webDashboard) configure(
 	progress *loadProgress, litmus *litmusServer, tracker *workerTracker, api *apiServer,
-	db *hopper.DB, start time.Time, maxAnalyzed, ndirs int, traitsVersion string, rescanAge time.Duration,
+	start time.Time, ndirs int, traitsVersion string,
 	metrics *metricsStore,
 ) {
 	wd.cfgMu.Lock()
@@ -194,18 +175,10 @@ func (wd *webDashboard) configure( //nolint:revive // argument-limit: dashboard 
 	wd.litmus = litmus
 	wd.tracker = tracker
 	wd.api = api
-	wd.db = db
 	wd.start = start
-	wd.maxAnalyzed = maxAnalyzed
 	wd.ndirs = ndirs
 	wd.traitsVersion = traitsVersion
-	wd.rescanAge = rescanAge
-	wd.newestATCache = fido.New[string, time.Time](fido.Size(1), fido.TTL(dashCacheTTL))
-	wd.rescanCache = fido.New[string, hopper.RescanDepths](fido.Size(1), fido.TTL(dashCacheTTL))
-	wd.rates = newRateSampler(db)
-	wd.pendingCache = fido.New[string, int64](fido.Size(1), fido.TTL(dashCacheTTL))
 	wd.seriesCache = fido.New[string, []queuePoint](fido.Size(1), fido.TTL(dashCacheTTL))
-	wd.healthCache = fido.New[string, hopper.WorkflowHealth](fido.Size(1), fido.TTL(dashCacheTTL))
 	wd.storeHealthCache = fido.New[string, *corpusReading](fido.Size(1), fido.TTL(dashCacheTTL))
 	wd.storeWorkCache = fido.New[string, *store.Work](fido.Size(1), fido.TTL(dashCacheTTL))
 	wd.backlogCache = fido.New[string, []hopper.WorkflowBacklog](fido.Size(1), fido.TTL(dashCacheTTL))
@@ -528,14 +501,11 @@ func (wd *webDashboard) handler(w http.ResponseWriter, r *http.Request) { //noli
 	wd.cfgMu.RLock()
 	progress := wd.progress
 	tracker := wd.tracker
-	db := wd.db
 	api := wd.api
 	start := wd.start
-	_ = wd.maxAnalyzed // reserved for future use
 	wd.cfgMu.RUnlock()
 
-	// With the verdict store open, the corpus figures come from it; the
-	// legacy tables stop moving once it holds the corpus.
+	// The corpus figures come from the verdict store.
 	var (
 		st     *store.Store
 		health *corpusReading
@@ -568,21 +538,8 @@ func (wd *webDashboard) handler(w http.ResponseWriter, r *http.Request) { //noli
 		oldestClaims = tracker.oldestPerWorker(staleClaimAge)
 	}
 	var newestAnalyzedAt time.Time
-	switch {
-	case health != nil:
+	if health != nil {
 		newestAnalyzedAt = health.LatestScanned
-	case db != nil && st == nil:
-		//nolint:contextcheck,errcheck // closure creates its own context; closure logs errors before returning
-		newestAnalyzedAt, _ = wd.newestATCache.Fetch("newest", func() (time.Time, error) {
-			qctx, cancel := context.WithTimeout(r.Context(), dashQueryTimeout)
-			defer cancel()
-			t, err := db.NewestAnalyzedAt(qctx)
-			if err != nil {
-				slog.Warn("dashboard: NewestAnalyzedAt failed", "error", err)
-			}
-			return t, err
-		})
-	default:
 	}
 
 	// Every rescan tier, not just stale-traits. The traits version is read live
@@ -596,49 +553,23 @@ func (wd *webDashboard) handler(w http.ResponseWriter, r *http.Request) { //noli
 	// reading that would stop an operator investigating. An unavailable number
 	// must look unavailable, not healthy.
 	var depths hopper.RescanDepths
-	depthsOK := db == nil
-	switch {
-	case health != nil:
+	depthsOK := false
+	if health != nil {
 		depths, depthsOK = rescanDepthsOf(health.Depths), true
-	case db != nil && st == nil:
-		ra := wd.rescanAge
-		var err error
-		//nolint:contextcheck // closure creates its own context; closure logs errors before returning
-		depths, err = wd.rescanCache.Fetch("rescan", func() (hopper.RescanDepths, error) {
-			qctx, cancel := context.WithTimeout(r.Context(), dashQueryTimeout)
-			defer cancel()
-			d, err := db.RescanDepths(qctx, ra)
-			if err != nil {
-				slog.Warn("dashboard: RescanDepths failed", "error", err)
-			}
-			return d, err
-		})
-		// Fetch serves the last good value on error; only a cache that has never
-		// succeeded is genuinely unknown.
-		depthsOK = err == nil || depths.Total() > 0
-	default:
 	}
 	rescanPending := depths.Total()
 
 	// First-scan and rescan rates in items the queues are denominated in, not
 	// the ~80x larger files/sec the fleet reports once archive members are
-	// included. From the store they are the queued scans results completed,
-	// by why each file was queued (corpusReading); from the legacy tables, the
-	// analyses whose first analysis was or was not this one.
+	// included: the queued scans results completed, by why each file was
+	// queued (corpusReading).
 	var firstRate, rescanRate float64
-	switch {
-	case health != nil:
+	if health != nil {
 		firstRate, rescanRate = health.flows[classFirst].out, health.flows[classRescan].out
-	case db != nil && st == nil:
-		rates := wd.rates.get(r.Context())
-		firstRate = float64(rates.TopLevel-rates.Rescans) / analysisRateWindow.Seconds()
-		rescanRate = float64(rates.Rescans) / analysisRateWindow.Seconds()
-	default:
 	}
 
 	var workflow dashboardWorkflow
-	switch {
-	case st != nil:
+	if st != nil {
 		qctx, cancel := context.WithTimeout(r.Context(), dashQueryTimeout)
 		work, err := wd.storeWork(qctx, st)
 		cancel()
@@ -650,9 +581,6 @@ func (wd *webDashboard) handler(w http.ResponseWriter, r *http.Request) { //noli
 			h = health.Health
 		}
 		workflow = storeWorkflow(h, work)
-	case db != nil:
-		workflow = wd.fetchWorkflow(r.Context(), db)
-	default:
 	}
 
 	elapsed := time.Since(start).Round(time.Second)
@@ -672,46 +600,24 @@ func (wd *webDashboard) handler(w http.ResponseWriter, r *http.Request) { //noli
 	// the old estimate only ever grew (and read ~30k high). The analyzed/total
 	// denominator follows from the live count.
 	var pending int64
-	switch {
-	case health != nil:
+	if health != nil {
 		pending = firstScansOf(health.Depths)
-	case db != nil && st == nil:
-		//nolint:contextcheck,errcheck // closure creates its own context; closure logs errors before returning
-		pending, _ = wd.pendingCache.Fetch("pending", func() (int64, error) {
-			qctx, cancel := context.WithTimeout(r.Context(), dashQueryTimeout)
-			defer cancel()
-			n, err := db.CountPending(qctx)
-			if err != nil {
-				slog.Warn("dashboard: CountPending failed", "error", err)
-			}
-			return n, err
-		})
-	default:
 	}
 	totalExpected := analyzedAbs + pending
 
 	wd.recordSample(sessionAnalyzed)
 	rate, nodeRateByName := wd.ratesOver(15 * time.Minute)
 
-	// The ETAs. From the store, each queue's own arrivals and completions over
-	// one span: its depth over completions net of arrivals (drainMeta). The
-	// legacy tables count neither, so there they are the observed slope of the
-	// backlog (queueETA).
+	// The ETAs: each queue's own arrivals and completions over one span, its
+	// depth over completions net of arrivals (drainMeta).
 	var cleaveMeta, rescanCardMeta string
-	switch {
-	case health != nil:
+	if health != nil {
 		cleaveMeta = drainMeta(pending, health.flows[classFirst])
 		rescanCardMeta = strings.Join(append(rescanTiers(depths), drainMeta(rescanPending, health.flows[classRescan])), " &middot; ")
-	case st != nil:
+	} else {
 		// Never say "caught up" on a number we do not have.
 		cleaveMeta = `<span class="queue-bad">depth unavailable &mdash; the store's health is failing</span>`
-		rescanCardMeta = rescanMeta(depths, "", 0, false, false)
-	default:
-		etaPts := wd.etaPoints(r.Context())
-		initialETA, _, _ := queueETA(pending, etaPts, func(p queuePoint) int64 { return p.Pending })
-		rescanETA, rescanDrain, rescanMeasured := queueETA(rescanPending, etaPts, func(p queuePoint) int64 { return p.Rescan })
-		cleaveMeta = slopeMeta(pending, firstRate, initialETA)
-		rescanCardMeta = rescanMeta(depths, rescanETA, rescanDrain, rescanMeasured, depthsOK)
+		rescanCardMeta = cleaveMeta
 	}
 
 	pct := 0.0
@@ -847,7 +753,7 @@ func (wd *webDashboard) handler(w http.ResponseWriter, r *http.Request) { //noli
 	// the question a reader has immediately after the queue counts. The sample
 	// tables below are lookup tools -- useful when you already know what you are
 	// chasing, noise when you do not.
-	writeFlowGraph(&buf, queuePoints, wd.metrics != nil, st == nil)
+	writeFlowGraph(&buf, queuePoints, wd.metrics != nil)
 
 	// The claim ladder replaces the old generic Pending/Rescan/Completed
 	// sparklines. Those showed three blended series with no way to tell which
@@ -1099,93 +1005,6 @@ type dashboardWorkflow struct {
 	hasHealth     bool
 }
 
-func (wd *webDashboard) fetchWorkflow(ctx context.Context, db *hopper.DB) dashboardWorkflow {
-	var out dashboardWorkflow
-	var outMu sync.Mutex
-	var wg sync.WaitGroup
-
-	run := func(label string, fn func(context.Context) error) {
-		wg.Go(func() {
-			qctx, cancel := context.WithTimeout(ctx, dashQueryTimeout)
-			defer cancel()
-			if err := fn(qctx); err != nil {
-				slog.Warn("dashboard: workflow query failed", "query", label, "error", err)
-			}
-		})
-	}
-
-	if wd.healthCache != nil {
-		run("health", func(qctx context.Context) error {
-			h, err := wd.healthCache.Fetch("health", func() (hopper.WorkflowHealth, error) {
-				return db.WorkflowHealth(qctx)
-			})
-			if err != nil {
-				return err
-			}
-			outMu.Lock()
-			out.health = h
-			out.hasHealth = true
-			outMu.Unlock()
-			return nil
-		})
-	}
-	if wd.backlogCache != nil {
-		run("backlogs", func(qctx context.Context) error {
-			rows, err := wd.backlogCache.Fetch("backlogs", func() ([]hopper.WorkflowBacklog, error) {
-				return db.WorkflowBacklogs(qctx, 5)
-			})
-			if err != nil {
-				return err
-			}
-			outMu.Lock()
-			out.backlogs = rows
-			outMu.Unlock()
-			return nil
-		})
-	}
-	if wd.samplesCache != nil {
-		run("latest_added", func(qctx context.Context) error {
-			rows, err := wd.samplesCache.Fetch("latest_added", func() ([]hopper.WorkflowSample, error) {
-				return db.WorkflowLatestAdded(qctx, 5)
-			})
-			if err != nil {
-				return err
-			}
-			outMu.Lock()
-			out.latestAdded = rows
-			outMu.Unlock()
-			return nil
-		})
-		run("latest_ready", func(qctx context.Context) error {
-			rows, err := wd.samplesCache.Fetch("latest_ready", func() ([]hopper.WorkflowSample, error) {
-				return db.WorkflowLatestReady(qctx, 5)
-			})
-			if err != nil {
-				return err
-			}
-			outMu.Lock()
-			out.latestReady = rows
-			outMu.Unlock()
-			return nil
-		})
-		run("oldest_pending", func(qctx context.Context) error {
-			rows, err := wd.samplesCache.Fetch("oldest_pending", func() ([]hopper.WorkflowSample, error) {
-				return db.WorkflowOldestPending(qctx, 5)
-			})
-			if err != nil {
-				return err
-			}
-			outMu.Lock()
-			out.oldestPending = rows
-			outMu.Unlock()
-			return nil
-		})
-	}
-
-	wg.Wait()
-	return out
-}
-
 // The cached stats below back the Prometheus collector (see obsmetrics.go).
 // They deliberately reuse the same fido caches and keys the page handler fills,
 // so a scrape and a page render within dashCacheTTL of each other run the
@@ -1195,52 +1014,6 @@ func (wd *webDashboard) fetchWorkflow(ctx context.Context, db *hopper.DB) dashbo
 // ctx bounds the query; on error the cache's last (or zero) value is returned
 // and the failure logged.
 
-// pendingCount returns the live count of samples awaiting first analysis.
-func (wd *webDashboard) pendingCount(ctx context.Context) int64 {
-	if wd.db == nil || wd.pendingCache == nil {
-		return 0
-	}
-	n, _ := wd.pendingCache.Fetch("pending", func() (int64, error) { //nolint:errcheck // cached value used on error
-		qctx, cancel := context.WithTimeout(ctx, dashQueryTimeout)
-		defer cancel()
-		n, err := wd.db.CountPending(qctx)
-		if err != nil {
-			slog.Warn("metrics: CountPending failed", "error", err)
-		}
-		return n, err
-	})
-	return n
-}
-
-// rescanPending returns the total depth of every re-analysis tier, for the
-// queue-depth metric series. Unlike the old stale-traits-only count it is not
-// gated on a traits version: the priority tiers exist regardless.
-func (wd *webDashboard) rescanPending(ctx context.Context) int64 {
-	if wd.db == nil || wd.rescanCache == nil {
-		return 0
-	}
-	ra := wd.rescanAge
-	d, _ := wd.rescanCache.Fetch("rescan", func() (hopper.RescanDepths, error) { //nolint:errcheck // cached value used on error
-		qctx, cancel := context.WithTimeout(ctx, dashQueryTimeout)
-		defer cancel()
-		d, err := wd.db.RescanDepths(qctx, ra)
-		if err != nil {
-			slog.Warn("metrics: RescanDepths failed", "error", err)
-		}
-		return d, err
-	})
-	return d.Total()
-}
-
-// analysisRates returns the top-level and rescan analysis counts over
-// analysisRateWindow (divide by the window for per-second rates).
-func (wd *webDashboard) analysisRates(ctx context.Context) hopper.AnalysisRates {
-	if wd.db == nil || wd.rates == nil {
-		return hopper.AnalysisRates{}
-	}
-	return wd.rates.get(ctx)
-}
-
 // Refresh cadence and budget for the analysis-rate count. The count has no
 // cheap plan: an hour of analyzed_at spans ~1.7M exploded archive members for
 // every ~130k top-level samples, and the fastest plan measured (2026-09-24) is a
@@ -1249,148 +1022,6 @@ func (wd *webDashboard) analysisRates(ctx context.Context) hopper.AnalysisRates 
 // scrape query, so it failed repeatedly, re-ran on every scrape because failures
 // are not cached, and took workflow health and the sightings gauges down with
 // it. It is an hour-wide average: refreshing it every few minutes loses nothing.
-const (
-	analysisRatesRefresh = 5 * time.Minute
-	analysisRatesTimeout = 90 * time.Second
-)
-
-// rateSampler serves the last good [hopper.AnalysisRates] immediately and
-// refreshes it in the background, so the count is never on a request's or a
-// scrape's critical path and a failed refresh keeps the previous value rather
-// than reporting zero — which the dashboard reads as "nothing is draining".
-type rateSampler struct {
-	started  time.Time
-	db       *hopper.DB
-	mu       sync.Mutex
-	value    hopper.AnalysisRates
-	attempts int
-	running  bool
-}
-
-func newRateSampler(db *hopper.DB) *rateSampler { return &rateSampler{db: db} }
-
-// get returns the current value, starting a refresh when one is due. The very
-// first call runs synchronously under ctx so a fresh process does not report
-// zero rates for a whole refresh period; every later refresh is asynchronous.
-func (rs *rateSampler) get(ctx context.Context) hopper.AnalysisRates {
-	rs.mu.Lock()
-	if rs.running || time.Since(rs.started) < analysisRatesRefresh {
-		v := rs.value
-		rs.mu.Unlock()
-		return v
-	}
-	rs.running = true
-	rs.started = time.Now()
-	first := rs.attempts == 0
-	rs.attempts++
-	rs.mu.Unlock()
-
-	if first {
-		rs.refresh(ctx)
-	} else {
-		// The refresh has its own timeout and outlives this request.
-		go rs.refresh(context.WithoutCancel(ctx))
-	}
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	return rs.value
-}
-
-func (rs *rateSampler) refresh(parent context.Context) {
-	ctx, cancel := context.WithTimeout(parent, analysisRatesTimeout)
-	defer cancel()
-	v, err := rs.db.AnalysisRatesSince(ctx, analysisRateWindow)
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	rs.running = false
-	if err != nil {
-		slog.Warn("analysis rates refresh failed; keeping the previous value", "error", err)
-		return
-	}
-	rs.value = v
-}
-
-// workflowHealth returns the workflow freshness/backlog snapshot. The bool is
-// false when no value is available; it shares the "health" cache key with
-// fetchWorkflow.
-func (wd *webDashboard) workflowHealth(ctx context.Context) (hopper.WorkflowHealth, bool) {
-	if wd.db == nil || wd.healthCache == nil {
-		return hopper.WorkflowHealth{}, false
-	}
-	h, err := wd.healthCache.Fetch("health", func() (hopper.WorkflowHealth, error) {
-		qctx, cancel := context.WithTimeout(ctx, dashQueryTimeout)
-		defer cancel()
-		return wd.db.WorkflowHealth(qctx)
-	})
-	if err != nil {
-		slog.Warn("dashboard: workflow health query failed", "error", err)
-		return hopper.WorkflowHealth{}, false
-	}
-	return h, true
-}
-
-// rescanMeta is the Rescan queue card's sub-line: the per-tier split, then how
-// fast it is (or is not) draining.
-//
-// The tier breakdown is the point of the card. The three populations are
-// drained at different ladder positions by different queries, so a single total
-// with no split cannot answer the question an operator actually has, which is
-// "is the tier I care about moving". It also has to distinguish a stale-traits
-// tier that is EMPTY from one that is ABSENT: hopper drops that tier from the
-// ladder entirely when it cannot read a traits version from its analyzer, and
-// rendering that as "caught up" (or as a bare 0) is what hid a switched-off
-// tier for the whole of a 24h uptime.
-func rescanMeta(d hopper.RescanDepths, eta string, drain float64, measured, known bool) string {
-	parts := rescanTiers(d)
-	switch {
-	case !known:
-		// Never say "caught up" on a number we do not have.
-		return `<span class="queue-bad">depth unavailable &mdash; the count is failing</span>`
-	case d.Total() == 0:
-		parts = append(parts, "caught up")
-	case eta != "":
-		parts = append(parts, "ETA <em>"+eta+"</em>")
-	case !measured:
-		// No slope yet -- a restart clears the sampled series. Saying "not
-		// draining" here is a false statement about a queue that may be draining
-		// fast, and it is what the live dashboard showed next to 21 rescans/sec.
-		parts = append(parts, `<span class="queue-note">measuring&hellip;</span>`)
-	case drain < 0:
-		// Growing. Saying so is the whole point: this is the state every
-		// previous version of this card rendered as a cheerful few hours.
-		parts = append(parts, fmt.Sprintf(`<span class="queue-note">not draining &middot; +%.0f/hr</span>`, -drain*3600))
-	default:
-		// Flat, or not enough history yet to call it. No cause asserted: a flat
-		// queue can be first-time analysis hogging the fleet OR workers starved
-		// on a slow candidate query, and the dashboard cannot tell which.
-		parts = append(parts, `<span class="queue-note">not draining</span>`)
-	}
-	return strings.Join(parts, " &middot; ")
-}
-
-// slopeMeta is the legacy Cleave queue card's sub-line: the first-analysis
-// rate, then the ETA the backlog's slope gives (queueETA), "keeping up" when
-// the fleet clears it in seconds, or "caught up".
-func slopeMeta(pending int64, rate float64, eta string) string {
-	var parts []string
-	if rate > 0.001 {
-		parts = append(parts, fmt.Sprintf("<em>%s</em>/s", fmtRate(rate)))
-	}
-	switch {
-	case eta != "":
-		parts = append(parts, "ETA <em>"+eta+"</em>")
-	case pending > 0 && rate > 0.001 && float64(pending)/rate < keepingUpSeconds:
-		// Steady state with a backlog the fleet clears in seconds. "No ETA"
-		// is true but reads as missing data; this is the actual condition.
-		parts = append(parts, "keeping up")
-	default:
-	}
-	if len(parts) == 0 {
-		parts = append(parts, "caught up")
-	}
-	return strings.Join(parts, " &middot; ")
-}
-
 // rescanTiers is the rescan queue's depth by tier, for its card.
 func rescanTiers(d hopper.RescanDepths) []string {
 	var parts []string
@@ -1569,16 +1200,18 @@ func tierLabel(tier string) string {
 		return "Cited by a threat feed"
 	case tierUpload:
 		return "Interactive uploads"
+	case tierCompromised:
+		return "First scans of convicted packages"
 	case tierForcedRescan:
 		return "Rescans you asked for"
 	case tierBigArchive:
 		return "Big archives"
+	case tierUnanalyzedNewest:
+		return "Never analyzed, newest first"
 	case tierUnanalyzed:
-		return "Never analyzed"
+		return "Never analyzed, oldest first"
 	case tierRepair:
 		return "Repair (missing members / litmus)"
-	case tierPathRescan:
-		return "Forced by path prefix"
 	case tierMissingLLM:
 		return "Fired, but no LLM rationale"
 	case tierRescanAge:
@@ -1589,7 +1222,7 @@ func tierLabel(tier string) string {
 }
 
 // tierDepthSeries pulls one tier's depth history out of the sampled points.
-// Tiers with no recorded depth (sighted, uploads, big archives, path rescans)
+// Tiers with no recorded depth (sighted, uploads, big archives)
 // return nil and render without a trend rather than with a flat fake one.
 func tierDepthSeries(tier string, points []queuePoint) []float64 {
 	var pick func(queuePoint) int64
@@ -2121,14 +1754,13 @@ func flowVerdict(f flowSeries) (losing bool, netRate float64) {
 // puts one enormous step in the series, and over 72h that step sets the scale
 // and flattens everything else into the axis. Six hours ages it out.
 //
-// arrivals says whether the sampled id watermark counts the queue's arrivals,
-// which it does for the legacy tables only. The store hands out an id to
-// every file a result names, known or not, and most of those files are
-// archive members that never enter the queue: its watermark ran at 870/s
-// beside a queue taking in a few, and an in/out split drawn from it said the
-// fleet scanned 870 files a second. The store's cards carry measured
-// arrivals and completions instead (drainMeta).
-func writeFlowGraph(buf *strings.Builder, points []queuePoint, cacheReady, arrivals bool) {
+// It draws the net alone. The store hands out an id to every file a result
+// names, known or not, and most of those files are archive members that never
+// enter the queue: its watermark ran at 870/s beside a queue taking in a few,
+// and an in/out split drawn from it said the fleet scanned 870 files a second.
+// The store's cards carry measured arrivals and completions instead
+// (drainMeta).
+func writeFlowGraph(buf *strings.Builder, points []queuePoint, cacheReady bool) {
 	cut := time.Now().Add(-flowWindow)
 	recent := points
 	for i, p := range points {
@@ -2163,13 +1795,7 @@ func writeFlowGraph(buf *strings.Builder, points []queuePoint, cacheReady, arriv
 		verdict, cls = "Holding, with bursts", "flow-warn"
 	default:
 	}
-	// The in/out split when the arrival watermark has accumulated; otherwise the
-	// net alone, which is the answer either way.
 	detail := fmt.Sprintf("backlog <em>%s/s</em>", fmtSigned(avgNet))
-	if f.hasRates && arrivals {
-		detail = fmt.Sprintf("in <em>%s/s</em> &middot; out <em>%s/s</em> &middot; net <em>%s/s</em>",
-			fmtRate(mean(f.in)), fmtRate(mean(f.out)), fmtSigned(avgNet))
-	}
 	fmt.Fprintf(buf, `<div class="flow-head"><span class="%s">%s</span>`+
 		`<span class="flow-detail">%s</span></div>`, cls, htmlEscape(verdict), detail)
 
@@ -2218,100 +1844,6 @@ func writeFlowGraph(buf *strings.Builder, points []queuePoint, cacheReady, arriv
 // ---------------------------------------------------------------------------
 // Formatting helpers.
 // ---------------------------------------------------------------------------.
-
-// etaPoints fetches the trailing queue-depth samples the ETAs are measured from.
-// Local SQLite over a handful of rows (one sample per 5 minutes), so it is not
-// worth a cache. Returns nil when the metrics cache is unavailable, which the
-// callers render as "measuring" rather than as a number.
-func (wd *webDashboard) etaPoints(ctx context.Context) []queuePoint {
-	if wd.metrics == nil {
-		return nil
-	}
-	qctx, cancel := context.WithTimeout(ctx, dashQueryTimeout)
-	defer cancel()
-	pts, err := wd.metrics.series(qctx, time.Now().Add(-etaWindow))
-	if err != nil {
-		slog.Debug("dashboard: eta series unavailable", "error", err)
-		return nil
-	}
-	return pts
-}
-
-// queueETA reports how long a queue will take to empty, measured as the slope
-// of its own sampled depth. It returns the formatted ETA (empty when there
-// isn't one) and the observed drain rate in items/sec, positive when draining.
-//
-// WHY A SLOPE AND NOT depth/rate. Every previous version of this divided a
-// backlog by a throughput number, and every one of them read hours where the
-// truth was days. Two compounding reasons, both optimistic:
-//
-//   - The divisor counted work that does not drain THIS queue. The initial-queue
-//     ETA used the top-level analysis rate, which includes re-analyses; a rescan
-//     completing does not remove a row from the no-cleave backlog. Measured
-//     2026-09-14, rescans were 89,734 of 102,435 top-level analyses in an hour,
-//     so that divisor was 8x too large -- it reported 24s for a backlog that,
-//     against first-time analyses alone, needed 193s.
-//   - Nothing subtracted arrivals. A queue draining at 12.7k/hr while being fed
-//     at 19.6k/hr is not 40 minutes from empty, it is never empty, and no
-//     depth/rate formula can say so because the arrival term is absent.
-//
-// The slope has neither problem: it is the net of every drain and every refill,
-// whatever their source, and it needs no model of which tier serves what. A
-// queue that is not shrinking has no ETA, and says so.
-//
-// Least squares rather than endpoint difference because rescan servicing is
-// bursty -- two samples can straddle a spike and report a slope the hour does
-// not support.
-func queueETA(depth int64, points []queuePoint, at func(queuePoint) int64) (eta string, drain float64, measured bool) {
-	if depth <= 0 {
-		// Nothing queued: there is no slope to want, and no ETA to report.
-		return "", 0, true
-	}
-	span := time.Duration(0)
-	if len(points) >= 2 {
-		span = points[len(points)-1].T.Sub(points[0].T)
-	}
-	if len(points) < etaMinPoints || span < etaMinSpan {
-		// Not enough history to fit a line. This is NOT "not draining" -- the
-		// caller must say so differently, or a freshly restarted hopper reports
-		// a healthy queue as stalled.
-		return "", 0, false
-	}
-	// Times as seconds relative to the first sample, to keep the sums small.
-	base := points[0].T
-	var sumT, sumD float64
-	for _, p := range points {
-		sumT += p.T.Sub(base).Seconds()
-		sumD += float64(at(p))
-	}
-	n := float64(len(points))
-	meanT, meanD := sumT/n, sumD/n
-	var num, den float64
-	for _, p := range points {
-		dt := p.T.Sub(base).Seconds() - meanT
-		num += dt * (float64(at(p)) - meanD)
-		den += dt * dt
-	}
-	if den == 0 {
-		return "", 0, false
-	}
-
-	drain = -(num / den) // depth falling => positive drain
-	if drain <= 0 {
-		return "", drain, true
-	}
-	// Beyond etaMax there is no estimate worth printing. Reporting the clamp
-	// itself ("~365d00h") would be a fake-precise claim about a queue whose
-	// slope is indistinguishable from noise -- and computing it unclamped
-	// overflows int64, which is how a 2,200-year backlog once rendered as
-	// "-59s". Refusing is both safer and more honest; the caller says
-	// "not draining".
-	secs := float64(depth) / drain
-	if secs >= etaMax.Seconds() {
-		return "", drain, true
-	}
-	return coarsenETA(time.Duration(secs * float64(time.Second))), drain, true
-}
 
 func formatETA(d time.Duration) string {
 	d = d.Round(time.Second)

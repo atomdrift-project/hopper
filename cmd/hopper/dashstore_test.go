@@ -24,13 +24,13 @@ func TestDashboardFromStore(t *testing.T) {
 	}
 	wd := &webDashboard{}
 	progress := &loadProgress{}
-	wd.configure(progress, nil, newWorkerTracker(), api, api.db, time.Now(), 0, 1, "", time.Hour, nil)
+	wd.configure(progress, nil, newWorkerTracker(), api, time.Now(), 1, "", nil)
 
-	pending, depths, err := queueDepths(ctx, api.db, st, time.Hour)
+	pending, depths, err := queueDepths(ctx, st)
 	if err != nil || pending != 1 || depths.Total() != 0 {
 		t.Errorf("queue depths %d %+v, %v; want the one file waiting", pending, depths, err)
 	}
-	if n, err := arrivalWatermark(ctx, api.db, st); err != nil || n < 1 {
+	if n, err := arrivalWatermark(ctx, st); err != nil || n < 1 {
 		t.Errorf("watermark %d, %v", n, err)
 	}
 

@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/atomdrift-project/hopper"
+	"github.com/atomdrift-project/hopper/store"
 )
 
 type triageCollisionCase struct {
@@ -60,12 +60,8 @@ func runTriageCollision(t *testing.T, tc triageCollisionCase, identical, exact b
 	t.Helper()
 	ctx := t.Context()
 	root := t.TempDir()
-	db := mustOpenDB(t, ctx, filepath.Join(root, "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	api := &apiServer{db: db, dataRoot: root, tracker: newWorkerTracker()}
+	api, st, _ := verdictAPI(t)
+	api.dataRoot = root
 	content := []byte("new build")
 	incumbent := []byte("older build")
 	if identical {
@@ -92,10 +88,9 @@ func runTriageCollision(t *testing.T, tc triageCollisionCase, identical, exact b
 	}
 	write(oldRel, content)
 	write(tc.destination, incumbent)
-	if err := db.InsertSample(ctx, &hopper.Sample{
-		SHA256: sha, Path: oldRel, Label: "unknown", Source: "forager",
-		LabelSource: "forager", Skip: "deferred",
-	}); err != nil {
+	if _, err := st.Ingest(ctx, []store.Arrival{{
+		SHA256: digestOf(sha), Size: int64(len(content)), Path: oldRel, Source: "forager", LabelSource: "forager",
+	}}, store.QueueNew); err != nil {
 		t.Fatal(err)
 	}
 	wantRel := tc.destination
@@ -113,9 +108,9 @@ func runTriageCollision(t *testing.T, tc triageCollisionCase, identical, exact b
 	}
 	assertBytes(oldRel, content)
 	assertBytes(tc.destination, incumbent)
-	before, err := db.SampleBySHA256(ctx, sha)
-	if err != nil || before.Path != oldRel || before.Label != "unknown" || before.Skip != "deferred" {
-		t.Fatalf("dry-run changed catalog: %+v, %v", before, err)
+	before := mvSample(t, st, sha)
+	if before.Path != oldRel || before.Label != "unknown" {
+		t.Fatalf("dry-run changed catalog: %+v", before)
 	}
 	request.DryRun = false
 	resp := callTriage(t, api, request)
@@ -127,15 +122,12 @@ func runTriageCollision(t *testing.T, tc triageCollisionCase, identical, exact b
 	if _, err := os.Stat(filepath.Join(root, oldRel)); !os.IsNotExist(err) {
 		t.Fatalf("source still present: %v", err)
 	}
-	sample, err := db.SampleBySHA256(ctx, sha)
+	l, err := st.LabelOf(ctx, digestOf(sha))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sample.Path != wantRel || sample.Label != tc.label || sample.LabelSource != tc.labelSource || sample.Source != "forager" {
-		t.Fatalf("wrong catalog state: %+v", sample)
-	}
-	if tc.label == "unknown" && sample.Skip != "deferred" {
-		t.Fatalf("workflow move changed skip: %q", sample.Skip)
+	if len(l.Paths) != 1 || l.Paths[0] != wantRel || l.Label != tc.label || l.LabelSource != tc.labelSource {
+		t.Fatalf("wrong catalog state: %+v", l)
 	}
 	again := callTriage(t, api, request)
 	if again.Failed != 0 || again.Noop+again.Moved != 1 {

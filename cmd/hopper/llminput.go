@@ -31,11 +31,10 @@ const llmInputBodyTimeout = 2 * time.Minute
 // the input as the body. 204 when stored, and when an LLM has described the
 // file already (there is nothing left for the input to do); 404 for a file
 // hopper does not know; 413 for a body over maxLLMInput; 415 for a
-// Content-Encoding, since the bytes are kept and served as they arrive; 501
-// without the verdict store.
+// Content-Encoding, since the bytes are kept and served as they arrive.
 func (s *apiServer) handleSetLLMInput(w http.ResponseWriter, r *http.Request) {
 	if s.results == nil {
-		v1Error(w, http.StatusNotImplemented, "needs_verdict_store", "Needs the verdict store.")
+		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
 	sha := r.PathValue("sha256")
@@ -100,7 +99,7 @@ func (s *apiServer) handleSetLLMInput(w http.ResponseWriter, r *http.Request) {
 // no_llm_input when none is stored.
 func (s *apiServer) handleLLMInput(w http.ResponseWriter, r *http.Request) {
 	if s.results == nil {
-		v1Error(w, http.StatusNotImplemented, "needs_verdict_store", "Needs the verdict store.")
+		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
 	sha := r.PathValue("sha256")

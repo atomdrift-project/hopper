@@ -124,13 +124,9 @@ func (s *apiServer) fileReport(ctx context.Context, w http.ResponseWriter, r *ht
 // itself in (hopper.MoveCatalog).
 type storeCatalog struct{ st *store.Store }
 
-// catalog is where moves are recorded: the verdict schema when a results
-// store is set, else the legacy tables.
+// catalog is where moves are recorded.
 func (s *apiServer) catalog() hopper.MoveCatalog {
-	if s.results != nil {
-		return storeCatalog{s.results}
-	}
-	return s.db
+	return storeCatalog{s.results}
 }
 
 func digestOf(sha string) []byte {
@@ -181,10 +177,6 @@ func (c storeCatalog) queueSiblings(ctx context.Context, sha256 string) {
 // package's other files for a rescan, as a move's does.
 func (s *apiServer) setLabel(ctx context.Context, sha256 string, to hopper.LocationRelabel) (bool, error) {
 	to.Label = hopper.CanonicalLabel(to.Label)
-	if s.results == nil {
-		err := s.db.Reclassify(ctx, sha256, to.Label, to.Source)
-		return err == nil, err
-	}
 	ok, err := s.results.SetLabel(ctx, digestOf(sha256), store.Relabel{Label: to.Label, Source: to.Source})
 	if err == nil && ok && to.Label == "bad" {
 		storeCatalog{s.results}.queueSiblings(ctx, sha256)
@@ -208,9 +200,6 @@ func (c storeCatalog) DonorLocationsForSHA(ctx context.Context, sha256, pool str
 // triageSample is what a ruling needs to know about a file: its label and
 // where it is (the most recently seen path).
 func (s *apiServer) triageSample(ctx context.Context, sha string) (*hopper.Sample, error) {
-	if s.results == nil {
-		return s.db.SampleBySHA256(ctx, sha)
-	}
 	l, err := s.results.LabelOf(ctx, digestOf(sha))
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, hopper.ErrNotFound

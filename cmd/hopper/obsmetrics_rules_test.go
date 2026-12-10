@@ -62,7 +62,8 @@ func TestWorkerRulesAge(t *testing.T) {
 	} {
 		tracker.workers[name] = &workerStats{LastSeen: now, Traits: traits}
 	}
-	wd := &webDashboard{tracker: tracker, api: api}
+	wd := &webDashboard{}
+	wd.configure(&loadProgress{}, nil, tracker, api, time.Now(), 1, "", nil)
 	if err := wd.registerMetrics(provider.Meter(meterName)); err != nil {
 		t.Fatal(err)
 	}

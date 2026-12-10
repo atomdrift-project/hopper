@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"math"
 	"sync"
 	"time"
 
@@ -66,34 +65,30 @@ func (k enumerationKey) kind() string {
 // records into. Grouping them lets the registration read as a flat manifest and
 // keeps the callback's parameter list to one pointer.
 type instruments struct {
-	pending, rescan, cleavePending, stuck                        metric.Int64Observable
-	unattemptedAge                                               metric.Int64Observable
-	sightedInvestigationLag                                      metric.Int64Observable
-	sightedStall                                                 metric.Int64Observable
-	retiredNoOutcome                                             metric.Int64Observable
-	sightedPickupLag                                             metric.Int64Observable
-	analyzed                                                     metric.Int64Observable
-	analysisRate, filesRate                                      metric.Float64Observable
-	addedAge, analyzedAge, readyLag                              metric.Float64Observable
-	walked, inserted, cacheHits, filtered, errors                metric.Int64Observable
-	enumerationFailed, walkSkipped                               metric.Int64Observable
-	insertFails                                                  metric.Int64Observable
-	wLastSeen, wLoad, wFilesRate                                 metric.Float64Observable
-	wActive, wSlots, wQueue, wRSS                                metric.Int64Observable
-	wAnalyzed, wErrors, wErrorsRecent                            metric.Int64Observable
-	wClaimed, wReleased                                          metric.Int64Observable
-	wInfo                                                        metric.Int64Observable
-	wRulesAge                                                    metric.Float64Observable
-	wRulesDated                                                  metric.Int64Observable
-	localUp, localRestarts                                       metric.Int64Observable
-	localMem, localMemBudget                                     metric.Int64Observable
-	extractInUse, extractMax                                     metric.Int64Observable
-	resultInUse, resultMax                                       metric.Int64Observable
-	lookupReqs                                                   metric.Int64Observable
-	lookupEntries, lookupCapacity                                metric.Int64Observable
-	lookupCacheEntries, lookupCacheCapacity, lookupCacheRequests metric.Int64Observable
-	lookupCacheMemory, lookupCacheMemoryAt                       metric.Int64Observable
-	popularPackages                                              metric.Int64Observable
+	pending, rescan, cleavePending, stuck         metric.Int64Observable
+	unattemptedAge                                metric.Int64Observable
+	sightedInvestigationLag                       metric.Int64Observable
+	sightedStall                                  metric.Int64Observable
+	retiredNoOutcome                              metric.Int64Observable
+	sightedPickupLag                              metric.Int64Observable
+	analyzed                                      metric.Int64Observable
+	analysisRate, filesRate                       metric.Float64Observable
+	addedAge, analyzedAge, readyLag               metric.Float64Observable
+	walked, inserted, cacheHits, filtered, errors metric.Int64Observable
+	enumerationFailed, walkSkipped                metric.Int64Observable
+	insertFails                                   metric.Int64Observable
+	wLastSeen, wLoad, wFilesRate                  metric.Float64Observable
+	wActive, wSlots, wQueue, wRSS                 metric.Int64Observable
+	wAnalyzed, wErrors, wErrorsRecent             metric.Int64Observable
+	wClaimed, wReleased                           metric.Int64Observable
+	wInfo                                         metric.Int64Observable
+	wRulesAge                                     metric.Float64Observable
+	wRulesDated                                   metric.Int64Observable
+	localUp, localRestarts                        metric.Int64Observable
+	localMem, localMemBudget                      metric.Int64Observable
+	extractInUse, extractMax                      metric.Int64Observable
+	resultInUse, resultMax                        metric.Int64Observable
+	popularPackages                               metric.Int64Observable
 }
 
 // loadShedCount counts load-shedding events: requests turned away with a
@@ -105,12 +100,6 @@ var (
 	loadShedOnce  sync.Once
 	loadShedCount metric.Int64Counter
 )
-
-// recordLoadShed increments the load-shed counter for the named slot pool
-// ("result" or "extract"). The counter is created lazily on first use — the
-// meter provider is installed by obs.Init before any request is served — and a
-// creation failure leaves it nil, degrading to a silent no-op. ctx carries the
-// request's trace span so the metric links back to the shed request.
 
 // retiredOutcomeGrace is how long an unfinished acquisition claim may sit before
 // it counts as abandoned.
@@ -128,6 +117,11 @@ var (
 // then the real abandonment goes unread with it.
 const retiredOutcomeGrace = 30 * time.Minute
 
+// recordLoadShed increments the load-shed counter for the named slot pool
+// ("result" or "extract"). The counter is created lazily on first use — the
+// meter provider is installed by obs.Init before any request is served — and a
+// creation failure leaves it nil, degrading to a silent no-op. ctx carries the
+// request's trace span so the metric links back to the shed request.
 func recordLoadShed(ctx context.Context, pool string) {
 	loadShedOnce.Do(func() {
 		if c, err := otel.Meter(meterName).Int64Counter(
@@ -228,7 +222,7 @@ func recordPURLLookups(ctx context.Context, found, unanalyzed, unknown, invalid 
 
 // resultPhaseHist times what a result-ingestion slot is actually held on once
 // acquired: "body" (streaming + decoding the envelope off the wire) versus
-// "store" (the StoreResult transaction, retries and lock waits included). The
+// "store" (the store's write transaction, retries and lock waits included). The
 // HTTP route histogram measures the whole request — slot wait folded in — so
 // it can say a request was slow but not which phase pinned the slot; this
 // histogram is the difference between "raise the slot count" (bodies are slow;
@@ -347,10 +341,8 @@ var sampleAgeBuckets = []float64{
 // before the first claim poll, and a creation failure degrades to silence
 // rather than to a panic on a request path.
 var (
-	claimAgeOnce  sync.Once
-	claimAgeHist  metric.Float64Histogram
-	commitAgeOnce sync.Once
-	commitAgeHist metric.Float64Histogram
+	claimAgeOnce sync.Once
+	claimAgeHist metric.Float64Histogram
 )
 
 // newSampleAgeHistogram builds one of the two age histograms on meter,
@@ -375,10 +367,6 @@ func newSampleAgeHistogram(m metric.Meter, name, desc string) metric.Float64Hist
 const (
 	claimAgeName = "hopper.claim.sample_age"
 	claimAgeDesc = "Age of a sample (since its row was created) at the moment it was handed to a worker, by claim tier."
-
-	commitAgeName = "hopper.commit.sample_age"
-	commitAgeDesc = "Age of a sample (since its row was created) when its analysis was committed, " +
-		"by whether this was a first analysis or a renewal."
 )
 
 // recordClaimAges reports the queue age of every job in one hand-out, all
@@ -409,29 +397,6 @@ func recordClaimAge(ctx context.Context, tier string, createdAt, now time.Time) 
 		claimAgeHist.Record(ctx, max(now.Sub(createdAt).Seconds(), 0),
 			metric.WithAttributes(attribute.String("tier", tier)))
 	}
-}
-
-// recordCommitAge records how old a sample was when its result was committed.
-// Labeled "first" or "renewal" for the same reason claims are labeled by tier:
-// a renewal is by construction a re-analysis of an old row, and averaging the
-// two together hides the end-to-end latency of freshly ingested work, which is
-// the number that says whether the pipeline is keeping up.
-func recordCommitAge(ctx context.Context, renewal bool, createdAt, now time.Time) {
-	if createdAt.IsZero() {
-		return
-	}
-	commitAgeOnce.Do(func() {
-		commitAgeHist = newSampleAgeHistogram(otel.Meter(meterName), commitAgeName, commitAgeDesc)
-	})
-	if commitAgeHist == nil {
-		return
-	}
-	kind := "first"
-	if renewal {
-		kind = "renewal"
-	}
-	commitAgeHist.Record(ctx, max(now.Sub(createdAt).Seconds(), 0),
-		metric.WithAttributes(attribute.String("kind", kind)))
 }
 
 // enableMetrics registers the OpenTelemetry instruments that publish every
@@ -622,23 +587,6 @@ func (wd *webDashboard) registerMetrics(meter metric.Meter) error {
 		// hopper.load_shed.total{pool="result"}.
 		resultInUse: gauge("hopper.result.slots_in_use", "Result-ingestion slots currently held.", "{slot}"),
 		resultMax:   gauge("hopper.result.slots_max", "Maximum concurrent result-ingestion slots.", "{slot}"),
-		// Labeled by key kind and by whether the request reached the database,
-		// so the served fraction — the whole point of the pool — is one query
-		// away rather than something to infer from two unrelated counters.
-		lookupReqs: counter("hopper.lookup.requests",
-			"Sample lookups, by key and by whether the request reached the database.", "{request}"),
-		lookupEntries: gauge("hopper.lookup.entries",
-			"Sample lookup entries currently held in the in-process pool.", "{entry}"),
-		lookupCapacity: gauge("hopper.lookup.capacity",
-			"Maximum sample lookup entries the in-process pool will hold.", "{entry}"),
-		lookupCacheEntries:  gauge("hopper.cache.entries", "Live lookup cache entries, by cache.", "{entry}"),
-		lookupCacheCapacity: gauge("hopper.cache.capacity", "Lookup cache capacity, by cache.", "{entry}"),
-		lookupCacheRequests: counter("hopper.cache.requests",
-			"Lookup requests served without a database load (including coalesced misses), or loaded from the database.", "{request}"),
-		lookupCacheMemory: gauge("hopper.cache.memory.estimated",
-			"Estimated retained cache bytes, including expired and pending eviction entries; "+
-				"excludes allocator and xsync overhead and in-flight loads.", "By"),
-		lookupCacheMemoryAt: gauge("hopper.cache.memory.sampled_at", "Unix time of the last successful cache memory estimate.", "s"),
 		// Whether a publisher's ranking actually landed is otherwise only
 		// visible from the publisher's own side, which reports what it sent
 		// rather than what was stored. Those are different claims, and after a
@@ -675,17 +623,6 @@ func (wd *webDashboard) registerMetrics(meter metric.Meter) error {
 	return nil
 }
 
-// clampCount narrows a counter for the Int64 observer. Saturating rather than
-// wrapping: a counter that overflowed would otherwise be reported as negative,
-// and a monotonic instrument going backwards is read downstream as a process
-// restart. Unreachable in practice at any plausible request rate.
-func clampCount(v uint64) int64 {
-	if v > math.MaxInt64 {
-		return math.MaxInt64
-	}
-	return int64(v)
-}
-
 // observe gathers one snapshot and records it. It runs per scrape; until the
 // load session is configured the trackers are nil and it observes nothing.
 func (wd *webDashboard) observe(ctx context.Context, observer metric.Observer, in *instruments) {
@@ -693,36 +630,16 @@ func (wd *webDashboard) observe(ctx context.Context, observer metric.Observer, i
 	progress := wd.progress
 	tracker := wd.tracker
 	litmus := wd.litmus
-	db := wd.db
 	api := wd.api
 	wd.cfgMu.RUnlock()
 
 	now := time.Now()
 
-	if db != nil {
-		// In-memory counters: no query, no timeout needed, and safe to observe
-		// before the load session is configured.
-		ls := db.LookupStats()
-		lookup := func(key string, served, loaded uint64) {
-			observer.ObserveInt64(in.lookupReqs, clampCount(served),
-				metric.WithAttributes(attribute.String("key", key), attribute.String("source", "pool")))
-			observer.ObserveInt64(in.lookupReqs, clampCount(loaded),
-				metric.WithAttributes(attribute.String("key", key), attribute.String("source", "database")))
-		}
-		lookup("sha256", ls.SHAServed, ls.SHALoaded)
-		lookup("purl", ls.PURLServed, ls.PURLLoaded)
-		observer.ObserveInt64(in.lookupEntries, int64(ls.Entries))
-		observer.ObserveInt64(in.lookupCapacity, int64(ls.Capacity))
-		observeLookupCaches(observer, in, db.CacheStatistics())
-
+	if api != nil && api.results != nil {
 		cctx, cancel := context.WithTimeout(ctx, metricsCollectTimeout)
 		defer cancel()
 
-		if api != nil && api.results != nil {
-			wd.observeStore(cctx, observer, in, api.results, now)
-		} else {
-			wd.observeLegacy(cctx, observer, in, db, now)
-		}
+		wd.observeStore(cctx, observer, in, api.results, now)
 	}
 
 	if progress != nil {
@@ -762,8 +679,6 @@ func (wd *webDashboard) observe(ctx context.Context, observer metric.Observer, i
 				attribute.String("worker", ws.Name),
 				attribute.String("version", cmp.Or(ws.Version, "unknown"))))
 		}
-		// Only with the verdict store, which holds the rulesets table: in
-		// legacy mode every worker would read undated.
 		if api != nil && api.results != nil {
 			wd.observeRulesAges(ctx, observer, in, api.results, workers, now)
 		}
@@ -856,22 +771,6 @@ func newDBRetryCounter(m metric.Meter) metric.Int64Counter {
 	return c
 }
 
-func observeLookupCaches(o metric.Observer, in *instruments, caches []hopper.CacheStats) {
-	for _, c := range caches {
-		attrs := metric.WithAttributes(attribute.String("cache", c.Name))
-		o.ObserveInt64(in.lookupCacheEntries, int64(c.Entries), attrs)
-		o.ObserveInt64(in.lookupCacheCapacity, int64(c.Capacity), attrs)
-		o.ObserveInt64(in.lookupCacheRequests, clampCount(c.Served),
-			metric.WithAttributes(attribute.String("cache", c.Name), attribute.String("source", "cache")))
-		o.ObserveInt64(in.lookupCacheRequests, clampCount(c.Loaded),
-			metric.WithAttributes(attribute.String("cache", c.Name), attribute.String("source", "database")))
-		if !c.MemorySampledAt.IsZero() {
-			o.ObserveInt64(in.lookupCacheMemory, clampCount(c.MemoryBytes), attrs)
-			o.ObserveInt64(in.lookupCacheMemoryAt, c.MemorySampledAt.Unix(), attrs)
-		}
-	}
-}
-
 // observeStore records the corpus gauges from the verdict store, in place of
 // the legacy tables' (which stop moving once the store holds the corpus). One
 // read serves them all, cached for dashCacheTTL: the ledger's unacquired age
@@ -914,74 +813,6 @@ func (wd *webDashboard) observeStore(ctx context.Context, observer metric.Observ
 	observeAge(observer, in.analyzedAge, now, h.LatestScanned)
 	if !h.LatestArrived.IsZero() && !h.LatestScanned.IsZero() {
 		observer.ObserveFloat64(in.readyLag, max(h.LatestArrived.Sub(h.LatestScanned).Seconds(), 0))
-	}
-}
-
-// observeLegacy records the corpus gauges from the legacy tables.
-func (wd *webDashboard) observeLegacy(cctx context.Context, observer metric.Observer, in *instruments, db *hopper.DB, now time.Time) {
-	if n, err := db.PopularPackageCount(cctx); err == nil {
-		observer.ObserveInt64(in.popularPackages, int64(n))
-	}
-	observer.ObserveInt64(in.pending, wd.pendingCount(cctx))
-	observer.ObserveInt64(in.rescan, wd.rescanPending(cctx))
-
-	// Zero when the queue is empty, which is the healthy reading and the one
-	// an alert threshold treats correctly. Reporting nothing instead would
-	// leave the series stale at its last bad value after a drain.
-	//
-	// An error is logged rather than swallowed. This is the series behind the
-	// post-mortem's own alert, and the condition most likely to break it --
-	// a publisher too loaded to answer within metricsCollectTimeout -- is
-	// exactly when it needs to fire. A silently absent series reads as
-	// "nothing to report" on every dashboard it appears on.
-	if age, ok, err := db.OldestUnattemptedSighting(cctx); err != nil {
-		slog.Warn("unattempted-sighting age unavailable; the acquisition alert has no data this scrape", "error", err)
-	} else {
-		if !ok {
-			age = 0
-		}
-		observer.ObserveInt64(in.unattemptedAge, int64(age.Seconds()))
-	}
-
-	if lag, err := db.SightedInvestigationLag(cctx); err != nil {
-		slog.Warn("sighted investigation wait unavailable this scrape", "error", err)
-	} else {
-		observer.ObserveInt64(in.sightedInvestigationLag, int64(lag.Seconds()))
-		// The legacy tables keep no report times to measure a stall from, so
-		// the page alert keeps its old meaning here: the oldest wait.
-		observer.ObserveInt64(in.sightedStall, int64(lag.Seconds()))
-	}
-
-	if lag, err := db.SightedPickupLag(cctx); err != nil {
-		slog.Warn("sighted pickup lag unavailable this scrape", "error", err)
-	} else {
-		observer.ObserveInt64(in.sightedPickupLag, int64(lag.Seconds()))
-	}
-
-	// Same treatment as unattempted_age: log rather than swallow, because a
-	// silently absent series reads as "nothing abandoned" on every
-	// dashboard it appears on. The grace is well past the slowest recovery
-	// chain (mirrors, Wayback, jsDelivr, unpkg, Software Heritage,
-	// socket.dev), so an in-flight attempt is never counted.
-	if n, _, err := db.AcquisitionsRetiredWithoutOutcome(cctx, retiredOutcomeGrace); err != nil {
-		slog.Warn("retired-without-outcome count unavailable; the abandonment alert has no data this scrape", "error", err)
-	} else {
-		observer.ObserveInt64(in.retiredNoOutcome, n)
-	}
-
-	rates := wd.analysisRates(cctx)
-	observer.ObserveFloat64(in.analysisRate, float64(rates.TopLevel-rates.Rescans)/analysisRateWindow.Seconds(),
-		metric.WithAttributes(attribute.String("tier", scanClasses[classFirst])))
-	observer.ObserveFloat64(in.analysisRate, float64(rates.Rescans)/analysisRateWindow.Seconds(),
-		metric.WithAttributes(attribute.String("tier", scanClasses[classRescan])))
-
-	if h, ok := wd.workflowHealth(cctx); ok {
-		observer.ObserveInt64(in.cleavePending, h.PendingCleave)
-		observeAge(observer, in.addedAge, now, h.LatestAdded)
-		observeAge(observer, in.analyzedAge, now, h.LatestAnalyzed)
-		if !h.LatestAdded.IsZero() && !h.LatestReady.IsZero() {
-			observer.ObserveFloat64(in.readyLag, max(h.LatestAdded.Sub(h.LatestReady).Seconds(), 0))
-		}
 	}
 }
 

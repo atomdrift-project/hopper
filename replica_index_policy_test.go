@@ -48,24 +48,3 @@ func TestUnreplicatedTablesAreLoggedVerdictTables(t *testing.T) {
 		}
 	}
 }
-
-// TestReplicaRoleOmitsPrimaryIndexes pins what the policy still decides: the
-// primary-only DDL runs on a primary and never on a replica, and neither role
-// builds the retired training indexes on the legacy public.samples.
-func TestReplicaRoleOmitsPrimaryIndexes(t *testing.T) {
-	for _, replica := range []bool{false, true} {
-		db := &DB{}
-		db.SetReplicaIndexPolicy(replica)
-		joined := strings.Join(db.pgMigrationsForRole(), "\n")
-		for _, ddl := range pgPrimaryIndexMigrations() {
-			if strings.Contains(joined, ddl) == replica {
-				t.Errorf("replica=%v: incorrect inclusion of %q", replica, ddl)
-			}
-		}
-		for _, retired := range []string{"idx_samples_training_hash", "samples_training_hash_stats", "ANALYZE public.samples"} {
-			if strings.Contains(joined, retired) {
-				t.Errorf("replica=%v: migrations still name %s", replica, retired)
-			}
-		}
-	}
-}

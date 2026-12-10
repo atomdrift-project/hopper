@@ -66,8 +66,6 @@ func (d *tokenDigest) matches(presented []byte) bool {
 // String keeps the digest out of log lines and %v formatting.
 func (*tokenDigest) String() string { return "tokenDigest(<redacted>)" }
 
-// readTokenFile returns the first non-empty, trimmed line of path.
-
 // loadTokenDigest reads the token at path and returns its digest.
 //
 // Every failure is an error rather than a nil digest: an operator who asked

@@ -15,7 +15,7 @@ import (
 // is emitted only after the full parent walk succeeds. Unknown ancestry is an
 // error, not a clear reputation. Consumers can safely fail closed on old servers.
 func (s *apiServer) handleSightingsAncestry(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil && s.results == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}

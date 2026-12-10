@@ -60,10 +60,6 @@ func checkGauntletRunAPI(t *testing.T, api *apiServer) {
 	}
 }
 
-func TestGauntletRunAPILegacy(t *testing.T) {
-	checkGauntletRunAPI(t, newTriageAPI(t, t.Context()))
-}
-
 func TestGauntletRunAPIStore(t *testing.T) {
 	api, _, _ := verdictAPI(t)
 	checkGauntletRunAPI(t, api)

@@ -18,8 +18,6 @@ import (
 )
 
 // results.go stores a worker's result in the verdict schema (store).
-// handleResult hands a result here when apiServer.results is set; until the
-// migration it is not, and results go to DB.StoreResult as before.
 //
 // A version 8 body (Content-Type application/x-ndjson) is decoded by
 // scanresult.Decode. Anything else is a version 7 JSON object, converted by

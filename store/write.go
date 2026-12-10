@@ -176,10 +176,7 @@ func (st *Store) write(ctx context.Context, files []scanresult.File) (Stats, err
 			st.cascade(ctx, w.ids[0])
 		}
 	}
-	if w.moved {
-		w.policyChanges = append(w.policyChanges, w.ids[0])
-	}
-	st.notify(ctx, "verdict", w.policyChanges)
+	st.notify(ctx, "verdict", w.reclassed)
 	return w.stats, nil
 }
 
@@ -203,12 +200,11 @@ type writer struct {
 	same    []bool       // files[i]'s line is the stored opinion, and would write nothing (sameAs)
 	stale   []int        // files whose type or size the scan sets, as first read; lock sets them
 	outcome []conclusion // what this scan concluded about files[i]
-	// policyChanges are changes that can affect even a member's independent lookup.
-	policyChanges []int64
-	stats         Stats
-	// moved is set when the artifact's atomscan verdict replaced one of
-	// another class or level.
-	moved bool
+	// reclassed are the files whose served severity (servedClassSQL) this
+	// write changed, the artifact's or a member's: a lookup of any of them
+	// now answers otherwise.
+	reclassed []moved
+	stats     Stats
 	// labelled is set when the scanned artifact is labelled good or bad.
 	labelled bool
 }
@@ -607,7 +603,7 @@ func (w *writer) verdicts(ctx context.Context) error {
 	// atomscan's and the other scanners' rows first, then the jurors': every
 	// writer takes them in that order, each part in key order, so two cannot
 	// deadlock.
-	n, err := w.upsert(ctx, &r.lead, reformed, func(id int64, old []byte, rose bool, class *string, moved, policyMoved bool) {
+	n, err := w.upsert(ctx, &r.lead, reformed, func(id int64, old []byte, rose bool, class *string, from *string, to string) {
 		if report := w.files[r.file[id]].Report; report != nil && !bytes.Equal(old, report) {
 			w.stats.Reports++
 			w.stats.ReportsUnchanged--
@@ -617,12 +613,10 @@ func (w *writer) verdicts(ctx context.Context) error {
 		if rose {
 			w.rose[id] = *class
 		}
-		// The scanned artifact now grades otherwise: what lookups of it
-		// return has changed. A member's own lookups are rare, and an
-		// archive it now makes worse is rescanned (rose) and announced then.
-		w.moved = w.moved || (moved && id == w.ids[0])
-		if policyMoved {
-			w.policyChanges = append(w.policyChanges, id)
+		// A lookup of the file is now served another severity. Nothing
+		// was cached about a file that had no verdict (from is nil).
+		if from != nil && *from != to {
+			w.reclassed = append(w.reclassed, moved{from: *from, to: to, id: id})
 		}
 	})
 	if err != nil {
@@ -987,10 +981,11 @@ const refreshWindow = 720 * time.Hour
 // in the conflict clause covers a row another writer changed meanwhile.
 // A row whose digest is unchanged keeps its stored report, so a large one in
 // TOAST is not written again. written, if given, is told of each atomscan
-// row written, and whether it replaced a row of another class or level.
+// row written, with the severity a lookup was served from it before (nil
+// for a new row) and is served now (servedClassSQL).
 // upsert returns how many rows it wrote.
 func (w *writer) upsert(ctx context.Context, o *opinionRows, reformed []int64,
-	written func(id int64, oldDigest []byte, rose bool, class *string, moved, policyMoved bool),
+	written func(id int64, oldDigest []byte, rose bool, class, from *string, to string),
 ) (int64, error) {
 	if len(o.ids) == 0 {
 		return 0, nil
@@ -1013,26 +1008,23 @@ func (w *writer) upsert(ctx context.Context, o *opinionRows, reformed []int64,
 		           AND (verdicts.ruleset <> EXCLUDED.ruleset OR verdicts.formed_at < EXCLUDED.formed_at - `+refreshAge+`))
 		       OR (EXCLUDED.scanner_id = $9 AND EXCLUDED.sample_id = ANY($10)))
 		RETURNING sample_id, scanner_id, old.digest, coalesce(class > old.class, false), class::text,
-			old.sample_id IS NOT NULL AND (old.class, old.fires_at) IS DISTINCT FROM (class, fires_at),
-			old.sample_id IS NOT NULL AND
-			  (old.summary->'cutoff', old.summary->'by')
-			  IS DISTINCT FROM (verdicts.summary->'cutoff', verdicts.summary->'by')`,
+			CASE WHEN old.sample_id IS NOT NULL THEN `+servedClassSQL("old")+` END, `+servedClassSQL("new"),
 		o.ids, o.scanners, o.opinions, o.rulesets, o.times, o.digests, o.extras, lasting, atomscan, reformed, o.details)
 	if err != nil {
 		return 0, err
 	}
 	var (
-		id          int64
-		scanner     int16
-		old         []byte
-		rose        bool
-		class       *string
-		moved       bool
-		policyMoved bool
+		id      int64
+		scanner int16
+		old     []byte
+		rose    bool
+		class   *string
+		from    *string
+		to      string
 	)
-	tag, err := pgx.ForEachRow(rows, []any{&id, &scanner, &old, &rose, &class, &moved, &policyMoved}, func() error {
+	tag, err := pgx.ForEachRow(rows, []any{&id, &scanner, &old, &rose, &class, &from, &to}, func() error {
 		if written != nil && scanner == atomscan {
-			written(id, old, rose, class, moved, policyMoved)
+			written(id, old, rose, class, from, to)
 		}
 		return nil
 	})

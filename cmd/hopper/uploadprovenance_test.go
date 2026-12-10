@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/atomdrift-project/hopper"
+	"github.com/atomdrift-project/hopper/store"
 )
 
 // refreshSidecar builds an upload sidecar whose registry snapshot is tagged with
@@ -24,45 +24,6 @@ func refreshSidecar(sha string, size int, source string) *hopper.Sidecar {
 			SourceID: source, Format: "npm.packument", URL: "https://registry.npmjs.org/foo",
 			Status: hopper.MetadataComplete, Record: json.RawMessage(`{"tag":"` + source + `"}`),
 		},
-	}
-}
-
-// storedRegistrySource returns the registry source_id of the sidecar hopper
-// currently holds for sha, so a refresh can be checked by which snapshot won.
-func storedRegistrySource(t *testing.T, api *apiServer, sha string) string {
-	t.Helper()
-	raw, err := api.db.ProvenanceBySHA256(context.Background(), sha)
-	if err != nil {
-		t.Fatalf("ProvenanceBySHA256: %v", err)
-	}
-	var got hopper.Sidecar
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatalf("unmarshal stored sidecar: %v", err)
-	}
-	if got.Registry == nil {
-		t.Fatal("stored sidecar carries no registry record")
-	}
-	return got.Registry.SourceID
-}
-
-// TestProvenanceBackfillUnknownSampleIs404 pins the status for a backfill that
-// stored nothing. A 200 here told the producer its metadata had landed when no
-// row existed to attach it to, and scan's client — which only checks
-// status().is_success() — logged the no-op as a success.
-func TestProvenanceBackfillUnknownSampleIs404(t *testing.T) {
-	t.Parallel()
-	api := uploadAPI(t)
-	sum := sha256.Sum256([]byte("bytes hopper has never seen"))
-	sha := hex.EncodeToString(sum[:])
-
-	body, ct := provenanceOnlyUpload(t, mustJSON(t, refreshSidecar(sha, 27, "npm-new")))
-	w := postUpload(t, api, body, ct)
-
-	if w.Code != http.StatusNotFound {
-		t.Errorf("code = %d, want %d (nothing was stored)", w.Code, http.StatusNotFound)
-	}
-	if _, err := api.db.ProvenanceBySHA256(context.Background(), sha); err == nil {
-		t.Error("provenance stored for a sample hopper has no row for")
 	}
 }
 
@@ -110,45 +71,80 @@ func TestUploadWithBytesRefreshesProvenance(t *testing.T) {
 	}
 }
 
-// TestUploadRefreshesRowFromAnotherWriter covers an upload landing on a row some
-// other producer created first — the common shape when forager and a scan worker
-// reach the same artifact. The newer snapshot must win and the reported flag must
-// match what was stored.
-//
-// Note this does not discriminate the handler's own failed-lookup case, where it
-// warns and continues with no existing row for one that exists: reaching that
-// needs a fault-injection seam the concrete *hopper.DB does not offer. The
-// defense there is structural rather than pinned here — provenance_applied is
-// read back from the write instead of inferred from the lookup, so there is no
-// inference left to be wrong.
-func TestUploadRefreshesRowFromAnotherWriter(t *testing.T) {
+// TestUploadShapesAgreeOnProvenance is the invariant the two shapes kept
+// breaking: for bytes hopper already holds, sending the sidecar with the file
+// and sending it alone must leave the same sidecar stored. The producer that
+// sends more must never accomplish less.
+func TestUploadShapesAgreeOnProvenance(t *testing.T) {
 	t.Parallel()
-	api := uploadAPI(t)
-	file := []byte("bytes another producer inserted first")
+	file := []byte("shared dependency bytes")
 	sum := sha256.Sum256(file)
 	sha := hex.EncodeToString(sum[:])
 
-	// Another writer lands the row (with an older snapshot) first.
-	seeded := uploadSample(sha, "foo-1.0.0.tgz", "incoming/uploads/seeded.tgz",
-		int64(len(file)), refreshSidecar(sha, len(file), "npm-old"))
-	if err := api.db.InsertSample(context.Background(), seeded); err != nil {
-		t.Fatalf("seed row: %v", err)
+	// Seed each server identically, then refresh through the two shapes.
+	seed := func(t *testing.T) *apiServer {
+		t.Helper()
+		api := uploadAPI(t)
+		body, ct := multipartUpload(t, mustJSON(t, refreshSidecar(sha, len(file), "npm-old")), file, true)
+		if w := postUpload(t, api, body, ct); w.Code != http.StatusOK {
+			t.Fatalf("seed upload: code=%d body=%s", w.Code, w.Body.String())
+		}
+		return api
 	}
 
+	withBytes := seed(t)
 	body, ct := multipartUpload(t, mustJSON(t, refreshSidecar(sha, len(file), "npm-new")), file, true)
+	if w := postUpload(t, withBytes, body, ct); w.Code != http.StatusOK {
+		t.Fatalf("refresh with bytes: code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	sidecarOnly := seed(t)
+	body2, ct2 := provenanceOnlyUpload(t, mustJSON(t, refreshSidecar(sha, len(file), "npm-new")))
+	if w := postUpload(t, sidecarOnly, body2, ct2); w.Code != http.StatusOK {
+		t.Fatalf("refresh without bytes: code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	if a, b := storedRegistrySource(t, withBytes, sha), storedRegistrySource(t, sidecarOnly, sha); a != b {
+		t.Errorf("upload shapes disagree: with bytes stored %q, sidecar-only stored %q", a, b)
+	}
+}
+
+// storedRegistrySource is the registry source_id of the sidecar the store holds
+// for sha.
+func storedRegistrySource(t *testing.T, api *apiServer, sha string) string {
+	t.Helper()
+	raw, err := api.results.Provenance(t.Context(), digestOf(sha))
+	if err != nil {
+		t.Fatalf("Provenance: %v", err)
+	}
+	var got hopper.Sidecar
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal stored sidecar: %v", err)
+	}
+	if got.Registry == nil {
+		t.Fatal("stored sidecar carries no registry record")
+	}
+	return got.Registry.SourceID
+}
+
+// TestProvenanceBackfillUnknownSampleIs404 pins the status for a backfill that
+// stored nothing. A 200 here told the producer its metadata had landed when no
+// row existed to attach it to, and scan's client — which only checks
+// status().is_success() — logged the no-op as a success.
+func TestProvenanceBackfillUnknownSampleIs404(t *testing.T) {
+	t.Parallel()
+	api := uploadAPI(t)
+	sum := sha256.Sum256([]byte("bytes hopper has never seen"))
+	sha := hex.EncodeToString(sum[:])
+
+	body, ct := provenanceOnlyUpload(t, mustJSON(t, refreshSidecar(sha, 27, "npm-new")))
 	w := postUpload(t, api, body, ct)
-	if w.Code != http.StatusOK {
-		t.Fatalf("upload: code=%d body=%s", w.Code, w.Body.String())
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("code = %d, want %d (nothing was stored)", w.Code, http.StatusNotFound)
 	}
-	var got uploadResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if !got.ProvenanceApplied {
-		t.Error("provenance_applied = false, want true — a row matched and was refreshed")
-	}
-	if src := storedRegistrySource(t, api, sha); src != "npm-new" {
-		t.Errorf("stored registry source_id = %q, want %q", src, "npm-new")
+	if _, err := api.results.Provenance(t.Context(), digestOf(sha)); err == nil {
+		t.Error("provenance stored for a sample hopper has no row for")
 	}
 }
 
@@ -189,7 +185,7 @@ func TestUploadAdoptsDiscoveryFeedFromLaterProducer(t *testing.T) {
 		t.Fatalf("forager upload: code=%d body=%s", w.Code, w.Body.String())
 	}
 
-	raw, err := api.db.ProvenanceBySHA256(context.Background(), sha)
+	raw, err := api.results.Provenance(t.Context(), digestOf(sha))
 	if err != nil {
 		t.Fatalf("ProvenanceBySHA256: %v", err)
 	}
@@ -208,40 +204,44 @@ func TestUploadAdoptsDiscoveryFeedFromLaterProducer(t *testing.T) {
 	}
 }
 
-// TestUploadShapesAgreeOnProvenance is the invariant the two shapes kept
-// breaking: for bytes hopper already holds, sending the sidecar with the file
-// and sending it alone must leave the same sidecar stored. The producer that
-// sends more must never accomplish less.
-func TestUploadShapesAgreeOnProvenance(t *testing.T) {
+// TestUploadRefreshesRowFromAnotherWriter covers an upload landing on a row some
+// other producer created first — the common shape when forager and a scan worker
+// reach the same artifact. The newer snapshot must win and the reported flag must
+// match what was stored.
+//
+// Note this does not discriminate the handler's own failed-lookup case, where it
+// warns and continues with no existing row for one that exists: reaching that
+// needs a fault-injection seam the store does not offer. The
+// defense there is structural rather than pinned here — provenance_applied is
+// read back from the write instead of inferred from the lookup, so there is no
+// inference left to be wrong.
+func TestUploadRefreshesRowFromAnotherWriter(t *testing.T) {
 	t.Parallel()
-	file := []byte("shared dependency bytes")
+	api := uploadAPI(t)
+	file := []byte("bytes another producer inserted first")
 	sum := sha256.Sum256(file)
 	sha := hex.EncodeToString(sum[:])
 
-	// Seed each server identically, then refresh through the two shapes.
-	seed := func(t *testing.T) *apiServer {
-		t.Helper()
-		api := uploadAPI(t)
-		body, ct := multipartUpload(t, mustJSON(t, refreshSidecar(sha, len(file), "npm-old")), file, true)
-		if w := postUpload(t, api, body, ct); w.Code != http.StatusOK {
-			t.Fatalf("seed upload: code=%d body=%s", w.Code, w.Body.String())
-		}
-		return api
+	// Another writer lands the row (with an older snapshot) first.
+	seeded := uploadSample(sha, "foo-1.0.0.tgz", "incoming/uploads/seeded.tgz",
+		int64(len(file)), refreshSidecar(sha, len(file), "npm-old"))
+	if _, err := ingest(t.Context(), api.results, []*hopper.Sample{seeded}, store.QueueUpload); err != nil {
+		t.Fatalf("seed row: %v", err)
 	}
 
-	withBytes := seed(t)
 	body, ct := multipartUpload(t, mustJSON(t, refreshSidecar(sha, len(file), "npm-new")), file, true)
-	if w := postUpload(t, withBytes, body, ct); w.Code != http.StatusOK {
-		t.Fatalf("refresh with bytes: code=%d body=%s", w.Code, w.Body.String())
+	w := postUpload(t, api, body, ct)
+	if w.Code != http.StatusOK {
+		t.Fatalf("upload: code=%d body=%s", w.Code, w.Body.String())
 	}
-
-	sidecarOnly := seed(t)
-	body2, ct2 := provenanceOnlyUpload(t, mustJSON(t, refreshSidecar(sha, len(file), "npm-new")))
-	if w := postUpload(t, sidecarOnly, body2, ct2); w.Code != http.StatusOK {
-		t.Fatalf("refresh without bytes: code=%d body=%s", w.Code, w.Body.String())
+	var got uploadResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response: %v", err)
 	}
-
-	if a, b := storedRegistrySource(t, withBytes, sha), storedRegistrySource(t, sidecarOnly, sha); a != b {
-		t.Errorf("upload shapes disagree: with bytes stored %q, sidecar-only stored %q", a, b)
+	if !got.ProvenanceApplied {
+		t.Error("provenance_applied = false, want true — a row matched and was refreshed")
+	}
+	if src := storedRegistrySource(t, api, sha); src != "npm-new" {
+		t.Errorf("stored registry source_id = %q, want %q", src, "npm-new")
 	}
 }

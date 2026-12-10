@@ -71,7 +71,7 @@ func run(t *testing.T, c *Client, f *fake, want, settled int64) counts {
 	// Let the last answer be counted before stopping.
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		c.mu.Lock()
-		n := c.interval.flushed + c.interval.failed
+		n := total(c.interval.flushed) + total(c.interval.failed)
 		c.mu.Unlock()
 		if n >= settled {
 			break
@@ -82,6 +82,15 @@ func run(t *testing.T, c *Client, f *fake, want, settled int64) counts {
 	c.mu.Unlock()
 	cancel()
 	<-done
+	return n
+}
+
+// total sums a count over every why.
+func total(m map[string]int64) int64 {
+	var n int64
+	for _, v := range m {
+		n += v
+	}
 	return n
 }
 
@@ -97,7 +106,8 @@ func TestFlushByDigestAndRelease(t *testing.T) {
 	c.Flush(t.Context(), []store.Change{change, {SHA256: []byte{0x01}, Why: "label"}})
 
 	n := run(t, c, f, 3, 3)
-	want := []string{"sha256=abcd", "purl=pkg%3Anpm%2F%2540oh-my-pi%2Fsnapcompact%4019.4.1", "sha256=01"}
+	// The review, queued last, is sent first.
+	want := []string{"sha256=01", "sha256=abcd", "purl=pkg%3Anpm%2F%2540oh-my-pi%2Fsnapcompact%4019.4.1"}
 	if !slices.Equal(f.got, want) {
 		t.Errorf("flushed %q, want %q", f.got, want)
 	}
@@ -106,7 +116,8 @@ func TestFlushByDigestAndRelease(t *testing.T) {
 			t.Errorf("Authorization %q", a)
 		}
 	}
-	if n.queued["verdict"] != 2 || n.queued["label"] != 1 || n.flushed != 3 || n.evicted != 9 || n.failed != 0 {
+	if n.queued["verdict"] != 2 || n.queued["label"] != 1 || n.flushed["verdict"] != 2 || n.flushed["label"] != 1 ||
+		n.evicted != 9 || total(n.failed) != 0 {
 		t.Errorf("counts %+v", n)
 	}
 }
@@ -118,7 +129,7 @@ func TestFlushRetriesWhatBeamlineFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Flush(t.Context(), []store.Change{{SHA256: []byte{0x01}, Why: "label"}})
-	if n := run(t, c, f, 2, 1); n.flushed != 1 || n.failed != 0 {
+	if n := run(t, c, f, 2, 1); n.flushed["label"] != 1 || total(n.failed) != 0 {
 		t.Errorf("counts %+v, want one flush after a retry", n)
 	}
 }
@@ -131,7 +142,7 @@ func TestFlushDoesNotRetryARefusal(t *testing.T) {
 	}
 	c.Flush(t.Context(), []store.Change{{SHA256: []byte{0x01}, Why: "label"}})
 	n := run(t, c, f, 1, 1)
-	if len(f.got) != 1 || n.failed != 1 || n.flushed != 0 {
+	if len(f.got) != 1 || n.failed["label"] != 1 || total(n.flushed) != 0 {
 		t.Errorf("%d requests, counts %+v; want one refused flush", len(f.got), n)
 	}
 }
@@ -141,10 +152,44 @@ func TestFullQueueDrops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.queue = make(chan string, 1)
+	c.labels = make(chan flush, 1)
 	c.Flush(t.Context(), []store.Change{{SHA256: []byte{0x01}, Why: "label"}, {SHA256: []byte{0x02}, Why: "label"}})
-	if c.interval.queued["label"] != 1 || c.interval.dropped != 1 || len(c.queue) != 1 {
-		t.Errorf("counts %+v, queue %d; want one queued and one dropped", c.interval, len(c.queue))
+	if c.interval.queued["label"] != 1 || c.interval.dropped["label"] != 1 || len(c.labels) != 1 {
+		t.Errorf("counts %+v, queue %d; want one queued and one dropped", c.interval, len(c.labels))
+	}
+}
+
+// Rescans that fill their queue drop rescans, never a review: on 2026-12-09
+// they shared one queue, and the reviews behind the rescans were dropped.
+func TestFullVerdictQueueKeepsReviews(t *testing.T) {
+	c, err := New("https://beamline.example", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.verdicts = make(chan flush, 1)
+	c.Flush(t.Context(), []store.Change{
+		{SHA256: []byte{0x01}, Why: "verdict"},
+		{SHA256: []byte{0x02}, Why: "verdict"},
+		{SHA256: []byte{0x03}, Why: "label", From: "none", To: "bad"},
+	})
+	if c.interval.dropped["verdict"] != 1 || c.interval.dropped["label"] != 0 || len(c.labels) != 1 {
+		t.Fatalf("counts %+v; want one rescan dropped and the review queued", c.interval)
+	}
+	if got := <-c.labels; got.locator != "sha256=03" || got.from != "none" || got.to != "bad" {
+		t.Errorf("queued %+v", got)
+	}
+}
+
+// A review of a file whose rescan is already queued is queued too, so it
+// does not wait behind the rescans.
+func TestReviewNotHeldBehindQueuedRescan(t *testing.T) {
+	c, err := New("https://beamline.example", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Flush(t.Context(), []store.Change{{SHA256: []byte{0x01}, Why: "verdict"}, {SHA256: []byte{0x01}, Why: "label"}})
+	if len(c.verdicts) != 1 || len(c.labels) != 1 {
+		t.Errorf("queues label %d, verdict %d; want one each", len(c.labels), len(c.verdicts))
 	}
 }
 

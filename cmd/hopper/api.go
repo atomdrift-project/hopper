@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -37,7 +36,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	"golang.org/x/sync/singleflight"
 )
 
 // apiServer handles the pull-based work API. Workers claim jobs from
@@ -47,18 +45,14 @@ import (
 // workerTracker (see below).
 type apiServer struct {
 	hopperStart     time.Time
-	db              *hopper.DB
 	progress        *loadProgress
 	extractSem      chan struct{}
 	resultSem       chan struct{}
 	workerResultSem chan struct{}
 	triageSem       chan struct{}
 	extractCache    *extractCache
-	// results, when set, stores results in the verdict schema instead of
-	// through db.StoreResult; see results.go. Unset until the migration.
-	results *store.Store
-	// resultStores collapses concurrent stores of the same sha; see storeResult.
-	resultStores  singleflight.Group
+	// results is the verdict store; nil until the server is wired.
+	results       *store.Store
 	traitsVersion atomic.Pointer[string]
 	tracker       *workerTracker
 	// relay, when non-nil on a readOnly instance, proxies client-facing
@@ -76,24 +70,14 @@ type apiServer struct {
 	// Pointer-bearing, so it sits with the pointers above the scalars.
 	emptyTierWarnedAt map[string]time.Time
 	// tiers counts claims per ladder tier for the dashboard's ladder panel.
-	tiers tierActivity
-	// depthsAt/depthsMu/depthsVal cache the rescan depths for the "no work
-	// available" log line (see cachedRescanDepths). Split across the
-	// pointer/scalar boundary this struct keeps: time.Time carries a *Location,
-	// the mutex and the counts carry nothing. Zero value is a cold cache, so an
-	// apiServer built as a bare struct literal still works.
-	depthsAt            time.Time
-	dataRoot            string
-	allowedDirs         []string
-	forceRescanPrefixes []string
-	requiredMounts      []string
-	emptyTierMu         sync.Mutex
-	depthsMu            sync.Mutex
-	triageSemOnce       sync.Once
-	depthsVal           hopper.RescanDepths
-	rescanAge           time.Duration
-	ready               atomic.Bool
-	datasetIncomplete   bool
+	tiers             tierActivity
+	dataRoot          string
+	allowedDirs       []string
+	requiredMounts    []string
+	emptyTierMu       sync.Mutex
+	triageSemOnce     sync.Once
+	ready             atomic.Bool
+	datasetIncomplete bool
 	// serving marks a process that stays up to answer requests after the load
 	// finishes, rather than exiting when the walk does. It is the lifetime of
 	// the process, so it is what the background tasks (queue metrics, the
@@ -283,7 +267,7 @@ const maxClientErrorRunes = 120
 // Claims are now in-memory only. Durability does not matter: the worst case
 // of losing claim state (Hopper restart, crash, in-memory eviction) is that
 // two workers analyze the same file. Cleave/litmus analysis is deterministic-
-// ish and UpdateCleaveResult is idempotent, so a duplicate is wasted CPU, not
+// ish and recording a result is idempotent, so a duplicate is wasted CPU, not
 // corruption. Hopper restart actually improves recovery here — old DB-stored
 // claims used to block re-claim for up to 30 minutes.
 type workerTracker struct {
@@ -460,34 +444,6 @@ func (wt *workerTracker) releaseMany(shas []string) {
 	}
 }
 
-// releaseOwned drops the claims this worker actually holds and returns the
-// shas that were dropped, so the caller can log exactly what went back.
-//
-// Ownership is enforced the same way renewClaims enforces it: a sha claimed by
-// another worker is ignored rather than dropped, so a stale or spoofed release
-// cannot return someone else's in-flight work to the queue.
-func (wt *workerTracker) releaseOwned(worker string, shas []string) []string {
-	if len(shas) == 0 {
-		return nil
-	}
-	wt.mu.Lock()
-	defer wt.mu.Unlock()
-	dropped := make([]string, 0, len(shas))
-	for _, sha := range shas {
-		c, ok := wt.claims[sha]
-		if !ok || c.worker != worker {
-			continue
-		}
-		delete(wt.claims, sha)
-		wt.decrementActiveLocked(worker)
-		if ws := wt.workers[worker]; ws != nil {
-			ws.Released++
-		}
-		dropped = append(dropped, sha)
-	}
-	return dropped
-}
-
 // oldestPerWorker returns the oldest active claim per worker name, dropping
 // claims older than maxAge from the map as it walks. The dashboard calls
 // this on every render — there is no separate sweep goroutine.
@@ -655,26 +611,6 @@ type lastSeenSignals struct {
 	load1   float64
 }
 
-// shouldUpsertWorker reports whether the workers-table heartbeat row for the
-// named worker should be re-persisted, and stamps the time if so. The DB row
-// is purely for crash inspection — the dashboard reads from this tracker —
-// so it can lag the in-memory view by a few tens of seconds without harm.
-// Without this throttle every /v1/work/next does a WAL-flushed write.
-func (wt *workerTracker) shouldUpsertWorker(name string, interval time.Duration) bool {
-	wt.mu.Lock()
-	defer wt.mu.Unlock()
-	ws := wt.workers[name]
-	if ws == nil {
-		return true // first sighting; let the caller persist
-	}
-	now := time.Now()
-	if now.Sub(ws.LastUpserted) < interval {
-		return false
-	}
-	ws.LastUpserted = now
-	return true
-}
-
 // claimLimit returns how many more jobs the worker may claim right now.
 // Workers that have never returned a result are capped by their active
 // (unreturned) claim count — they can hold up to maxClaimCount jobs at once
@@ -708,43 +644,6 @@ func (wt *workerTracker) traits(name string) string {
 		return ws.Traits
 	}
 	return ""
-}
-
-// attribution returns what the named worker last reported running, as the
-// [hopper.ResultAttribution] stamped on the results it submits. One read lock,
-// no allocation beyond the struct: the result path calls it once per store.
-//
-// Version and traits arrive as unvalidated poll query parameters, so they are
-// bounded here, before they reach a column every stored result writes. A
-// worker the tracker no longer holds (hopper restarted between its poll and its
-// result) is still credited by name, with the versions left empty rather than
-// guessed.
-func (wt *workerTracker) attribution(name string) hopper.ResultAttribution {
-	by := hopper.ResultAttribution{Worker: name}
-	wt.mu.RLock()
-	if ws, ok := wt.workers[name]; ok {
-		by.Version, by.Traits = ws.Version, ws.Traits
-	}
-	wt.mu.RUnlock()
-	by.Version = boundedAttribution(by.Version)
-	by.Traits = boundedAttribution(by.Traits)
-	return by
-}
-
-// maxAttributionLen bounds a self-reported version string. Real values are a
-// semver or a short hash; the bound exists so a hostile or broken poll cannot
-// make every result it submits write a large string into samples.
-const maxAttributionLen = 64
-
-// boundedAttribution keeps the printable-ASCII prefix of s, up to
-// maxAttributionLen bytes — the same alphabet validWorkerName admits.
-func boundedAttribution(s string) string {
-	for i := range len(s) {
-		if i == maxAttributionLen || s[i] <= ' ' || s[i] > '~' {
-			return s[:i]
-		}
-	}
-	return s
 }
 
 func (wt *workerTracker) activeClaims(name string) int {
@@ -828,9 +727,6 @@ func (wt *workerTracker) trimClaimsLocked(name string, keep int) int {
 	}
 	return dropped
 }
-
-// namedWorkerStats is workerStats with the worker name attached.
-//
 
 // namedWorkerStats pairs a worker's name with its stats for the dashboard
 // snapshot. Embedded field first per Go style; the optimal-alignment ordering
@@ -1026,7 +922,7 @@ func (s *apiServer) handleReplicaStatus(w http.ResponseWriter, r *http.Request) 
 	body := map[string]any{"replica": s.readOnly}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	switch lag, known, err := s.db.ReplicationLag(ctx); {
+	switch lag, known, err := s.results.ReplicationLag(ctx); {
 	case err != nil:
 		// Said out loud rather than hidden: a reader deciding whether to trust
 		// an absence has to be able to tell "current" from "cannot say", and it
@@ -1124,11 +1020,6 @@ const (
 	noWorkDepthsTimeout = 10 * time.Second
 	minCandidates       = 32
 
-	// workerUpsertInterval throttles DB heartbeat writes per worker so a
-	// busy worker polling several times per second doesn't generate a
-	// matching write storm to the workers table.
-	workerUpsertInterval = 30 * time.Second
-
 	// maxUploadBytes caps the artifact bytes in an /v1/intake/upload. Raised from
 	// 100 MiB to 8 GiB on 2026-08-27: registry dependencies routinely exceed
 	// 100 MiB (tensorflow wheels, platform-specific npm binaries, AUR
@@ -1201,65 +1092,6 @@ const (
 	legacyUploadForager = "unknown/forager"
 )
 
-// uploadRootFor picks the destination tree for a new upload from the producer
-// recorded in its provenance sidecar: "scan+<host>" (worker mirroring or the
-// --hopper CLI) and "prism" get their own roots, and everything else — other
-// collectors, and the deprecated raw-body path that carries no sidecar at all —
-// keeps the legacy root. Unattributable bytes therefore never land in a tree a
-// promoting daemon watches.
-func uploadRootFor(prov *hopper.Sidecar) string {
-	if prov == nil {
-		return uploadDir
-	}
-	collector := prov.Fetch.Collector
-	// The producer identity is the part before the instance suffix
-	// ("scan+galadriel" -> "scan", "forager+0a45da17" -> "forager").
-	if i := strings.IndexByte(collector, '+'); i >= 0 {
-		collector = collector[:i]
-	}
-	collector = strings.ToLower(strings.TrimSpace(collector))
-	switch collector {
-	case "scan":
-		return uploadDirScan
-	case "prism":
-		return uploadDirPrism
-	case "forager":
-		return uploadDirForager
-	default:
-		return uploadDir
-	}
-}
-
-// uploadRoots are current and legacy upload trees. Used to decide whether a
-// re-uploaded sha already sits in an upload tree (and must stay there) or lives
-// elsewhere in the pool entirely.
-var uploadRoots = []string{
-	uploadDir, uploadDirScan, uploadDirPrism, uploadDirForager,
-	legacyUploadDir, legacyUploadScan, legacyUploadPrism, legacyUploadForager,
-}
-
-// existingUploadDir returns the directory of an already-stored sample when it
-// sits in one of the upload trees, else "". A sha parked in an upload tree keeps
-// its directory on re-upload: re-sending the same bytes (a legacy
-// unknown/uploads/ row re-sent by scan now that it routes to unknown/scan/, or a
-// producer retrying) must be idempotent, not a second copy in another tree that
-// the single row can only point at one of. Rows outside the upload trees
-// (already promoted, foraged) return "" and fall through to the producer's root,
-// exactly as they did when every upload shared one directory.
-func existingUploadDir(existingPath string) string {
-	// path.Dir("") is ".", so an absent path falls out here too.
-	dir := path.Dir(filepath.ToSlash(existingPath))
-	if dir == "." {
-		return ""
-	}
-	for _, root := range uploadRoots {
-		if dir == root || strings.HasPrefix(dir, root+"/") {
-			return dir
-		}
-	}
-	return ""
-}
-
 // validWorkerName checks that the name is non-empty, <= maxWorkerNameLen,
 // and contains only printable ASCII without control chars or whitespace tricks.
 func validWorkerName(name string) bool {
@@ -1317,10 +1149,6 @@ func parseWorkerTools(values []string) (string, *workerToolSet) {
 		}
 	}
 	return strings.Join(canonical, ","), &tools
-}
-
-func workerCanAnalyzeFileType(fileType string, tools *workerToolSet) bool {
-	return workerCanAnalyzeFile(fileType, "", tools)
 }
 
 func workerCanAnalyzeFile(fileType, filePath string, tools *workerToolSet) bool {
@@ -1729,7 +1557,7 @@ func parseWorkForm(w http.ResponseWriter, r *http.Request) bool {
 // worker's parameters as a form; 200 with {"jobs": […]}, empty when there is
 // nothing for it.
 func (s *apiServer) handleNext(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
+	if s.results == nil {
 		v1Error(w, http.StatusServiceUnavailable, "starting", "Starting.")
 		return
 	}
@@ -1772,16 +1600,6 @@ func (s *apiServer) handleNext(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), apiQueryTimeout)
 	defer cancel()
 
-	// Persist worker heartbeat to DB for crash recovery, throttled. The
-	// dashboard reads live worker state from the in-memory tracker; the DB
-	// row is only for post-crash inspection.
-	if s.results == nil && s.tracker.shouldUpsertWorker(worker, workerUpsertInterval) {
-		wk := hopper.Worker{Name: worker, Slots: slots, Version: p.version, Traits: p.traits}
-		if err := s.db.UpsertWorker(ctx, wk); err != nil {
-			slog.Debug("upsert worker failed", "worker", worker, "error", err)
-		}
-	}
-
 	jobs, err := s.claimJobs(ctx, worker, count, p.toolCaps, p.maxBytes, slots, p.llm)
 	if err != nil {
 		slog.Error("claim jobs failed", "worker", worker, "error", err)
@@ -1789,61 +1607,11 @@ func (s *apiServer) handleNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(jobs) == 0 && s.results != nil {
+	if len(jobs) == 0 {
 		s.logQueueEmpty(ctx, worker)
 		recordWorkPoll(r.Context(), "empty")
 		v1WriteJSON(w, http.StatusOK, map[string]any{"jobs": []any{}})
 		return
-	}
-	if len(jobs) == 0 {
-		// Per-tier, because "the ladder gave this worker nothing" is answered by
-		// which tiers were empty, not by one total. Cached: see cachedRescanDepths.
-		depths := s.cachedRescanDepths(ctx, worker)
-
-		slog.Info("no work available", "worker", worker,
-			"active_claims", s.tracker.activeClaims(worker),
-			"traits_version", s.TraitsVersion(),
-			"rescan_age", s.rescanAge,
-			"rescan_forced", depths.Forced,
-			"rescan_repair", depths.Repair,
-			"rescan_age_queue", depths.Age,
-			"force_rescan_prefixes", len(s.forceRescanPrefixes))
-		recordWorkPoll(r.Context(), "empty")
-		v1WriteJSON(w, http.StatusOK, map[string]any{"jobs": []any{}})
-		return
-	}
-
-	// Every job here is already validated: claimJobs drops unservable rows
-	// inside each tier so an unservable tier cannot mask the ones below it.
-	//
-	// Count this hand-out against each sample. Poison samples that wedge a
-	// worker never report a result, so the attempt counter is the only signal
-	// that catches them; the reaper skips a sample once it crosses
-	// hopper.MaxClaimAttempts. Best-effort: a failed bump must not deny work.
-	// With the queue, its lease counted the hand-out and its read said which
-	// files carry provenance; neither needs a write or a probe here.
-	if s.results == nil {
-		claimedSHAs := make([]string, len(jobs))
-		for i := range jobs {
-			claimedSHAs[i] = jobs[i].SHA256
-		}
-		if err := s.db.IncrementAttempts(ctx, claimedSHAs); err != nil {
-			slog.Warn("increment claim attempts failed",
-				"worker", worker, "count", len(claimedSHAs), "error", err)
-		}
-
-		// Stamp which claimed samples carry a provenance sidecar, so the worker
-		// fetches the registry record (/v1/files/{sha256}/provenance) only for those.
-		// Best-effort: on a probe failure HasProvenance stays false and the
-		// worker simply skips the fetch — it never blocks handing out work.
-		if withProv, err := s.db.ShasWithProvenance(ctx, claimedSHAs); err != nil {
-			slog.Warn("provenance presence probe failed",
-				"worker", worker, "count", len(claimedSHAs), "error", err)
-		} else {
-			for i := range jobs {
-				jobs[i].HasProvenance = withProv[jobs[i].SHA256]
-			}
-		}
 	}
 
 	// Strip the data root to return relative paths. Workers join these
@@ -1881,7 +1649,7 @@ func (s *apiServer) handleNext(w http.ResponseWriter, r *http.Request) {
 // that is merely unreachable right now is released unmarked, so it comes back
 // when the mount does. Filters in place: the returned slice aliases jobs.
 func (s *apiServer) validateClaimJobs(ctx context.Context, jobs []hopper.ClaimJob, worker string) []hopper.ClaimJob {
-	// Nothing to validate against. openKnownSampleFile admits a path only if it
+	// Nothing to validate against. openClaimedFromStore admits a path only if it
 	// resolves under one of the discovered pool directories, so with none of
 	// them known every job would be rejected — and, where local disk is
 	// authoritative, every sample marked missing. That is a false verdict about
@@ -1901,18 +1669,7 @@ func (s *apiServer) validateClaimJobs(ctx context.Context, jobs []hopper.ClaimJo
 			unclaimSHAs = append(unclaimSHAs, j.SHA256)
 			continue
 		}
-		location := &hopper.Sample{SHA256: j.SHA256, Path: j.Path}
-		var (
-			f    *os.File
-			info os.FileInfo
-			err  error
-		)
-		if s.results != nil {
-			f, info, err = s.openClaimedFromStore(ctx, &j)
-			location.Path = j.Path
-		} else {
-			f, info, err = s.openKnownSampleFile(ctx, location, worker)
-		}
+		f, info, err := s.openClaimedFromStore(ctx, &j)
 		if err != nil {
 			if s.datasetIncomplete {
 				// Local disk is not authoritative in this mode — the file being
@@ -1952,7 +1709,6 @@ func (s *apiServer) validateClaimJobs(ctx context.Context, jobs []hopper.ClaimJo
 			continue
 		}
 		f.Close() //nolint:errcheck,gosec // probe handle; only the stat mattered
-		j.Path = location.Path
 		if j.SizeBytes > 0 && info.Size() != j.SizeBytes {
 			slog.Warn("claimed file size mismatch — file was likely replaced",
 				"worker", worker, "sha256", j.SHA256, "path", j.Path,
@@ -2041,61 +1797,6 @@ func resultBody(r *http.Request) (resultReader, error) {
 	}
 }
 
-// recordWorkerError applies a worker's self-reported analysis failure and
-// answers it. A permanent cause (unsupported type, missing bytes) marks skip so
-// the sample never re-enters the queue; anything else is recorded as a note and
-// left queueable. Either way the in-memory claim is dropped so the worker's slot
-// frees up. ctx is the store context, already detached from the request.
-func (s *apiServer) recordWorkerError(ctx context.Context, w http.ResponseWriter, req *resultRequest) {
-	clientErr := trimClientError(req.Error)
-
-	// Look up the sample path for more useful error logs.
-	samplePath := ""
-	if sample, err := retryDBAccess(ctx, "sample lookup for worker error", req.SHA256, func(ctx context.Context) (*hopper.Sample, error) {
-		return s.db.SampleBySHA256(ctx, req.SHA256)
-	}); err == nil {
-		samplePath = sample.Path
-	}
-
-	skip, permanent := classifyResultError(req.Error)
-	if permanent && s.datasetIncomplete && skip == "missing" {
-		// Dataset-incomplete mode: a worker that can't find the bytes locally
-		// says nothing about whether the sample exists in the corpus. Demote
-		// this to a transient error (recorded as a note, re-queued) instead of
-		// marking skip='missing', so the record stays trainable and the
-		// missing-marking never replicates to the primary.
-		permanent = false
-	}
-	if permanent {
-		// Permanent failure (unsupported file type, missing file, etc.) —
-		// mark so it's never queued again, but preserve the record.
-		if err := retryDBAccessNoValue(ctx, "mark permanent failure", req.SHA256, func(ctx context.Context) error {
-			return s.db.SetSkip(ctx, req.SHA256, skip)
-		}); err != nil {
-			slog.Error("mark permanent failure failed", "sha256", req.SHA256, "error", err)
-		} else {
-			slog.Info("marked sample", "sha256", req.SHA256,
-				"path", samplePath, "skip", skip, "reason", clientErr)
-		}
-	} else {
-		if err := retryDBAccessNoValue(ctx, "record analysis error", req.SHA256, func(ctx context.Context) error {
-			return s.db.SetNote(ctx, req.SHA256, clientErr)
-		}); err != nil {
-			slog.Error("record analysis error failed", "sha256", req.SHA256, "error", err)
-		}
-
-		slog.Warn("worker reported analysis error",
-			"worker", req.Worker, "sha256", req.SHA256, "path", samplePath, "error", clientErr)
-	}
-	s.progress.recordErrorf(1, "worker", "worker: %s: %s", req.SHA256, clientErr)
-	// Drop the in-memory claim so another worker can try it. Order matters:
-	// release decrements ActiveClaims, then recordResult bumps Errors.
-	s.tracker.release(req.SHA256)
-	s.tracker.recordResult(req.Worker, true)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true}) //nolint:errcheck,errchkjson // best-effort response
-}
-
 // decodeResultRequest reads and validates a worker result within the body limits.
 func decodeResultRequest(w http.ResponseWriter, r *http.Request) *resultRequest {
 	// Slow-loris defense: bound how long the (up to maxResultBodyBytes) body may
@@ -2109,7 +1810,7 @@ func decodeResultRequest(w http.ResponseWriter, r *http.Request) *resultRequest 
 	// decoder's own buffer, so peak memory matches reading the body outright —
 	// the only difference was that the buffer got there by repeated doubling,
 	// which profiled as the largest JSON allocation site in the process.
-	// See [hopper.DecodeJSONFrom].
+	// See [hopper.DecodeJSONFromSize].
 	rb, err := resultBody(r)
 	if err != nil {
 		slog.Warn("result rejected: bad content-encoding",
@@ -2150,7 +1851,7 @@ func decodeResultRequest(w http.ResponseWriter, r *http.Request) *resultRequest 
 
 // handleResult receives an analysis result from a worker.
 func (s *apiServer) handleResult(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
+	if s.results == nil {
 		v1Error(w, http.StatusServiceUnavailable, "starting", "Starting.")
 		return
 	}
@@ -2180,215 +1881,7 @@ func (s *apiServer) handleResult(w http.ResponseWriter, r *http.Request) {
 			"lane", lane, "remote", r.RemoteAddr, "waited_ms", waited.Milliseconds())
 	}
 	defer s.releaseResult(renewal)
-	if s.results != nil {
-		s.storeVerdicts(w, r, lane)
-		return
-	}
-	phaseStart := time.Now()
-	req := decodeResultRequest(w, r)
-	if req == nil {
-		return
-	}
-	recordResultPhase(r.Context(), "body", lane, time.Since(phaseStart))
-	req.Worker = qualifiedWorkerName(req.Worker, r.RemoteAddr)
-
-	// Once the result body is accepted, persist it independently of the
-	// client connection. Workers may time out or disconnect while Hopper is
-	// still doing DB work, and that must not discard completed analysis.
-	ctx, cancelStore := context.WithTimeout(context.WithoutCancel(r.Context()), resultStoreTimeout)
-	defer cancelStore()
-
-	if req.Error != "" {
-		s.recordWorkerError(ctx, w, req)
-		return
-	}
-
-	// Parse cleave result once — used for both storage and explosion.
-	parsed := hopper.ParseCleaveResult(req.SHA256, req.Raw)
-	if parsed.RootSHA != "" && parsed.RootSHA != req.SHA256 {
-		claimedPath := s.tracker.release(req.SHA256)
-		s.tracker.recordResult(req.Worker, true)
-		s.progress.recordErrorf(1, "identity", "result root sha mismatch: claimed %s reported %s", req.SHA256, parsed.RootSHA)
-
-		slog.Warn("result rejected: cleave root sha mismatch",
-			"worker", req.Worker, "claimed_sha256", req.SHA256,
-			"reported_sha256", parsed.RootSHA, "path", claimedPath)
-		v1Error(w, http.StatusUnprocessableEntity, "sha256_mismatch", "Cleave result root sha256 does not match claimed sample.")
-		return
-	}
-
-	// Determine the traits version used for this analysis: prefer the
-	// version embedded in the cleave result (authoritative), fall back to
-	// the server's local litmus version, then the worker's self-reported
-	// traits hash.
-	tv := parsed.TraitsVersion
-	if tv == "" {
-		tv = s.TraitsVersion()
-	}
-	if tv == "" {
-		if wt := s.tracker.traits(req.Worker); len(wt) >= 5 {
-			tv = wt[:5]
-		}
-	}
-
-	// Store the parent's cleave/litmus/llm analysis and, for an archive, all its
-	// members in one atomic transaction (StoreResult). This runs under ctx, which
-	// is detached from the client request (context.WithoutCancel above) with its
-	// own timeout, so a worker disconnect can't abort a partially-applied store.
-	// Replaces the former "truncate now, recreate members later via a best-effort
-	// async pool" path, whose silent member loss produced truncated parents with
-	// no members (no content, permanent data loss).
-	storeStart := time.Now()
-	by := s.tracker.attribution(req.Worker)
-	stats, err := s.storeResult(ctx, req, &parsed, tv, by)
-	recordResultPhase(r.Context(), "store", lane, time.Since(storeStart))
-	if err != nil {
-		if errors.Is(err, hopper.ErrNotFound) {
-			claimedPath := s.tracker.release(req.SHA256)
-			s.tracker.recordResult(req.Worker, false)
-			// The row can disappear after a claim when a concurrent authoritative
-			// walk reconciles a moved/deleted file. The worker completed valid work,
-			// but there is no longer a record to update; acknowledge it so the client
-			// does not retry the same permanent no-op.
-
-			slog.Info("discarded stale result for absent sample",
-				"worker", req.Worker, "sha256", req.SHA256, "path", claimedPath)
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "stored": false}) //nolint:errcheck,errchkjson // best-effort response
-			return
-		}
-		logResultStoreError(r.Context(), ctx, "store result failed after accepting worker result", req.SHA256, err)
-		// Drop the claim and bump errors so the worker's slot frees up — without
-		// this, the worker's ActiveClaims is permanently inflated for this job.
-		s.tracker.release(req.SHA256)
-		s.tracker.recordResult(req.Worker, true)
-		s.progress.recordErrorf(1, "store", "store result: %s: %v", req.SHA256, err)
-		msg := "Storing the result failed."
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			msg = "Storing the result failed: the database write was canceled or timed out."
-		}
-		v1Error(w, http.StatusInternalServerError, "store_failed", msg)
-		return
-	}
-
-	// End-to-end age of what we just committed. Uses r.Context() for the trace
-	// link even though the store ran on the detached ctx: the measurement
-	// belongs to the request that delivered the result.
-	recordCommitAge(r.Context(), stats.Renewed(), stats.CreatedAt, time.Now())
-
-	if stats.Unchanged {
-		s.finishUnchanged(w, r, req, &stats, lane, tv)
-		return
-	}
-
-	s.progress.analyzed.Add(1)
-	if stats.Members > 0 {
-		s.progress.exploded.Add(stats.MembersStored)
-		s.progress.queued.Add(stats.MembersStored)
-		s.progress.analyzed.Add(stats.MembersStored)
-
-		slog.Info("stored archive members atomically",
-			"sha256", req.SHA256, "members", stats.Members, "stored", stats.MembersStored)
-	}
-	claimedPath := s.tracker.release(req.SHA256)
-	s.tracker.recordResult(req.Worker, false)
-
-	// One line per result that actually changed a row, at INFO. The volume is
-	// bounded by what the store writes, not by what workers post: a redundant
-	// re-post (same traits version) returns at finishUnchanged above, where it
-	// is counted and logged only at DEBUG, and that was the bulk of the traffic
-	// (80k/23h on 2026-09-08). What is left is one line per new or re-analyzed
-	// verdict, which is the event worth grepping for. It carries the same
-	// attribution the row now stores (samples.analyzed_by/analyzer_version), so
-	// the log and the database answer "who produced this verdict" identically;
-	// the row is the durable record, the log the timeline around it.
-	slog.Info("result stored", "worker", req.Worker, "sha256", req.SHA256, "path", claimedPath,
-		"worker_version", by.Version, "traits_version", tv, "max_crit", parsed.FileInfo.MaxCrit,
-		"duration_ms", req.DurationMs, "active_claims", s.tracker.activeClaims(req.Worker))
-
-	logResultRenewal(req, &stats, tv)
-	if stats.ParentsRequeued > 0 {
-		// Rare by construction (a renewal that raised max_crit), and each one
-		// sends archives back through the fleet, so it is worth a line.
-		slog.Info("raised verdict requeued containing archives",
-			"sha256", req.SHA256, "purl_base", stats.PURLBase, "worker", req.Worker,
-			"max_crit", parsed.FileInfo.MaxCrit, "previous_max_crit", stats.PriorMaxCrit,
-			"archives_requeued", stats.ParentsRequeued)
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true}) //nolint:errcheck,errchkjson // best-effort response
-}
-
-// storeResult persists one accepted result, collapsing concurrent stores of the
-// same sha into one. Two producers analyzing the same artifact is ordinary — a
-// popular dependency is fetched by every scan on the fleet — and their stores
-// are identical, so the second waits for the first and takes its answer instead
-// of contending with it on the same rows. It is also the only thing that catches
-// a pair that raced: both consulted the corpus while it was still stale, so no
-// client-side check could have told either to stand down.
-func (s *apiServer) storeResult(
-	ctx context.Context, req *resultRequest, parsed *hopper.CleaveParseResult, tv string,
-	by hopper.ResultAttribution,
-) (hopper.StoreStats, error) {
-	shared, err, _ := s.resultStores.Do(req.SHA256, func() (any, error) {
-		return retryDBAccess(ctx, "store result", req.SHA256, func(ctx context.Context) (hopper.StoreStats, error) {
-			return s.db.StoreResult(ctx, req.SHA256, req.Raw, req.ML, req.LLM, parsed, tv, by)
-		})
-	})
-	stats, ok := shared.(hopper.StoreStats)
-	if !ok && err == nil {
-		return hopper.StoreStats{}, fmt.Errorf("hopper: store result %s: no stats returned", req.SHA256)
-	}
-	return stats, err
-}
-
-// finishUnchanged answers a store that wrote nothing because the row already
-// held that exact analysis. The work still happened and the claim still
-// finishes; only the write was skipped, and the producer is told so rather than
-// being left to infer a store from a bare "ok". Counted, not logged per event —
-// see recordRedundantResult.
-func (s *apiServer) finishUnchanged(
-	w http.ResponseWriter, r *http.Request,
-	req *resultRequest, stats *hopper.StoreStats, lane, tv string,
-) {
-	recordRedundantResult(r.Context(), lane)
-	claimedPath := s.tracker.release(req.SHA256)
-	s.tracker.recordResult(req.Worker, false)
-	slog.Debug("result already current; nothing stored",
-		"worker", req.Worker, "sha256", req.SHA256, "path", claimedPath,
-		"purl_base", stats.PURLBase, "traits_version", tv,
-		"previous_analysis_age", time.Since(stats.PriorAnalyzedAt).Round(time.Second).String())
-	w.Header().Set("Content-Type", "application/json")
-	//nolint:errcheck,errchkjson // best-effort response
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "stored": false, "reason": "current"})
-}
-
-// logResultRenewal says so when a store re-analyzed a sample, and does nothing
-// otherwise.
-//
-// A sample analyzed once should not be analyzed again soon: the rescan tiers are
-// deliberate and rare, and a producer re-posting a verdict hopper already holds
-// is pure write cost. Neither is visible in "result stored", which looks
-// identical either way, so say so explicitly — and say which package, since a
-// renewal loop is a property of a coordinate, not of a digest.
-//
-// The traits version separates the two. A different one means the analyzer moved
-// and the re-analysis learned something; that is an ordinary refresh and stays
-// at INFO in the file. A store that could not have learned anything no longer
-// reaches here at all — it returns at the unchanged fast path above, where it
-// is counted rather than logged. It was a WARN per event until 2026-09-08, when
-// 80,414 of them in 23 hours made the point that a steady-state rate belongs in
-// a counter: a log line per occurrence buries the incidents it sits among, and
-// gives no denominator to measure a fix against.
-func logResultRenewal(req *resultRequest, stats *hopper.StoreStats, tv string) {
-	if !stats.Renewed() {
-		return
-	}
-	slog.Info("result renewed under a new analyzer",
-		"sha256", req.SHA256, "purl_base", stats.PURLBase, "worker", req.Worker,
-		"previous_analysis_age", time.Since(stats.PriorAnalyzedAt).Round(time.Second).String(),
-		"traits_version", tv, "previous_traits_version", stats.PriorTraitsVersion)
+	s.storeVerdicts(w, r, lane)
 }
 
 // Claim tier names, used as the "tier" label on the hand-out age histogram and
@@ -2407,7 +1900,6 @@ const (
 	tierCompromised      = "compromised"
 	tierUnanalyzedNewest = "unanalyzed_newest"
 	tierRepair           = "repair"
-	tierPathRescan       = "path_rescan"
 	tierRescanAge        = "rescan_age"
 	tierMissingLLM       = "missing_llm"
 )
@@ -2468,153 +1960,20 @@ type claimTier struct {
 // is this pool's normal state, while leaving the rest of the pipeline alive.
 const sightedMaxShare = 0.5
 
-// claimLadder is the priority order work is offered in: sighted (capped at half
-// the batch) → interactive uploads → operator rescans → big archives →
-// unanalyzed backlog → repair → path-prefix rescans → stale traits. A tier is
-// skipped entirely when it is not applicable to this worker or not configured on
-// this server.
-func (s *apiServer) claimLadder(slots int) []claimTier {
-	ladder := []claimTier{
-		// Tier S: pending samples an external threat feed has already cited.
-		//
-		// First in the ladder, ahead even of interactive uploads, because it is
-		// the only tier with a deadline set by someone other than us: the
-		// registry can withdraw the artifact, and once it has, the bytes are
-		// gone for good. In the 2026-09-07 Shai-Hulud reactivation that window
-		// was 4h25m from publication to takedown. A person waiting on an upload
-		// page can wait the extra seconds; a withdrawn package cannot be waited
-		// for at all.
-		//
-		// Capped at sightedMaxShare so being first cannot starve everything
-		// below it -- see the maxShare field. Ordered newest-first by the query
-		// itself (sightedCandidatesSQL), so a fresh citation is never queued
-		// behind an older backlog.
-		{name: tierSighted, maxShare: sightedMaxShare, candidates: func(ctx context.Context, n int) ([]hopper.ClaimJob, error) {
-			return s.db.SightedCandidates(ctx, s.hopperStart, n)
-		}},
-		// Tier U: interactive uploads (Source="upload"). Drained ahead of every
-		// other tier but the sighted lane, so a user staring at the /file/<sha>
-		// page gets their result as fast as a worker can produce it.
-		{name: tierUpload, candidates: func(ctx context.Context, n int) ([]hopper.ClaimJob, error) {
-			return s.db.UploadCandidates(ctx, n)
-		}},
-		// Tier 0: operator-initiated rescans (RequestRescan). Drained before the
-		// unanalyzed backlog so a user-requested re-queue jumps the line instead
-		// of waiting for its SHA prefix to come up in the Tier 1 rotation.
-		{name: tierForcedRescan, candidates: func(ctx context.Context, n int) ([]hopper.ClaimJob, error) {
-			return s.db.ForcedRescanCandidates(ctx, s.hopperStart, n)
-		}},
-		// Tier B: big archives (multi-GB ISOs) for capable workers only. Rare and
-		// large, a big archive seldom falls inside a busy worker's small
-		// random-pivot poll window, so without a dedicated lookup it could sit
-		// unscanned for a long time.
-		{name: tierBigArchive, minSlots: bigArchiveMinSlots, candidates: func(ctx context.Context, n int) ([]hopper.ClaimJob, error) {
-			return s.db.BigArchiveCandidates(ctx, bigArchiveBytes, s.hopperStart, n)
-		}},
-		// Tier 1: the main unanalyzed-samples queue. Candidates arrive in random
-		// SHA order (pivot scan), so interleaving size classes loses nothing and
-		// guarantees every batch mixes small and large work.
-		{name: tierUnanalyzed, interleave: true, candidates: func(ctx context.Context, n int) ([]hopper.ClaimJob, error) {
-			return s.db.UnanalyzedCandidates(ctx, s.hopperStart, n)
-		}},
-		// Tier 1b: repair jobs flagged via the rescan column. Drained after the
-		// unanalyzed backlog so bulk repair never starves fresh ingestion.
-		{name: tierRepair, candidates: func(ctx context.Context, n int) ([]hopper.ClaimJob, error) {
-			return s.db.RepairCandidates(ctx, n)
-		}},
-	}
-	if len(s.forceRescanPrefixes) > 0 {
-		ladder = append(ladder, claimTier{name: tierPathRescan, candidates: func(ctx context.Context, n int) ([]hopper.ClaimJob, error) {
-			return s.db.ForceRescanCandidates(ctx, s.hopperStart, s.forceRescanPrefixes, n)
-		}})
-	}
-	// Tier 2b: samples that fired but carry no LLM rationale. Above the
-	// age-ordered rescan because it is the smaller, more specific population
-	// (357,788 vs 3.21M at 2026-09-15) and the gap it fills is user-visible on
-	// prism's /fallout page, where a hostile verdict with no reasoning line is
-	// what a reader is looking at.
-	//
-	// See missingLLMCandidatesPG: a re-analysis that returns no rationale is an
-	// ordinary outcome (the scanner does not interpret everything), and it still
-	// refreshes cleave and litmus, so the tier earns its place either way.
-	ladder = append(ladder,
-		claimTier{name: tierMissingLLM, candidates: func(ctx context.Context, n int) ([]hopper.ClaimJob, error) {
-			return s.db.MissingLLMCandidates(ctx, s.hopperStart, n)
-		}},
-		// Tier 3: the age-ordered rescan queue, last in the ladder. Everything above
-		// it -- fresh ingestion especially -- is offered first, so re-analysis can
-		// never starve a sample that has never been analyzed at all.
-		//
-		// Appended unconditionally. It used to be gated on a non-empty traits
-		// version, which is how the tier spent its life disabled: hopper reads that
-		// version from the litmus binary, and without one this block simply did not
-		// run. Nothing about "re-analyze what is stale" needs an analyzer version.
-		claimTier{name: tierRescanAge, candidates: func(ctx context.Context, n int) ([]hopper.ClaimJob, error) {
-			return s.db.RescanAgeCandidates(ctx, s.rescanAge, s.hopperStart, n)
-		}},
-	)
-	out := ladder[:0]
-	for _, t := range ladder {
-		if t.minSlots == 0 || slots >= t.minSlots {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-// cachedRescanDepths returns the rescan backlog for the "no work available" log
-// line, recomputed at most once per noWorkDepthsTTL.
-//
-// The cache is not an optimisation, it is the difference between a log line and
-// a load problem. This runs on EVERY poll that comes back empty, from every
-// worker — exactly when the fleet polls hardest. It was free only by accident:
-// CountRescanPending used to return 0 immediately on an empty traits version,
-// which in production was always, so the count never ran. Now that the age tier
-// is always on, an uncached call here is a multi-million-row index scan per
-// poll to decorate a log line.
-//
-// Errors are logged and the previous value kept: a depth count is a diagnostic,
-// and a stale number beats failing the poll path.
-func (s *apiServer) cachedRescanDepths(ctx context.Context, worker string) hopper.RescanDepths {
-	s.depthsMu.Lock()
-	defer s.depthsMu.Unlock()
-	if time.Since(s.depthsAt) < noWorkDepthsTTL {
-		return s.depthsVal
-	}
-	// Bounded, and bounded for a specific reason: this runs under the lock, so
-	// an unbounded count would queue every other empty poll behind one slow
-	// query. The value decorates a log line -- it is never worth making a
-	// worker wait on.
-	qctx, cancel := context.WithTimeout(ctx, noWorkDepthsTimeout)
-	defer cancel()
-	d, err := s.db.RescanDepths(qctx, s.rescanAge)
-	if err != nil {
-		// Stamp the failure too. Leaving depthsAt alone would retry on the very
-		// next poll from every worker, turning a struggling database into a
-		// hammered one at exactly the wrong moment.
-		s.depthsAt = time.Now()
-		slog.Warn("rescan depths unavailable; the no-work log line reports the previous value",
-			"worker", worker, "retry_in", noWorkDepthsTTL, "error", err)
-		return s.depthsVal
-	}
-	s.depthsVal, s.depthsAt = d, time.Now()
-	return d
-}
-
 // tierWindowMinutes is how far back the dashboard's claim-ladder panel looks.
 const tierWindowMinutes = 15
 
 // claimTierOrder is the ladder's tier names in priority order, top first.
 //
-// A static list rather than a walk of claimLadder, because the ladder is built
+// A static list rather than a walk of queueLadder, because the ladder is built
 // per request and its shape depends on the caller: the big-archive tier needs a
-// worker with enough slots, and the path-rescan tier only exists when
-// --force-rescan was given. The dashboard wants the complete picture regardless
-// of who is asking. TestClaimTierOrderMatchesLadder keeps the two in step.
+// worker with enough slots, and the missing-LLM tier one with an LLM. The
+// dashboard wants the complete picture regardless of who is asking.
+// TestClaimTierOrderMatchesLadder keeps the two in step.
 func claimTierOrder() []string {
 	return []string{
-		tierSighted, tierUpload, tierForcedRescan, tierBigArchive,
-		tierUnanalyzed, tierRepair, tierPathRescan, tierMissingLLM, tierRescanAge,
+		tierSighted, tierUpload, tierCompromised, tierForcedRescan, tierMissingLLM,
+		tierBigArchive, tierUnanalyzedNewest, tierUnanalyzed, tierRepair, tierRescanAge,
 	}
 }
 
@@ -2629,25 +1988,6 @@ type tierActivity struct {
 	buckets map[string][]int64
 	minute  int64
 	mu      sync.Mutex
-}
-
-// record adds n claims to the current minute's bucket for tier.
-func (t *tierActivity) record(tier string, n int, now time.Time) {
-	if n <= 0 {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.advance(now.Unix() / 60)
-	b, ok := t.buckets[tier]
-	if !ok {
-		b = make([]int64, tierWindowMinutes)
-		if t.buckets == nil {
-			t.buckets = map[string][]int64{}
-		}
-		t.buckets[tier] = b
-	}
-	b[t.minute%tierWindowMinutes] += int64(n)
 }
 
 // advance rolls the ring forward to m, zeroing the buckets skipped over so a
@@ -2708,10 +2048,7 @@ func (s *apiServer) claimJobs(
 	ctx context.Context, worker string, count int, tools *workerToolSet, maxBytes int64, slots int, llm bool,
 ) ([]hopper.ClaimJob, error) {
 	var out []hopper.ClaimJob
-	ladder := s.claimLadder(slots)
-	if s.results != nil {
-		ladder = s.queueLadder(slots, maxBytes, tools.unservableTypes(), llm)
-	}
+	ladder := s.queueLadder(slots, maxBytes, tools.unservableTypes(), llm)
 	for _, tier := range ladder {
 		want := count - len(out)
 		if want <= 0 {
@@ -2743,9 +2080,7 @@ func (s *apiServer) claimJobs(
 			cands = interleaveBySizeClass(cands)
 		}
 		claimed := stampTier(s.tracker.tryClaimBatch(cands, worker, claimExpiry, want), tier.name)
-		if s.results != nil {
-			claimed = s.leaseClaimed(ctx, claimed, worker)
-		}
+		claimed = s.leaseClaimed(ctx, claimed, worker)
 		if len(claimed) == 0 {
 			continue
 		}
@@ -2758,38 +2093,6 @@ func (s *apiServer) claimJobs(
 			continue
 		}
 		out = append(out, usable...)
-	}
-	// Record the hand-out once per poll, not once per tier: this runs on every
-	// poll from every worker. A failure here costs a measurement, never a job,
-	// so it is logged and the jobs still go out.
-	// The queue lease above is the hand-out record when there is a queue.
-	if len(out) > 0 && s.results == nil {
-		shas := make([]string, len(out))
-		// The interpret tier gets one attempt per sample and no more, so the
-		// samples it served are marked as they go out rather than on the way
-		// back: nothing guarantees they come back at all, and an unmarked
-		// sample is one this tier would offer again forever.
-		var llm []string
-		perTier := make(map[string]int, 4)
-		for i := range out {
-			shas[i] = out[i].SHA256
-			perTier[out[i].Tier]++
-			if out[i].Tier == tierMissingLLM {
-				llm = append(llm, out[i].SHA256)
-			}
-		}
-		now := time.Now()
-		for tier, n := range perTier {
-			s.tiers.record(tier, n, now)
-		}
-		if err := s.db.MarkLLMAttempt(ctx, llm); err != nil {
-			slog.Warn("recording interpret attempt failed; these samples may be offered again",
-				"worker", worker, "jobs", len(llm), "error", err)
-		}
-		if err := s.db.MarkClaimHandout(ctx, shas); err != nil {
-			slog.Warn("recording claim hand-out failed; pickup latency will under-report",
-				"worker", worker, "jobs", len(shas), "error", err)
-		}
 	}
 	return out, nil
 }
@@ -2848,7 +2151,7 @@ type insertFailCause int
 
 const (
 	causeOther            insertFailCause = iota // unclassified
-	causeLockTimeout                             // 55P03 lock_not_available (lock_timeout fired) or SQLite busy/locked
+	causeLockTimeout                             // 55P03 lock_not_available (lock_timeout fired)
 	causeStatementTimeout                        // 57014 query_canceled (statement_timeout fired)
 	causeSerialization                           // 40001 serialization_failure
 	causeDeadlock                                // 40P01 deadlock_detected
@@ -2885,8 +2188,7 @@ func (c insertFailCause) String() string {
 
 // classifyInsertFailure maps an insert error to a cause. It checks context
 // errors first (they wrap the driver error during a timeout), then the
-// PostgreSQL SQLSTATE, then the SQLite contention strings so one classifier
-// covers both backends.
+// PostgreSQL SQLSTATE.
 func classifyInsertFailure(err error) insertFailCause {
 	switch {
 	case err == nil:
@@ -2915,11 +2217,6 @@ func classifyInsertFailure(err error) insertFailCause {
 				return causeConnection
 			}
 		}
-		return causeOther
-	}
-	// SQLite (dev/test) surfaces lock contention as a message, not a code.
-	if msg := err.Error(); strings.Contains(msg, "database is locked") || strings.Contains(msg, "table is locked") {
-		return causeLockTimeout
 	}
 	return causeOther
 }
@@ -3199,8 +2496,7 @@ func (s *apiServer) resolveDataPath(rel string) (string, error) {
 // with already_analyzed=true if cleave_result is populated.
 //
 // maxKnownBatch caps the digests one /v1/intake/held request may probe. Bounds the
-// query and the response, and keeps the batch well under SQLite's bound-param
-// limit. A bulk producer chunks larger work into successive requests.
+// query and the response. A bulk producer chunks larger work into successive requests.
 const maxKnownBatch = 1024
 
 // Field order is layout, not reading order: the string precedes the slice so
@@ -3229,7 +2525,7 @@ type knownResponse struct {
 // Currency is settled at the store now, where it is ordered against the other
 // producers writing the same sha.
 func (s *apiServer) handleKnown(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil && s.results == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -3382,7 +2678,7 @@ type popularRequest struct {
 // popular_packages migration for why this is a table of its own rather than a
 // sighting.
 func (s *apiServer) handlePopular(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil && s.results == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -3438,7 +2734,7 @@ func (s *apiServer) handlePopular(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *apiServer) handleSightings(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -3483,7 +2779,7 @@ func (s *apiServer) handleSightings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// backfill=1 marks a source's walk of its history: its claims are dated
-	// when the source made them, not now (hopper.AddSightingsBackfill).
+	// when the source made them, not now (hopper.BackfillSightingsToStore).
 	backfill := r.URL.Query().Get("backfill") == "1"
 	changed, err := s.storeSightings(r.Context(), sightings, backfill, r.RemoteAddr)
 	if err != nil {
@@ -3513,16 +2809,7 @@ func (s *apiServer) storeSightings(ctx context.Context, sightings []hopper.Sight
 		func() (int, error) {
 			attemptCtx, cancel := context.WithTimeout(ctx, sightingsStoreTimeout)
 			defer cancel()
-			var n int
-			var err error
-			switch {
-			case s.results != nil:
-				n, err = s.addSightingsToStore(attemptCtx, sightings, backfill)
-			case backfill:
-				n, err = s.db.AddSightingsBackfill(attemptCtx, sightings)
-			default:
-				n, err = s.db.AddSightings(attemptCtx, sightings)
-			}
+			n, err := s.addSightingsToStore(attemptCtx, sightings, backfill)
 			if err == nil {
 				return n, nil
 			}
@@ -3573,7 +2860,7 @@ func decodeSightingsNDJSON(r io.Reader) ([]sightingRequest, error) {
 }
 
 func (s *apiServer) handleUpload(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
+	if s.results == nil {
 		v1Error(w, http.StatusServiceUnavailable, "starting", "Starting.")
 		return
 	}
@@ -3748,9 +3035,8 @@ func (s *apiServer) handleUploadMultipart(w http.ResponseWriter, r *http.Request
 
 // refreshProvenance merges an incoming sidecar onto whatever the row already
 // carries and writes the result, reporting whether a row matched. It is the only
-// writer for a provenance refresh, because the sample upsert deliberately is not
-// one: sampleConflictUpdatePG keeps a stored sidecar over an incoming one, which
-// is right for the walker (a later filesystem walk carries no provenance, so
+// writer for a provenance refresh, because ingest deliberately is not one: it
+// writes provenance only with a file's first record, which is right for the walker (a later filesystem walk carries no provenance, so
 // first-write-wins protects the collector's capture-time record) and wrong for a
 // producer sending a newer registry snapshot. Routing both upload shapes through
 // here keeps them from disagreeing about what an accepted sidecar does.
@@ -3815,12 +3101,10 @@ func (s *apiServer) storeProvenanceOnly(w http.ResponseWriter, r *http.Request, 
 
 // storeUpload streams src to the upload tree its provenance routes it to (see
 // uploadRelDir) while hashing, verifies the bytes against the provenance claim
-// (when present), dedupes by sha, and upserts the sample row. prov is nil for the legacy raw
-// path. When present, its scalar claims fill the descriptive columns, but the
+// (when present), dedupes by sha, and records the sample. prov is nil for a
+// raw upload. When present, its scalar claims fill the descriptive columns, but the
 // trust-bearing label is never taken from it — an upload arrives over a lightly
 // trusted boundary, so analysis, not the producer, decides a sample's label.
-//
-
 func (s *apiServer) storeUpload(w http.ResponseWriter, r *http.Request, src io.Reader, claimedName string, prov *hopper.Sidecar) {
 	// Stream to a temp file under the uploads root while hashing. Temp
 	// lives on the same filesystem as the final location so the post-hash
@@ -3937,31 +3221,15 @@ func (s *apiServer) storeUpload(w http.ResponseWriter, r *http.Request, src io.R
 	sample.Feed = cmp.Or(sample.Feed, uploader)
 	storeCtx, cancelStore := context.WithTimeout(context.WithoutCancel(r.Context()), uploadStoreTimeout)
 	defer cancelStore()
-	var ingested store.Ingested
 	if err := retryDBAccessNoValue(storeCtx, "upload sample insert", sha, func(ctx context.Context) error {
-		if s.results != nil {
-			var err error
-			ingested, err = ingest(ctx, s.results, []*hopper.Sample{sample}, store.QueueUpload)
-			return err
-		}
-		return s.db.InsertSample(ctx, sample)
+		_, err := ingest(ctx, s.results, []*hopper.Sample{sample}, store.QueueUpload)
+		return err
 	}); err != nil {
 		s.progress.recordInsertFailure(1, err)
 		slog.Error("upload: insert sample", "sha256", sha, "error", err)
 		v1Error(w, http.StatusInternalServerError, "server_error", "Server error.")
 		return
 	}
-	if s.results == nil && existing != nil && existing.Path != "" && existing.Path != relPath {
-		healed, healErr := s.db.PromotePrimaryLocation(storeCtx, sha, existing.Path, relPath)
-		if healErr != nil {
-			slog.Error("upload: promote verified replacement location",
-				"sha256", sha, "old_path", existing.Path, "new_path", relPath, "error", healErr)
-		} else if healed {
-			slog.Info("upload: replaced unusable canonical location with verified bytes",
-				"sha256", sha, "old_path", existing.Path, "new_path", relPath)
-		}
-	}
-
 	// A sidecar arriving with bytes must land the same way it would have arrived
 	// alone: the upsert above keeps a stored sidecar over an incoming one, so
 	// without this the producer that sent more (bytes AND metadata) would
@@ -3977,7 +3245,13 @@ func (s *apiServer) storeUpload(w http.ResponseWriter, r *http.Request, src io.R
 	// the redundant write is not worth reasoning about; an observed result is.
 	// Best-effort: the bytes and the row are already durable, so a failed refresh
 	// is reported, not fatal.
-	provApplied := s.uploadProvenance(storeCtx, sha, prov, ingested)
+	var provApplied bool
+	if prov != nil {
+		var err error
+		if provApplied, err = s.refreshProvenance(storeCtx, prov); err != nil {
+			slog.Error("upload: refresh provenance", "sha256", sha, "error", err)
+		}
+	}
 
 	if c := uploadsCounter(); c != nil {
 		c.Add(r.Context(), 1, metric.WithAttributes(attribute.String("uploader", cmp.Or(uploader, "none"))))
@@ -4005,39 +3279,14 @@ func (s *apiServer) storeUpload(w http.ResponseWriter, r *http.Request, src io.R
 func (s *apiServer) uploadExisting(ctx context.Context, sha string) (*hopper.Sample, bool) {
 	var analyzed bool
 	existing, err := retryDBAccess(ctx, "upload sample lookup", sha, func(ctx context.Context) (*hopper.Sample, error) {
-		if s.results != nil {
-			held, ok, err := s.heldInStore(ctx, sha)
-			analyzed = ok
-			return held, err
-		}
-		return s.db.SampleBySHA256(ctx, sha)
+		held, ok, err := s.heldInStore(ctx, sha)
+		analyzed = ok
+		return held, err
 	})
 	if err != nil && !errors.Is(err, hopper.ErrNotFound) {
 		slog.WarnContext(ctx, "upload: existing sample lookup", "sha256", sha, "error", err)
 	}
-	if s.results == nil {
-		analyzed = existing != nil && len(existing.CleaveResult) > 0
-	}
 	return existing, analyzed
-}
-
-// uploadProvenance reports whether an upload's sidecar was applied. The
-// verdict store took it with the arrival, on a new row or one whose identity
-// it filled in (an arrival only fills what is missing); the legacy row is
-// refreshed here. Best-effort: the bytes and the row are already durable.
-func (s *apiServer) uploadProvenance(ctx context.Context, sha string, prov *hopper.Sidecar, ingested store.Ingested) bool {
-	switch {
-	case prov == nil:
-		return false
-	case s.results != nil:
-		return ingested.New+ingested.Updated > 0
-	default:
-		applied, err := s.refreshProvenance(ctx, prov)
-		if err != nil {
-			slog.Error("upload: refresh provenance", "sha256", sha, "error", err)
-		}
-		return applied
-	}
 }
 
 // placeUpload publishes the spooled bytes and returns the path to record on the
@@ -4053,8 +3302,6 @@ func (s *apiServer) uploadProvenance(ctx context.Context, sha string, prov *hopp
 // The components uploadRelDir derives from producer claims are validated by
 // pkgparse.SafePathSegment, and every resulting path is confined to dataRoot by
 // resolveDataPath.
-//
-
 func (s *apiServer) placeUpload(ctx context.Context, tmpPath, sha, filename string, prov *hopper.Sidecar, existing *hopper.Sample) (string, error) {
 	// Already recorded at a path whose file is still there: keep it.
 	if existing != nil && existing.Path != "" {
@@ -4306,7 +3553,7 @@ func trimClientError(msg string) string {
 // 404 with code no_provenance when the file carries no sidecar, and with
 // unknown_artifact when it is unknown. The sidecar is fixed for a content-addressed sha256, so the response is cacheable.
 func (s *apiServer) handleProvenance(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil && s.results == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -4346,24 +3593,23 @@ func (s *apiServer) handleProvenance(w http.ResponseWriter, r *http.Request) {
 
 // rescanRequestCooldown is the minimum age of the most recent analysis before a
 // manual re-queue via POST /v1/work/rescan is accepted. It bounds re-queue storms
-// for a single sample, enforced atomically in RequestRescan's UPDATE. prism
+// for a single sample, enforced atomically by store.Rescan. prism
 // applies a matching UI cooldown before offering its rescan button and caps the
 // aggregate request rate; keep the two values in sync if either changes.
 const rescanRequestCooldown = 15 * time.Minute
 
-// handleRescan re-queues one top-level sample for re-analysis: RequestRescan
-// clears its cached analysis fields so the next worker poll picks it up as Tier
-// 1 (unanalyzed) work. This is the write side of prism's rescan button — prism
+// handleRescan queues one sample for the rescan an operator asked for, the
+// forced_rescan tier of the claim ladder. This is the write side of prism's rescan button — prism
 // reads from a replica but routes the write here so it lands on the master,
 // keeping every write funneled through hopper. Like /v1/work/result it is an
 // internal, worker-facing endpoint; hopper-api is not publicly reachable.
 //
 // POST /v1/work/rescan/{sha256}. 200 {"status":"queued"} on success; 409 when the
-// sample is not eligible (unknown, an archive child, skipped, or analyzed
-// within rescanRequestCooldown); 503 while the DB is still starting; 500 on an
+// sample is not eligible (unknown, no path to read it from, or analyzed within
+// rescanRequestCooldown); 503 while the store is still starting; 500 on an
 // unexpected store error.
 func (s *apiServer) handleRescan(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -4395,7 +3641,7 @@ func (s *apiServer) handleRescan(w http.ResponseWriter, r *http.Request) {
 // handleFile serves file content for remote workers.
 // GET /v1/files/{sha256}.
 func (s *apiServer) handleFile(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -4408,46 +3654,7 @@ func (s *apiServer) handleFile(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), apiQueryTimeout)
 	defer cancel()
-	if s.results != nil {
-		s.serveFileFromStore(ctx, w, r, sha)
-		return
-	}
-
-	sample, err := s.db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		if errors.Is(err, hopper.ErrNotFound) {
-			v1Error(w, http.StatusNotFound, "not_found", "Not found.")
-		} else {
-			slog.ErrorContext(r.Context(), "file: sample lookup failed",
-				"sha256", sha, "error", err, "remote", r.RemoteAddr)
-			v1Error(w, http.StatusInternalServerError, "internal", "Internal.")
-		}
-		return
-	}
-
-	// Archive member: extracted children aren't stored on disk under their
-	// own SHA — they live inside the parent. Resolve to the parent path,
-	// stream-extract the inner file, and serve those bytes.
-	if sample.Parent != "" {
-		s.serveArchiveMember(ctx, w, r, sample, sha)
-		return
-	}
-
-	f, stat, err := s.openKnownSampleFile(ctx, sample, r.RemoteAddr)
-	if err != nil {
-		s.markServeMissing(ctx, sample, err)
-		if errors.Is(err, errSamplePathRejected) || errors.Is(err, errSampleNotRegular) {
-			v1Error(w, http.StatusNotFound, "not_found", "Not found.")
-			return
-		}
-		writeMissingSampleFile(w, err, "file_gone", "The file is no longer on disk.")
-		return
-	}
-	defer f.Close() //nolint:errcheck // best-effort close
-	w.Header().Set("Content-Type", "application/octet-stream")
-	// Content-addressed by sha256: the bytes never change, so cache forever.
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	http.ServeContent(w, r, stat.Name(), stat.ModTime(), f)
+	s.serveFileFromStore(ctx, w, r, sha)
 }
 
 var (
@@ -4489,99 +3696,6 @@ func (s *apiServer) openSamplePath(storedPath string) (*os.File, os.FileInfo, er
 	return f, stat, nil
 }
 
-// openKnownSampleFile opens the canonical path first. Only if that fails does
-// it query the active top-level location ledger and try each distinct path in
-// newest-first order. A successful fallback compare-and-swaps samples.path so
-// later requests return to the one-query fast path.
-func (s *apiServer) openKnownSampleFile(ctx context.Context, sample *hopper.Sample, remote string) (*os.File, os.FileInfo, error) {
-	open := s.openSamplePath
-
-	f, stat, primaryErr := open(sample.Path)
-	if primaryErr == nil {
-		if sample.Skip == "missing" {
-			reactivated, err := s.db.ReactivatePrimaryLocation(ctx, sample.SHA256, sample.Path)
-			if err != nil {
-				slog.WarnContext(ctx, "recovered sample path catalog repair failed",
-					"sha256", sample.SHA256, "path", sample.Path, "error", err)
-			} else if reactivated {
-				sample.Skip = ""
-				slog.InfoContext(ctx, "sample path recovered",
-					"sha256", sample.SHA256, "path", sample.Path, "remote", remote)
-			}
-		}
-		return f, stat, nil
-	}
-	locations, err := s.db.TopLevelLocationsForSHA(ctx, sample.SHA256)
-	if err != nil {
-		slog.ErrorContext(ctx, "sample location fallback lookup failed",
-			"sha256", sample.SHA256, "primary_path", sample.Path, "error", err, "remote", remote)
-		return nil, nil, fmt.Errorf("lookup alternate sample locations: %w", err)
-	}
-
-	seen := map[string]struct{}{sample.Path: {}}
-	paths := []string{sample.Path}
-	for _, loc := range locations {
-		if loc.Path == "" {
-			continue
-		}
-		if _, ok := seen[loc.Path]; ok {
-			continue
-		}
-		seen[loc.Path] = struct{}{}
-		paths = append(paths, loc.Path)
-	}
-
-	firstTransient := error(nil)
-	rejected := errors.Is(primaryErr, errSamplePathRejected)
-	notRegular := errors.Is(primaryErr, errSampleNotRegular)
-	if !errors.Is(primaryErr, os.ErrNotExist) && !rejected && !notRegular {
-		firstTransient = primaryErr
-	}
-	attempts := 1
-	for _, candidate := range paths[1:] {
-		attempts++
-		f, stat, err = open(candidate)
-		if err == nil {
-			healed, healErr := s.db.PromotePrimaryLocation(ctx, sample.SHA256, sample.Path, candidate)
-			if healErr != nil {
-				slog.WarnContext(ctx, "sample path fallback healing failed",
-					"sha256", sample.SHA256, "old_path", sample.Path,
-					"selected_path", candidate, "error", healErr)
-			}
-			slog.InfoContext(ctx, "sample path fallback succeeded",
-				"sha256", sample.SHA256, "old_path", sample.Path,
-				"selected_path", candidate, "candidate_count", len(paths),
-				"attempts", attempts, "primary_healed", healed, "remote", remote)
-			sample.Path = candidate
-			return f, stat, nil
-		}
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-		case errors.Is(err, errSamplePathRejected):
-			rejected = true
-		case errors.Is(err, errSampleNotRegular):
-			notRegular = true
-		case firstTransient == nil:
-			firstTransient = err
-		default:
-			// A later transient error; the first one is the one reported.
-		}
-	}
-	if firstTransient != nil {
-		return nil, nil, firstTransient
-	}
-	if rejected {
-		slog.WarnContext(ctx, "file request blocked: all known paths unavailable or outside allowed directories",
-			"sha256", sample.SHA256, "primary_path", sample.Path,
-			"candidate_count", len(paths), "remote", remote, "allowed_dirs", s.allowedDirs)
-		return nil, nil, errSamplePathRejected
-	}
-	if notRegular {
-		return nil, nil, errSampleNotRegular
-	}
-	return nil, nil, os.ErrNotExist
-}
-
 // isClientGone reports whether err (or the request context) indicates the
 // caller disconnected rather than the server failing: a cancelled/expired
 // context, or a write to a socket the peer already closed (EPIPE/ECONNRESET,
@@ -4609,41 +3723,6 @@ const (
 func writeRetryable(w http.ResponseWriter, retryAfterSec int, code, message string) {
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
 	v1Error(w, http.StatusServiceUnavailable, code, message)
-}
-
-// markServeMissing flips a top-level sample to skip='missing' when a serve
-// found its bytes gone from disk (ENOENT), so selection queries that exclude
-// skipped rows (promoter's candidate walks, gauntlet's cohorts) stop offering
-// a file no client can download — one wasted fetch total instead of one per
-// client per pass until the next reconcile walk notices the deletion (hours).
-// Mirrors /v1/work/next's claim validation: only ENOENT marks (transient I/O
-// errors stay retryable), dataset-incomplete mode never marks (local disk is
-// not authoritative there), and an existing skip is preserved. A vanished
-// dataRoot (unmounted volume) makes every file ENOENT, so marking also
-// requires the root itself to still exist. A stray mark self-heals: the
-// walker clears 'missing' when it re-observes the file.
-func (s *apiServer) markServeMissing(ctx context.Context, sample *hopper.Sample, err error) {
-	// Member rows (parent != '') have no direct disk path — their "!!"-delimited
-	// Path never resolves — so only a top-level row's ENOENT is evidence of a
-	// deletion. Members are cascaded by the reconcile walk.
-	if !errors.Is(err, os.ErrNotExist) || s.datasetIncomplete || sample.Skip != "" || sample.Parent != "" {
-		return
-	}
-	if _, rerr := os.Stat(s.dataRoot); rerr != nil {
-		slog.Error("data root inaccessible; not marking sample missing",
-			"data_root", s.dataRoot, "sha256", sample.SHA256, "error", rerr)
-		return
-	}
-
-	if err := validateRequiredMounts(s.dataRoot, s.requiredMounts); err != nil {
-		slog.Error("sample storage not authoritative; not marking missing", "sha256", sample.SHA256, "error", err)
-		return
-	}
-
-	slog.Warn("sample bytes gone on disk; marking missing", "sha256", sample.SHA256, "path", sample.Path)
-	if merr := s.db.SetSkip(ctx, sample.SHA256, "missing"); merr != nil {
-		slog.Error("mark missing failed", "sha256", sample.SHA256, "error", merr)
-	}
 }
 
 // writeMissingSampleFile maps a failure to resolve or open a sample file whose
@@ -4682,54 +3761,6 @@ func setDownloadDeadline(w http.ResponseWriter) {
 // lying) member can't blow up RAM. Whole-file serving (/data and top-level
 // /v1/files) is uncapped; this only limits extract-from-archive requests.
 const archiveMemberMaxBytes = 250 << 20 // 250 MiB
-
-// serveArchiveMember resolves child to its parent on disk, reads the parent,
-// extracts the requested inner path, and writes the bytes back. Reuses the
-// same path-containment check as the top-level serve.
-func (s *apiServer) serveArchiveMember(ctx context.Context, w http.ResponseWriter, r *http.Request, child *hopper.Sample, sha string) {
-	parent, err := s.db.SampleBySHA256(ctx, child.Parent)
-	if err != nil {
-		if errors.Is(err, hopper.ErrNotFound) {
-			v1Error(w, http.StatusNotFound, "parent_not_found", "Parent not found.")
-			return
-		}
-		slog.ErrorContext(ctx, "archive-member: parent lookup failed",
-			"sha256", sha, "parent_sha", child.Parent, "error", err, "remote", r.RemoteAddr)
-		v1Error(w, http.StatusInternalServerError, "internal", "Internal.")
-		return
-	}
-	innerPath := hopper.PathInsideArchive(child.Path)
-	if innerPath == "" {
-		// The child's stored path lacks the "!!" archive delimiter, so there is
-		// no member to extract. This happens when the parent archive itself has
-		// no on-disk path (e.g. a path-less direct insert): memberSamplesFromEnvelope
-		// then mints members without the delimiter, and they are unservable. It
-		// is a permanent condition, so return 422 (not a retryable 5xx) and log
-		// it — previously this was a silent 500 that workers retried forever.
-
-		slog.Warn("archive-member unservable: child path has no archive delimiter",
-			"sha256", sha, "parent_sha", child.Parent, "child_path", child.Path)
-		v1Error(w, http.StatusUnprocessableEntity, "no_member_path", "Child has no archive-relative path.")
-		return
-	}
-
-	f, stat, err := s.openKnownSampleFile(ctx, parent, r.RemoteAddr)
-	if err != nil {
-		s.markServeMissing(ctx, parent, err)
-		if errors.Is(err, errSamplePathRejected) {
-			v1Error(w, http.StatusNotFound, "not_found", "Not found.")
-			return
-		}
-		if errors.Is(err, errSampleNotRegular) {
-			v1Error(w, http.StatusUnprocessableEntity, "parent_not_a_file", "Parent not a file.")
-			return
-		}
-		writeMissingSampleFile(w, err, "parent_gone", "The archive holding the file is no longer on disk.")
-		return
-	}
-	defer f.Close() //nolint:errcheck // best-effort close
-	s.streamOpenedMember(ctx, w, r, f, stat, parent, innerPath, sha)
-}
 
 // streamOpenedMember serves the member at innerPath of the open archive f,
 // whose sample is parent.

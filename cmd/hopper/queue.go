@@ -11,11 +11,9 @@ import (
 	"github.com/atomdrift-project/hopper/store"
 )
 
-// queue.go hands out work from the verdict schema's queue (store)
-// when apiServer.results is set. The ladder is claimLadder's, one tier per
-// queue priority; what differs is that a hand-out is a lease on the queue row,
-// so it holds across hopper restarts and is counted where the reaper used to
-// look.
+// queue.go hands out work from the verdict schema's queue (store): one
+// ladder tier per queue priority, and a hand-out is a lease on the queue row,
+// so it holds across hopper restarts.
 
 // ingest records samples the walker or an upload built in the verdict
 // schema, and queues the ones nothing has scanned at priority p. Of a sample
@@ -50,12 +48,8 @@ func ingest(ctx context.Context, st *store.Store, samples []*hopper.Sample, p st
 	return got, nil
 }
 
-// requestRescan queues a rescan an operator asked for, in whichever schema
-// holds the queue.
+// requestRescan queues a rescan an operator asked for.
 func (s *apiServer) requestRescan(ctx context.Context, sha string) error {
-	if s.results == nil {
-		return s.db.RequestRescan(ctx, sha, rescanRequestCooldown)
-	}
 	sum, err := hex.DecodeString(sha)
 	if err != nil {
 		return hopper.ErrRescanNotEligible
@@ -198,7 +192,7 @@ const (
 	newestShare = 0.5
 )
 
-// queueLadder is claimLadder for the queue. maxBytes is the worker's per-file
+// queueLadder is the order work is offered in, one tier per queue priority. maxBytes is the worker's per-file
 // cap and skipTypes the file types its tools cannot run; both are applied in
 // the query so files the worker can never take do not crowd out ones it can.
 // A worker without an LLM (llm false) is handed no files to describe: it
@@ -295,7 +289,7 @@ func (s *apiServer) leaseClaimed(ctx context.Context, jobs []hopper.ClaimJob, wo
 // tracker's, and the queue lease too when there is one.
 func (s *apiServer) releaseClaims(ctx context.Context, shas []string) {
 	s.tracker.releaseMany(shas)
-	if s.results == nil || len(shas) == 0 {
+	if len(shas) == 0 {
 		return
 	}
 	if err := s.results.Release(ctx, shas); err != nil {
@@ -303,17 +297,11 @@ func (s *apiServer) releaseClaims(ctx context.Context, shas []string) {
 	}
 }
 
-// markUnavailable records that a claimed file could not be read at path.
-// Without the queue that is a skip on the sample; with it, the location is
-// forgotten, since the file itself may well be readable somewhere else.
+// markUnavailable records that a claimed file could not be read at path: the
+// location is forgotten, since the file itself may well be readable somewhere
+// else.
 func (s *apiServer) markUnavailable(ctx context.Context, sha, path, skip string) {
-	var err error
-	if s.results != nil {
-		err = s.results.Unlocate(ctx, sha, path)
-	} else {
-		err = s.db.SetSkip(ctx, sha, skip)
-	}
-	if err != nil {
+	if err := s.results.Unlocate(ctx, sha, path); err != nil {
 		slog.Error("mark unavailable sample failed", "sha256", sha, "path", path, "skip", skip, "error", err)
 	}
 }

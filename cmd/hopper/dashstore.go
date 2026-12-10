@@ -10,21 +10,31 @@ import (
 )
 
 // dashstore.go answers the dashboard's and the queue graphs' questions of the
-// corpus from the verdict store when one is open, in the shapes the legacy
-// tables answered them in, so the page and graphs render either way.
+// corpus from the verdict store.
+
+// stampStore keeps the reconcile stamps.
+type stampStore interface {
+	KVGet(ctx context.Context, key string) (string, error)
+	KVSet(ctx context.Context, key, value string) error
+}
+
+// carriedStamps writes to the verdict store, and reads there first. A stamp it
+// has none of is read from the legacy table that held them, so the first start
+// after the move does not take every pass for never run.
+type carriedStamps struct{ *store.Store }
+
+func (c carriedStamps) KVGet(ctx context.Context, key string) (string, error) {
+	v, err := c.Store.KVGet(ctx, key)
+	if v != "" || err != nil {
+		return v, err
+	}
+	return c.LegacyKV(ctx, key)
+}
 
 // queueDepths returns the files waiting for a first scan and the rescans
 // queued by tier: requested (prism's button, an operator), repair, and by
 // age.
-func queueDepths(ctx context.Context, db *hopper.DB, st *store.Store, rescanAge time.Duration) (int64, hopper.RescanDepths, error) {
-	if st == nil {
-		pending, err := db.CountPending(ctx)
-		if err != nil {
-			return 0, hopper.RescanDepths{}, err
-		}
-		d, err := db.RescanDepths(ctx, rescanAge)
-		return pending, d, err
-	}
+func queueDepths(ctx context.Context, st *store.Store) (int64, hopper.RescanDepths, error) {
 	depths, _, err := st.Depths(ctx)
 	if err != nil {
 		return 0, hopper.RescanDepths{}, err
@@ -78,19 +88,13 @@ func firstScansOf(depths map[store.Priority]int64) int64 {
 
 // arrivalWatermark is the highest sample id issued, the arrivals half of the
 // flow graph.
-func arrivalWatermark(ctx context.Context, db *hopper.DB, st *store.Store) (int64, error) {
-	if st == nil {
-		return db.ArrivalWatermark(ctx)
-	}
+func arrivalWatermark(ctx context.Context, st *store.Store) (int64, error) {
 	return st.Watermark(ctx)
 }
 
 // countAnalyzed counts the files analyzed so far.
-func countAnalyzed(ctx context.Context, db *hopper.DB, st *store.Store) (int64, error) {
-	if st == nil {
-		return db.CountAnalyzed(ctx)
-	}
-	return st.Scanned(ctx)
+func countAnalyzed(ctx context.Context, st *store.Store) (int64, error) {
+	return st.Analyzed(ctx)
 }
 
 // storeWorkflow is the dashboard's workflow cards from the store: its health

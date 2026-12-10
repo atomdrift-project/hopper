@@ -146,8 +146,8 @@ func streamNestedMember(src io.ReaderAt, size int64, fileType, head, tail string
 }
 
 // splitArchiveChain peels the first nested-archive boundary out of an inner
-// path. cleave joins nested members with "!" (the outer "!!" is stripped by
-// PathInsideArchive before we get here). head names a member of the current
+// path. cleave joins nested members with "!" (the outer "!!" is stripped
+// before we get here). head names a member of the current
 // archive that is itself an archive; tail is the path within it. A "!" is only
 // treated as a boundary when the segment to its left is a recognised archive,
 // so a stray "!" in an ordinary filename is left alone.

@@ -1,13 +1,9 @@
 package hopper
 
 import (
-	"context"
-	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
-	"time"
 )
 
 // Basis is how a source arrived at a claim: what kind of thing the claim is,
@@ -133,25 +129,11 @@ type Assessment struct {
 	Confidence Confidence
 }
 
-// Assess folds one subject's sightings into an Assessment.
-//
-// Pure: no I/O, no clock, no source table. The same rows therefore score
-// identically whether they arrived from this ledger or from a live parallax
-// lookup a producer converted and appended — which is what lets promoter union
-// its live detections with the stored ones and ask a single question.
-//
-// Claims from sources we run ourselves must never reach here. That is enforced
-// where it can be — at the producers, which hold parallax.Info and know a
-// source's Standing — because a benchmark that seeds its own ground truth
-// proves only that it agrees with itself, and two co-firing engines of ours
-// could erase their shared false positive from the next run.
-func Assess(sightings []Sighting) Assessment { return AssessRelease(sightings, "") }
-
 // AssessRelease folds one subject's sightings into an Assessment, for a caller
 // that knows which release it is asking about.
 //
-// [Assess] is this with no release in hand, and the difference is one case: a
-// claim naming exact versions, one of which is this one. Without the version
+// The version matters in one case: a claim naming exact versions, one of
+// which is this one. Without the version
 // that claim can only be counted as [Assessment.Scoped] — the ledger keys
 // package claims on the version-less purl_base, so "MAL-2025-6020 names is
 // 3.3.1" and "the sample is is 3.3.1" are two facts that meet nowhere.
@@ -316,9 +298,6 @@ func convicts(s *Sighting, version string) bool {
 //     the narrowing that keeps MAL-2025-6020 (is 3.3.1, 5.0.0) off is 0.1.2;
 //   - anything else — "", [AllVersions], or a range we will not guess at —
 //     stays package-level and covers whatever it is asked about.
-//
-// Mirrors markCorroboratedByPURLSQL and markCorroboratedByPURLVersionSQL, which
-// make the same split in SQL against samples.version.
 func (s *Sighting) Covers(version string) bool {
 	if isSHA256Hex(strings.ToLower(strings.TrimSpace(s.Subject))) {
 		return true
@@ -465,15 +444,6 @@ func backed(c Confidence) Confidence {
 // argument, not a design one, and worth saying out loud.
 const feedTraitID = "intel/feed/malicious"
 
-// ledgerTTL is how long a record standing on the ledger may be believed.
-//
-// Deliberately the same as recordMissTTL, and for the same reason: neither is
-// invalidated by any write this process sees. Feed retractions are handled by
-// removing the row, so a minute is also the whole latency of a retraction
-// reaching callers, which is a cheaper mechanism than an invalidation hook that
-// could not cross replication anyway.
-const ledgerTTL = recordMissTTL
-
 // feedFinding renders an assessment as the finding a caller reads.
 //
 // Deliberately count-shaped and names nobody. prism already declines to name
@@ -530,114 +500,6 @@ func tighten(measured *int, floor int) int {
 	return min(*measured, floor)
 }
 
-// corroborationCounters observe whether samples.corroborated agrees with the
-// ledger, as seen from the one path that holds both without extra work.
-//
-// Two counters, not one drift number: a missed mark and a missed clear have
-// different causes and only the second implicates the ledger's DELETE arm. A
-// combined figure would hide which.
-//
-// Observation only. samples.corroborated is a cache for predicates that cannot
-// hold the subject key; this path holds it and reads the ledger directly, so
-// nothing here depends on the flag being right.
-type corroborationCounters struct {
-	citedButNotFlagged atomic.Uint64
-	flaggedButNotCited atomic.Uint64
-	derived            atomic.Uint64 // records that stood on the ledger alone
-	tightened          atomic.Uint64 // measured levels an outside claim tightened
-}
-
-// CorroborationStats reports what the lookup path has observed about the ledger.
-type CorroborationStats struct {
-	// CitedButNotFlagged is samples the ledger cites whose corroborated flag is
-	// false: a mark that did not happen.
-	CitedButNotFlagged uint64
-	// FlaggedButNotCited is samples flagged corroborated that the ledger no
-	// longer cites: a clear that did not happen.
-	FlaggedButNotCited uint64
-	// Derived is answers that stood on the ledger alone, for artifacts nothing
-	// has analyzed.
-	Derived uint64
-	// Tightened is stored verdicts whose level an outside claim made stricter.
-	// Worth watching on its own: it is the population where this feature
-	// overrides measurement.
-	Tightened uint64
-}
-
-// CorroborationStats snapshots the ledger observations.
-func (db *DB) CorroborationStats() CorroborationStats {
-	return CorroborationStats{
-		CitedButNotFlagged: db.corroborationCounts.citedButNotFlagged.Load(),
-		FlaggedButNotCited: db.corroborationCounts.flaggedButNotCited.Load(),
-		Derived:            db.corroborationCounts.derived.Load(),
-		Tightened:          db.corroborationCounts.tightened.Load(),
-	}
-}
-
-// assess reads the ledger for an artifact's own coordinates and folds them.
-//
-// One or two constant-equality probes into idx_sightings_subject. Deliberately
-// not gated on samples.corroborated: this path already holds the keys the ledger
-// is indexed by, so the flag would save nothing and could only contribute
-// staleness — and a corroboration ledger's most dangerous wrong answer is
-// silence, which is indistinguishable from the truthful kind at the call site.
-func (db *DB) assess(ctx context.Context, version string, subjects ...string) Assessment {
-	keys := make([]string, 0, len(subjects))
-	for _, s := range subjects {
-		if s != "" {
-			keys = append(keys, s)
-		}
-	}
-	if len(keys) == 0 {
-		return Assessment{}
-	}
-	bySubject, err := db.SightingsFor(ctx, keys)
-	if err != nil {
-		// Best-effort, and the direction matters: failing to read the ledger
-		// leaves a record exactly as the analysis produced it. An outage cannot
-		// invent a conviction, only fail to add one.
-		slog.WarnContext(ctx, "corroboration: ledger read failed", "subjects", len(keys), "error", err)
-		return Assessment{}
-	}
-	// Indexed by the keys we asked for, never ranged: SightingsFor files each
-	// result under the stored spelling AND every spelling that asked for it, so
-	// ranging the map would count one row several times.
-	var rows []Sighting
-	for _, k := range keys {
-		rows = append(rows, bySubject[k]...)
-	}
-	return AssessRelease(rows, version)
-}
-
-// corroborate folds the ledger into a record built from a stored sample.
-//
-// Returns how long the result may be believed: zero when the ledger had nothing
-// to add, so an ordinary verdict keeps the long life its analysis earns, and
-// ledgerTTL once a citation is part of the answer.
-func (db *DB) corroborate(ctx context.Context, r *LookupRecord, flagged bool, version string, subjects ...string) (*LookupRecord, time.Duration) {
-	a := db.assess(ctx, version, subjects...)
-	cited := len(a.Operators) > 0
-	switch {
-	case cited && !flagged:
-		db.corroborationCounts.citedButNotFlagged.Add(1)
-	case flagged && !cited:
-		db.corroborationCounts.flaggedButNotCited.Add(1)
-	default:
-		// They agree. Nothing to report, which is the expected case and the
-		// one worth NOT counting: a metric that ticks on every lookup buries
-		// the two that mean something.
-	}
-
-	measured := r.FiresAt
-	if !corroborateWith(r, a) {
-		return r, 0
-	}
-	if measured != nil && r.FiresAt != nil && *measured != *r.FiresAt {
-		db.corroborationCounts.tightened.Add(1)
-	}
-	return r, ledgerTTL
-}
-
 // Corroborate folds what the ledger's rows say about an artifact into its
 // record, built from our own analysis of the release version, and reports
 // whether they added anything. The rule is the one lookup has always
@@ -683,17 +545,6 @@ func corroborateWith(r *LookupRecord, a Assessment) bool {
 func Convicts(rows []Sighting, version string) (int, bool) {
 	lvl, ok := Floor(AssessRelease(rows, version).Confidence)
 	return lvl, ok && lvl <= CriticalLevel
-}
-
-// fromLedger is FromLedger over the legacy ledger. ErrNotFound when the
-// sources say nothing.
-func (db *DB) fromLedger(ctx context.Context, sha256, purl, version string) (*LookupRecord, time.Duration, error) {
-	r := fromAssessment(db.assess(ctx, version, sha256, purl), sha256, purl, version)
-	if r == nil {
-		return nil, 0, ErrNotFound
-	}
-	db.corroborationCounts.derived.Add(1)
-	return r, ledgerTTL, nil
 }
 
 // FromLedger builds the record of an artifact nothing has analyzed out of

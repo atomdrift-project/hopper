@@ -134,29 +134,6 @@ table; they apply to any large published table.
    this discipline via its `IS DISTINCT FROM` WHERE guard; `locationChangedPG` is
    the same lesson learned earlier on `sample_locations`.
 
-## Procedure: convert a derived column generated → plain
-
-Order matters — get the new code everywhere *before* the primary publishes the
-now-plain column.
-
-1. **Deploy the new `hopper` binary to every host that can run
-   `init`/`import`** — primary and all replicas — *before* converting. (Old
-   binaries re-trigger the rewrite once the column is plain.) `make deploy` on the
-   primary; on replicas, `git pull` then `make build` (or copy the binary).
-2. **Quiesce the primary** (`systemctl stop hopper.service`) so the `DROP
-   EXPRESSION` takes its brief `ACCESS EXCLUSIVE` instantly instead of stalling
-   behind live writers. Cancel any long reconcile holding IO.
-3. **Apply on the primary:** `hopper init -db "…&lock_timeout=15s"`. The
-   conversion is `ALTER COLUMN … DROP EXPRESSION` (metadata-only, retains values,
-   no rewrite) + the derive trigger. Then `hopper backfill` if historical rows
-   need filling (no-op if values were already populated).
-4. **Restart the primary** on the new binary; confirm ingestion resumes and the
-   startup migration is a clean no-op.
-5. **Heal the replicas** — they will break the moment the primary publishes the
-   now-plain column. Either let `replica-heal.sh` do it (see below) or, per
-   replica: `ALTER TABLE samples ALTER COLUMN <col> DROP EXPRESSION;` then
-   `ALTER SUBSCRIPTION <sub> ENABLE;`.
-
 ## Auto-heal: `replica-heal.sh`
 
 The healer (systemd timer / cron, runs as `postgres`) reconciles two **bounded,

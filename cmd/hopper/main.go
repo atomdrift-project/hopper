@@ -2,7 +2,6 @@
 package main
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -13,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -38,64 +36,28 @@ import (
 	"github.com/atomdrift-project/hopper/pkgparse"
 	"github.com/atomdrift-project/hopper/store"
 	"github.com/atomdrift-project/obs"
-	"golang.org/x/sync/errgroup"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const usageText = `usage: hopper <command>
 
 commands:
   serve              start a local postgres server with hopper schema
-  init               create/migrate a hopper database (sqlite or postgres)
+  init               create or upgrade the verdict tables (PostgreSQL)
   load               load sample files from directories
-  ingest-gauntlet    ingest historical Gauntlet run envelopes (NDJSON)
-  ingest-reports     ingest cyclotron Markdown reports from a directory
-  reset              delete all samples and reports (preserves schema)
-  import             transfer samples between hopper databases (sqlite↔postgres)
-  false-positives    list known-good files that still score bad
-  false-negatives    list known-bad files that still score benign
-  benign-review      list marker-benign files cleave still flags as suspicious
-  bad-review         list marker-bad files cleave still considers benign
-  conflict-review    list samples asserted both good and bad across pools
-  backfill           re-derive columns from cleave_result/litmus_result blobs
-  backfill-lvl       materialize litmus model levels in small resumable batches (postgres)
-  reheal-crit        repair max_crit/suspicious_count zeroed by the pre-v8 cleave trigger (postgres)
-  backfill-purl      derive missing samples.purl_base from ecosystem+package (never overwrites; postgres)
-  backfill-version   recover missing samples.version from the stored location filename; run this
-                     BEFORE reconcile-corroborated (never overwrites; --dry-run; postgres)
-  backfill-dataset-metadata  attach registry documents beside dataset artifacts as provenance and adopt
-                     their package identity; --purge drops the documents ingested as samples (dry-run; --apply)
-  repair-parents     clear samples.parent where the bytes are on disk standalone (--dry-run; postgres)
-  drop-sightings     delete the named sources' claims so a re-walk can rebuild them with versions
   reopen-acquisitions  make recovery targets claimable again and re-queue their sightings; a
                      claimed target is otherwise terminal, so this is the ONLY retry path
                      (--unfinished-only; --dry-run; --store)
-  reconcile-corroborated  re-derive samples.corroborated from the sightings ledger in both
-                     directions, narrowing each claim to the releases it names; a repair
-                     tool for history, restores, and the version-blind marking that ran
-                     until 2026-09-08 — the triggers keep it correct in normal operation
-  canonicalize-purls rewrite stored purl_base and sightings.subject spellings onto the current canonical
-                     form, then re-derive samples.corroborated (batched; -dry-run; postgres)
-  purge-unsupported  delete analyzed rows cleave could not classify
-  normalize-ecosystems  re-canonicalize stored ecosystem labels (dry-run)
-  backfill-ecosystems   fill an empty ecosystem from the sample's analyzed file type (dry-run)
   backfill-facets    file every scanned file under its ecosystem and sources, the feed's filters
                      (verdict store; resumable with -after)
-  cleanup            delete wonky samples by skip category (interactive)
-  dedupe-locations   hard-link duplicate top-level files; --consolidate also retires copies across filesystems
-  prune-locations    prune redundant/obsolete locations while preserving traversal edges (--apply to modify)
-  prune              drop location rows for files gone from disk, mark orphaned samples missing (run on the full mirror)
   drop-orphan-leaves drop the leaves scan uploaded with no parent (since 2026-12-03); writes their
                      stored paths for removal (look by default; -apply; only once no client uploads them)
-  repair-missing     re-check skip='missing' samples against known locations; revive + repoint
-                     path if bytes are found (--dry-run by default; --apply to write)
-  rescan             queue files for repair-tier re-analysis (--missing-members or SHA-256 args)
-  triage             fetch mislabeled samples to /var/tmp/hopper-triage
+  rescan             queue operator rescans in the verdict store: SHA-256 args, --type,
+                     --go-modules or --good-with-hostile
+  triage             download the triage queues to /var/tmp/hopper-triage
   post-triage        apply triage verdicts: re-scan, move + flip mislabeled samples
   mv                 relabel SHA-256s (-target=good|bad|sighted|inconclusive|dual-use|pending|review)
-  migrate-purgatory  move the legacy pool to inconclusive (dry-run; --apply; run on the corpus host)
-  demote-sighted     move uncorroborated feed-claimed samples from bad/ to sighted/ (dry-run; -apply)
   cascade-backfill   pass good/bad archive labels to the files inside (dry-run)
-  stats              show sample counts
 `
 
 func writeStderrf(format string, args ...any) {
@@ -409,70 +371,14 @@ func run(ctx context.Context) error {
 		return cmdServeReplica(ctx)
 	case "init":
 		return cmdInit(ctx)
-	case "import":
-		return cmdImport(ctx)
 	case "load":
 		return cmdLoad(ctx)
-	case "ingest-gauntlet":
-		return cmdIngestGauntlet(ctx)
-	case "ingest-reports":
-		return cmdIngestReports(ctx)
-	case "dedupe-locations":
-		return cmdDedupeLocations(ctx)
-	case "reset":
-		return cmdReset(ctx)
-	case "false-positives":
-		return cmdFalsePositives(ctx)
-	case "false-negatives":
-		return cmdFalseNegatives(ctx)
-	case "benign-review":
-		return cmdBenignReview(ctx)
-	case "bad-review":
-		return cmdBadReview(ctx)
-	case "conflict-review":
-		return cmdConflictReview(ctx)
-	case "backfill":
-		return cmdBackfill(ctx)
-	case "backfill-lvl":
-		return cmdBackfillLitmusLevel(ctx)
-	case "reheal-crit":
-		return cmdRehealCrit(ctx)
-	case "repair-parents":
-		return cmdRepairParents(ctx)
-	case "backfill-dataset-metadata":
-		return cmdBackfillDatasetMetadata(ctx)
-	case "backfill-version":
-		return cmdBackfillVersion(ctx)
-	case "backfill-purl":
-		return cmdBackfillPURL(ctx)
-	case "backfill-claims":
-		return cmdBackfillClaims(ctx)
-	case "canonicalize-purls":
-		return cmdCanonicalizePURLs(ctx)
-	case "drop-sightings":
-		return cmdDropSightings(ctx)
 	case "reopen-acquisitions":
 		return cmdReopenAcquisitions(ctx)
-	case "reconcile-corroborated":
-		return cmdReconcileCorroborated(ctx)
-	case "purge-unsupported":
-		return cmdPurgeUnsupported(ctx)
-	case "normalize-ecosystems":
-		return cmdNormalizeEcosystems(ctx)
-	case "backfill-ecosystems":
-		return cmdBackfillEcosystems(ctx)
 	case "backfill-facets":
 		return cmdBackfillFacets(ctx)
-	case "cleanup":
-		return cmdCleanup(ctx)
-	case "prune-locations":
-		return cmdPruneLocations(ctx)
 	case "drop-orphan-leaves":
 		return cmdDropOrphanLeaves(ctx)
-	case "prune":
-		return cmdPrune(ctx)
-	case "repair-missing":
-		return cmdRepairMissing(ctx)
 	case "rescan":
 		return cmdRescan(ctx)
 	case "triage":
@@ -481,16 +387,8 @@ func run(ctx context.Context) error {
 		return cmdPostTriage(ctx)
 	case "mv":
 		return cmdMv(ctx)
-	case "migrate":
-		return cmdMigrate(ctx)
-	case "migrate-purgatory":
-		return cmdMigratePurgatory(ctx)
-	case "demote-sighted":
-		return cmdDemoteSighted(ctx)
 	case "cascade-backfill":
 		return cmdCascadeBackfill(ctx)
-	case "stats":
-		return cmdStats(ctx)
 	default:
 		writeStderrf("%s", usageText)
 		return errors.New("unknown command: " + os.Args[1])
@@ -602,15 +500,6 @@ func runningUnderSystemd() bool {
 	return os.Getenv("INVOCATION_ID") != "" || os.Getenv("JOURNAL_STREAM") != ""
 }
 
-// redactDSN strips the password from a DSN for safe logging.
-func redactDSN(dsn string) string {
-	u, err := url.Parse(dsn)
-	if err != nil {
-		return dsn
-	}
-	return u.Redacted()
-}
-
 // databaseDSN returns dsn, else $DATABASE_URL, else the production database.
 func databaseDSN(dsn string) string {
 	if dsn == "" {
@@ -620,24 +509,6 @@ func databaseDSN(dsn string) string {
 		dsn = "postgres://hopper@hopper-db:5432/hopper"
 	}
 	return dsn
-}
-
-func openDB(ctx context.Context, dsn string) (*hopper.DB, error) {
-	dsn = databaseDSN(dsn)
-	slog.Info("connecting to database", "dsn", redactDSN(dsn))
-	// Named for the subcommand, not "hopper". Two reasons, both learned the hard
-	// way on 2026-09-07 when an operator could not run reconcile-corroborated
-	// against a publisher whose 97 usable slots were 94 held and 92 of them idle.
-	//
-	// It picks the right pool. poolSize gives an unrecognised name 4 connections
-	// and no minimum, which is what a one-shot task needs; under "hopper" this
-	// asked for a MINIMUM of 8 before it would start.
-	//
-	// And it tells the truth in pg_stat_activity. A maintenance command sharing
-	// the serving API's application_name is invisible: the 32 connections
-	// attributed to "hopper" could have been the server, a stuck migration, or
-	// someone's afternoon backfill, and nothing distinguished them.
-	return hopper.Open(ctx, dsn, cliAppName())
 }
 
 // cliAppName identifies the running subcommand to the database, as
@@ -693,7 +564,7 @@ func cmdServeReplica(ctx context.Context) error {
 		"primary hopper base URL (e.g. http://hopper-api:8081); when set, client-facing mutations are "+
 			"proxied there verbatim instead of answering 403, and lookups honor ?fresh=1 — see relay.go. "+
 			"Worker routes are never relayed.")
-	storeSchema := f.String("store", "verdict", "schema holding the verdict tables; empty answers from the legacy tables")
+	storeSchema := f.String("store", "verdict", "schema holding the verdict tables")
 	relayTokenFile := f.String("relay-token-file", "",
 		"file holding a bearer token for the primary; when set the relay replaces the inbound "+
 			"Authorization header with it (for deployments where replica and primary tokens differ). "+
@@ -717,39 +588,24 @@ func cmdServeReplica(ctx context.Context) error {
 		return errors.New("serve-replica: refusing a non-loopback --api-addr without --token-file")
 	}
 
-	db, err := hopper.Open(ctx, roDSN, "hopper-replica")
+	st, pool, err := openStore(ctx, roDSN, *storeSchema, defaultStoreMaxConns)
 	if err != nil {
-		return fmt.Errorf("serve-replica: open: %w", err)
+		return fmt.Errorf("serve-replica: %w", err)
 	}
-	defer db.Close()
-
+	defer pool.Close()
 	// Fail closed: prove the read-only session guard actually took before
 	// serving a single request. A DSN typo here must be fatal, not a warning.
-	if err := verifyReadOnlySession(ctx, db); err != nil {
+	if err := verifyReadOnlySession(ctx, pool); err != nil {
 		return err
 	}
 
-	// Now that read-only is proven rather than assumed: this process executes
-	// no write path, so nothing in it ever invalidates a cached lookup and the
-	// TTL becomes the whole staleness bound. Not a flag — the guard above is a
-	// better witness than an operator remembering one.
-	db.ServesReplica()
-
 	api := &apiServer{
 		hopperStart: time.Now().UTC(),
-		db:          db,
+		results:     st,
 		tracker:     newWorkerTracker(),
 		readOnly:    true,
 	}
-	if *storeSchema != "" && db.Pool() != nil {
-		st, pool, serr := openStore(ctx, roDSN, *storeSchema, defaultStoreMaxConns)
-		if serr != nil {
-			return fmt.Errorf("serve-replica: %w", serr)
-		}
-		defer pool.Close()
-		api.results = st
-		slog.Info("verdict store open", "schema", *storeSchema)
-	}
+	slog.Info("verdict store open", "schema", *storeSchema)
 	if *relayTo != "" {
 		relay, rerr := newWriteRelay(*relayTo, *relayTokenFile)
 		if rerr != nil {
@@ -779,13 +635,13 @@ func cmdServeReplica(ctx context.Context) error {
 	mux.HandleFunc("GET /_/ready", func(w http.ResponseWriter, r *http.Request) {
 		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		if err := db.Pool().Ping(pingCtx); err != nil {
+		if err := pool.Ping(pingCtx); err != nil {
 			http.Error(w, "replica database unreachable", http.StatusServiceUnavailable)
 			return
 		}
 		_, _ = w.Write([]byte("ok")) //nolint:errcheck // best-effort HTTP response
 	})
-	if err := obs.PoolStats("hopper-replica", db.Pool()); err != nil {
+	if err := obs.PoolStats("hopper-replica", pool); err != nil {
 		slog.Warn("serve-replica: pool stats registration", "error", err)
 	}
 
@@ -828,9 +684,9 @@ func forceReadOnlyDSN(dsn string) (string, error) {
 }
 
 // verifyReadOnlySession confirms the pooled sessions really are read-only.
-func verifyReadOnlySession(ctx context.Context, db *hopper.DB) error {
+func verifyReadOnlySession(ctx context.Context, pool *pgxpool.Pool) error {
 	var setting string
-	if err := db.Pool().QueryRow(ctx,
+	if err := pool.QueryRow(ctx,
 		`SELECT current_setting('default_transaction_read_only')`).Scan(&setting); err != nil {
 		return fmt.Errorf("serve-replica: verify read-only: %w", err)
 	}
@@ -897,17 +753,12 @@ func cmdServe(ctx context.Context) error {
 		slog.Debug("createdb returned non-fatal error", "error", err)
 	}
 
-	// Run migrations.
 	dsn := fmt.Sprintf("postgres://localhost:%s/hopper", p)
-	db, err := hopper.Open(ctx, dsn, "hopper-migrate")
+	_, pool, err := openStore(ctx, dsn, "verdict", defaultStoreMaxConns)
 	if err != nil {
-		return fmt.Errorf("connect: %w", err)
+		return err
 	}
-	if err := db.Migrate(ctx); err != nil {
-		db.Close()
-		return fmt.Errorf("migrate: %w", err)
-	}
-	db.Close()
+	pool.Close()
 
 	slog.Info("hopper ready", "dsn", dsn)
 
@@ -917,138 +768,16 @@ func cmdServe(ctx context.Context) error {
 
 func cmdInit(ctx context.Context) error {
 	f := flag.NewFlagSet("init", flag.ExitOnError)
-	dsn := f.String("db", "", "database (postgres:// DSN or sqlite file path)")
-	replica := f.Bool("replica", false,
-		"target is a legacy-table replica: build the training indexes rather than the primary-only ones "+
-			"(a verdict replica keeps every index store/schema.sql defines; see scripts/replica)")
+	dsn := f.String("db", "", "PostgreSQL connection string (default: $DATABASE_URL)")
+	schema := f.String("store", "verdict", "schema to hold the verdict tables")
 	parseFlags(f, os.Args[2:])
 
-	db, err := openDB(ctx, *dsn)
+	_, pool, err := openStore(ctx, databaseDSN(*dsn), *schema, defaultStoreMaxConns)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
-	// Set before Migrate: the policy is read while the migration list is
-	// partitioned, so flipping it afterwards would be too late to matter.
-	db.SetReplicaIndexPolicy(*replica)
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-	slog.Info("schema up to date", "replica_index_policy", *replica)
-	return nil
-}
-
-func cmdImport(ctx context.Context) error {
-	f := flag.NewFlagSet("import", flag.ExitOnError)
-	dstDSN := f.String("db", "", "destination database")
-	srcDSN := f.String("from", "", "source database")
-	afterSample := f.Int64("after", 0, "resume after this source sample ID (from progress logs)")
-	afterReport := f.Int64("after-report", 0, "resume after this source report ID (from progress logs)")
-	parseFlags(f, os.Args[2:])
-
-	if *srcDSN == "" {
-		return errors.New("pass --from (source database)")
-	}
-
-	dst, err := openDB(ctx, *dstDSN)
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-	slog.Info("running schema migrations on destination")
-	if err := dst.Migrate(ctx); err != nil {
-		return err
-	}
-
-	slog.Info("opening source database", "dsn", *srcDSN)
-	src, err := hopper.Open(ctx, *srcDSN, "hopper-copy-src")
-	if err != nil {
-		return fmt.Errorf("open source: %w", err)
-	}
-	defer src.Close()
-
-	slog.Info("starting transfer", "resume_after_sample", *afterSample, "resume_after_report", *afterReport)
-	samples, reports, err := hopper.TransferSamples(ctx, dst, src, *afterSample, *afterReport)
-	if err != nil {
-		return err
-	}
-	slog.Info("transfer complete", "samples", samples, "reports", reports)
-	return nil
-}
-
-func cmdIngestReports(ctx context.Context) error {
-	f := flag.NewFlagSet("ingest-reports", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	dir := f.String("dir", "reports", "directory containing cyclotron reports named <sha256>.md")
-	reportType := f.String("type", "re", "report type to store")
-	provider := f.String("provider", "cyclotron", "report provider name")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-
-	stats, err := db.IngestReportsDir(ctx, *dir, *reportType, *provider)
-	if err != nil {
-		return err
-	}
-	slog.Info("report ingest complete",
-		"dir", *dir,
-		"type", *reportType,
-		"scanned", stats.Scanned,
-		"inserted", stats.Inserted,
-		"skipped_existing", stats.SkippedExisting,
-		"skipped_missing_sample", stats.SkippedMissingSample,
-		"skipped_invalid", stats.SkippedInvalid)
-	return nil
-}
-
-func cmdReset(ctx context.Context) error {
-	f := flag.NewFlagSet("reset", flag.ExitOnError)
-	dsn := f.String("db", "", "database (postgres:// DSN or sqlite file path)")
-	keepCache := f.Bool("keep-cache", false, "keep the local hash cache (default: deleted so next load re-hashes every file)")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	slog.Info("deleting all samples, sample_locations, and reports")
-	if err := db.DeleteAll(ctx); err != nil {
-		return err
-	}
-
-	// The hash cache maps (dev,inode,size,mtime) → (sha256, inserted).
-	// After a DB reset, every entry still says "inserted=true", so the
-	// walker would skip inserting any file it's hashed before. Drop the
-	// cache — both the current XDG-compliant location and the legacy
-	// ~/.hopper/hashcache.db (in case the migration hasn't happened yet
-	// on this machine).
-	if !*keepCache {
-		paths := []string{filepath.Join(xdgCacheDir(), "hashcache.db")}
-		if home, err := os.UserHomeDir(); err == nil {
-			paths = append(paths, filepath.Join(home, ".hopper", "hashcache.db"))
-		}
-		for _, p := range paths {
-			if err := os.Remove(p); err == nil {
-				slog.Info("cleared hash cache", "path", p)
-			} else if !errors.Is(err, os.ErrNotExist) {
-				slog.Warn("could not remove hash cache", "path", p, "error", err)
-			}
-			for _, ext := range []string{"-wal", "-shm"} {
-				_ = os.Remove(p + ext) //nolint:errcheck // best-effort cleanup
-			}
-		}
-	}
-
-	slog.Info("reset complete")
+	pool.Close()
+	slog.Log(ctx, levelNotice, "schema up to date", "schema", *schema)
 	return nil
 }
 
@@ -1060,15 +789,14 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	source := f.String("source", hopper.SourceFilesystem,
 		"source tag for top-level rows this walk inserts that no collector already recorded "+
 			"(default \"fs\"; forager direct-inserts its own rows as \"forager\")")
-	// Deprecated: serving no longer prunes. Pruning location rows for gone files
-	// moved to the `hopper prune` subcommand so the ingest loop is never
-	// destructive and a partial mirror can't mark present-in-corpus files missing.
-	// Accepted (and ignored) so older unit files that still pass it keep booting.
-	_ = f.Bool("prune-missing-paths", false, "deprecated no-op; run `hopper prune` instead")
+	// Deprecated: serving never prunes, so that a partial mirror can't mark
+	// present-in-corpus files missing. Accepted (and ignored) so older unit
+	// files that still pass it keep booting.
+	_ = f.Bool("prune-missing-paths", false, "deprecated no-op")
 	// Set when this host's data root deliberately does not hold the full corpus
 	// (e.g. the historical samples are unavailable). Treats local disk as non-
-	// authoritative: locally-absent files are never marked skip='missing', so they
-	// stay trainable and the marking never replicates. Reconcile still relabels
+	// authoritative: the paths of locally-absent files are never retired, so the
+	// files stay servable and trainable. Reconcile still relabels
 	// pool moves among the present files. New/present files still ingest normally.
 	datasetIncomplete := f.Bool("dataset-incomplete", false,
 		"data root does not hold the full sample set; do not mark locally-absent "+
@@ -1136,10 +864,8 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	pprofAddr := f.String("pprof-addr", "127.0.0.1:6060", "net/http/pprof listen address; loopback-only by default (empty to disable)")
 	localOnly := f.Bool("local", false, "listen only on loopback for dashboard and worker API")
 	maxFileMB := f.Int64("max-file-size", defaultMaxFileSize/(1024*1024), "skip files larger than this many MiB")
-	reportsDir := f.String("reports-dir", "", "cyclotron reports directory to ingest (<sha>.md, optional)")
 	storeSchema := f.String("store", "verdict",
-		"schema holding the verdict tables (created when empty); the walk, results, claims and triage use them. "+
-			"Empty, or a SQLite --db, uses the legacy tables instead")
+		"schema holding the verdict tables (created when empty)")
 	resultSlots := f.Int("result-slots", min(32, max(2, runtime.NumCPU())),
 		"maximum concurrent result uploads including decoding and storage")
 	storeMaxConns := f.Int("store-max-conns", int(defaultStoreMaxConns),
@@ -1179,7 +905,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		slog.Warn("--cleave is deprecated and ignored; postdoc enumerates files")
 	}
 	if flagWasSet(f, "prune-missing-paths") {
-		slog.Warn("--prune-missing-paths is deprecated and ignored; serving no longer prunes — run `hopper prune` instead")
+		slog.Warn("--prune-missing-paths is deprecated and ignored; serving no longer prunes")
 	}
 
 	if *maxFileMB > 0 {
@@ -1493,58 +1219,6 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		cacheCh <- cacheResult{cache: c, err: err}
 	}()
 
-	type dbResult struct {
-		db           *hopper.DB
-		buildIndexes func(context.Context) error
-		err          error
-	}
-	dbCh := make(chan dbResult, 1)
-	dbStart := time.Now()
-	var dbPhase atomic.Value
-	dbPhase.Store("queued")
-	dbPhaseString := func() string {
-		if phase, ok := dbPhase.Load().(string); ok {
-			return phase
-		}
-		return "unknown"
-	}
-	go func() {
-		dbPhase.Store("connecting")
-		slog.Info("database startup task started", "phase", dbPhaseString())
-		wd.beginStage("db.connect", "Connecting to database")
-		d, err := openDB(ctx, *dsn)
-		if err != nil {
-			wd.failStage("db.connect", err.Error())
-			dbPhase.Store("connect failed")
-			slog.Error("database connection failed", "elapsed", time.Since(dbStart), "error", err)
-			dbCh <- dbResult{err: err}
-			return
-		}
-		wd.endStage("db.connect")
-		slog.Info("database connection established", "elapsed", time.Since(dbStart))
-		dbPhase.Store("migrating schema")
-		wd.beginStage("db.migrate", "Migrating database")
-		slog.Info("running schema migrations")
-		// Apply only the migrations needed before serving (schema, columns,
-		// extensions). Index builds are returned and run in the background once
-		// the API is up — building a new index on the multi-million-row samples
-		// table can take many minutes, and blocking startup on it strands every
-		// worker with 503s for the duration.
-		buildIndexes, err := d.MigrateServing(ctx)
-		if err != nil {
-			wd.failStage("db.migrate", err.Error())
-			d.Close()
-			dbPhase.Store("migration failed")
-			slog.Error("schema migrations failed", "elapsed", time.Since(dbStart), "error", err)
-			dbCh <- dbResult{err: err}
-			return
-		}
-		wd.endStage("db.migrate")
-		dbPhase.Store("complete")
-		slog.Info("database startup task complete", "elapsed", time.Since(dbStart))
-		dbCh <- dbResult{db: d, buildIndexes: buildIndexes}
-	}()
-
 	// Remote litmus workers now self-register via the pull API.
 	// No dialing needed — they poll /v1/work/next when ready.
 
@@ -1561,45 +1235,13 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		}
 	}
 
-	var dr dbResult
-	select {
-	case dr = <-dbCh:
-	default:
-		waitStart := time.Now()
-		slog.Info("waiting for database connect/migrate task", "phase", dbPhaseString(), "already_elapsed", time.Since(dbStart))
-		dr = <-dbCh
-		slog.Info("database startup wait complete", "phase", dbPhaseString(), "waited", time.Since(waitStart), "total_elapsed", time.Since(dbStart))
-	}
-	if dr.err != nil {
-		return dr.err
-	}
-	db := dr.db
-	defer db.Close()
-	slog.Log(ctx, levelNotice, "database ready", "elapsed", time.Since(dbStart))
-
-	// Only with a real pool: PoolStats' observable callback calls pool.Stat()
-	// on every scrape, and pgxpool.(*Pool).Stat dereferences a nil receiver. On
-	// the SQLite backend db.Pool() is nil, so registering here made the first
-	// /_/metrik scrape panic inside the collector and return 500 for the whole
-	// endpoint — taking every unrelated metric down with it.
-	if pool := db.Pool(); pool != nil {
-		if err := obs.PoolStats("hopper", pool); err != nil {
-			slog.Warn("pool stats registration", "error", err)
-		}
-	}
-
-	// Periodic pgxpool stats so saturation is visible. Without this, a
-	// connection-starved pool looks like "the dashboard is slow" with no
-	// further signal.
-	go logPoolStatsLoop(ctx, db)
-
 	forcePrefixes, err := normalizeForceRescanDirs(*dataDir, forceRescanDirs)
 	if err != nil {
 		return err
 	}
-	api.forceRescanPrefixes = forcePrefixes
 	if len(forcePrefixes) > 0 {
-		slog.Info("force rescan enabled", "paths", forcePrefixes, "since", api.hopperStart)
+		slog.Warn("--force-rescan is ignored: the verdict store's queue has no path-prefix tier yet; use hopper rescan",
+			"paths", forcePrefixes)
 	}
 
 	// Claims live in workerTracker (in-memory only), so a fresh process
@@ -1621,15 +1263,19 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		}
 	}
 	// dataDir was already resolved (symlinks + absolute) at startup.
-	api.db = db
-	// The verdict tables are PostgreSQL's alone; a SQLite database (a
-	// development corpus, the tests) keeps the legacy tables.
-	if *storeSchema != "" && db.Pool() != nil {
-		st, pool, err := openStore(ctx, *dsn, *storeSchema, int32(*storeMaxConns))
+	{
+		wd.beginStage("db.connect", "Connecting to database")
+		st, pool, err := openStore(ctx, databaseDSN(*dsn), *storeSchema, int32(*storeMaxConns))
 		if err != nil {
+			wd.failStage("db.connect", err.Error())
 			return err
 		}
 		defer pool.Close()
+		wd.endStage("db.connect")
+		// Periodic pool stats so saturation is visible. Without this, a
+		// connection-starved pool looks like "the dashboard is slow" with no
+		// further signal.
+		go logPoolStatsLoop(ctx, pool)
 		// A cache in front of the lookups is no reason to stop ingesting:
 		// misconfigured, it is reported and left out.
 		if *beamlineURL == "" {
@@ -1655,7 +1301,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	api.serving = *apiAddr != ""
 	// A server passes archive labels on in the background, off the path of the
 	// results it is receiving.
-	if api.serving && api.results != nil {
+	if api.serving {
 		go api.results.DeferCascades()(ctx)
 	}
 
@@ -1697,26 +1343,6 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	}
 
 	api.SetTraitsVersion("")
-	api.rescanAge = *rescanAge
-
-	// Build deferred indexes in the background now that the API is serving.
-	// On an established database these are ledger-skipped no-ops; a genuinely
-	// new index warms up without blocking workers, who keep running on the
-	// existing query plans until it becomes valid. Uses the root ctx (not
-	// loadCtx) so a long build isn't cut short by load completion. Failures
-	// (lock timeout behind a replica COPY, IO) retry inside buildIndexes;
-	// they must never take the process down.
-	if dr.buildIndexes != nil {
-		go func() {
-			if err := dr.buildIndexes(ctx); err != nil {
-				slog.Warn("background index migration failed; queries may be slower until retry", "error", err)
-			}
-		}()
-	}
-
-	// Archive members are now persisted atomically with the parent in
-	// StoreResult (the /v1/work/result handler), so there's no background expansion
-	// pool to start or drain.
 
 	// Reap orphaned upload temp files left by a previous crash. No-op when
 	// the directory doesn't exist yet.
@@ -1746,25 +1372,8 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		"cache", cache != nil,
 		"next", "load samples")
 
-	total := loadAll(loadCtx, loadCancel, db, litmus, tracker, api, cache,
+	total := loadAll(loadCtx, loadCancel, litmus, tracker, api, cache,
 		loadDirs, *source, *hashWorkers, *rescan, *maxAnalyzed, *experimentTag, wd, *rescanAge, *pauseWalk, *forceWalk)
-	if *reportsDir != "" {
-		wd.beginStage("reports.ingest", "Ingesting reports")
-		stats, err := db.IngestReportsDir(ctx, *reportsDir, "re", "cyclotron")
-		if err != nil {
-			slog.Error("report ingest failed", "error", err, "dir", *reportsDir)
-			wd.failStage("reports.ingest", err.Error())
-			return err
-		}
-		wd.endStage("reports.ingest")
-		slog.Info("report ingest complete",
-			"dir", *reportsDir,
-			"scanned", stats.Scanned,
-			"inserted", stats.Inserted,
-			"skipped_existing", stats.SkippedExisting,
-			"skipped_missing_sample", stats.SkippedMissingSample,
-			"skipped_invalid", stats.SkippedInvalid)
-	}
 	servingAPI := api.serving
 	slog.Info("file walk complete",
 		"samples", total,
@@ -1773,8 +1382,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 
 	// Serving never prunes: statting the tree to delete "missing" location rows is
 	// wrong on a host that holds only part of the corpus, and even on the full
-	// mirror it's a destructive maintenance step that shouldn't ride the ingest
-	// loop. Pruning now lives in the explicit `hopper prune` subcommand.
+	// mirror it's a destructive step that shouldn't ride the ingest loop.
 
 	// Block while there is something useful to keep alive: the dashboard/API
 	// for remote workers, or the local litmus worker process.
@@ -1890,9 +1498,7 @@ const (
 	// directly the width of the lock window concurrent stores can queue
 	// behind. 2000-row batches ran multi-second and showed up as 70% of DB
 	// time with 10-deep lock convoys; 500 keeps COPY amortization while
-	// cutting the worst-case hold to a quarter. Pairs with the two-transaction
-	// split in insertSampleBatchPG, which stops the fan-out writes from
-	// extending the hold further.
+	// cutting the worst-case hold to a quarter.
 	loadBatchSize = 500
 	// Skip trivially small files (markers, empty, etc.). Stricter than the
 	// hopper.MinSampleSize floor every ingest path shares, and deliberately so:
@@ -1939,7 +1545,7 @@ const reconcileAttemptKey = "walk_reconcile_attempted_at"
 // So a full pass is attempted at most once per interval whether or not it
 // finishes. A crash-loop now degrades to incremental walks instead of
 // compounding, and the reconcile is late rather than perpetual.
-func startupWalkScope(ctx context.Context, db *hopper.DB, force bool) (cutoff time.Time, reconcile bool) {
+func startupWalkScope(ctx context.Context, db stampStore, force bool) (cutoff time.Time, reconcile bool) {
 	done, doneOK := reconcileStamp(ctx, db, reconcileDoneKey)
 	tried, triedOK := reconcileStamp(ctx, db, reconcileAttemptKey)
 	scope := decideWalkScope(
@@ -2016,7 +1622,7 @@ func isCurrent(t, now time.Time) bool {
 
 // reconcileStamp reads one RFC3339 reconcile marker. A marker that is missing,
 // unreadable or unparseable reads as absent, which forces a full pass.
-func reconcileStamp(ctx context.Context, db *hopper.DB, key string) (time.Time, bool) {
+func reconcileStamp(ctx context.Context, db stampStore, key string) (time.Time, bool) {
 	v, err := db.KVGet(ctx, key)
 	if err != nil || v == "" {
 		return time.Time{}, false
@@ -2034,7 +1640,7 @@ func reconcileStamp(ctx context.Context, db *hopper.DB, key string) (time.Time, 
 //
 // Best-effort, and wrong in the same direction as everything else here: a write
 // that fails leaves the next start free to reconcile again.
-func recordReconcileAttempt(ctx context.Context, db *hopper.DB, started time.Time) {
+func recordReconcileAttempt(ctx context.Context, db stampStore, started time.Time) {
 	if err := db.KVSet(ctx, reconcileAttemptKey, started.UTC().Format(time.RFC3339)); err != nil {
 		slog.Warn("could not record reconcile start; a restart before this pass finishes will start another", "error", err)
 	}
@@ -2043,7 +1649,7 @@ func recordReconcileAttempt(ctx context.Context, db *hopper.DB, started time.Tim
 // recordReconcileDone stamps a completed reconcile pass. Best-effort: a write
 // failure only means the next start reconciles again, which is the safe way to
 // be wrong.
-func recordReconcileDone(ctx context.Context, db *hopper.DB, started time.Time) {
+func recordReconcileDone(ctx context.Context, db stampStore, started time.Time) {
 	if err := db.KVSet(ctx, reconcileDoneKey, started.UTC().Format(time.RFC3339)); err != nil {
 		slog.Warn("could not record reconcile completion; next start will reconcile again", "error", err)
 	}
@@ -2103,7 +1709,6 @@ var (
 // the state every pass shares. Extracted from loadAll so the pass logic — which
 // runs once at startup and then on two tickers — reads on its own.
 type walkPass struct {
-	db *hopper.DB
 	// results, when set, is where the walk records what it finds, instead
 	// of the legacy samples table.
 	results       *store.Store
@@ -2119,12 +1724,11 @@ type walkPass struct {
 
 // run executes one pass. When cutoff is non-zero the enumeration is incremental
 // — only files modified at or after cutoff are considered. When reconcile is
-// true the pass also records a present-set in walk_staging and runs
-// ReconcilePools; otherwise it is a pure ingest pass that never touches the
-// staging table.
+// true the pass also stages the paths it saw and runs reconcileStore;
+// otherwise it is a pure ingest pass that never touches the staging table.
 func (p *walkPass) run(ctx context.Context, cutoff time.Time, reconcile bool) {
 	// Only a reconcile pass touches walk_staging: it records a fresh
-	// present-set that ReconcilePools anti-joins against samples to find
+	// present-set that reconcileStore compares with the catalog to find
 	// moved/missing files. Ingest passes skip staging entirely, so they
 	// never contend on the table and an incremental (partial) present-set
 	// can never make live files look missing. If the table can't be cleared
@@ -2132,11 +1736,7 @@ func (p *walkPass) run(ctx context.Context, cutoff time.Time, reconcile bool) {
 	// cause of unbounded walk_staging growth).
 	stageOK := false
 	if reconcile {
-		start := p.db.StartWalkStaging
-		if p.results != nil {
-			start = p.results.StartWalk
-		}
-		if err := start(ctx); err != nil {
+		if err := p.results.StartWalk(ctx); err != nil {
 			slog.Error("walk staging clear failed; skipping reconcile this pass", "error", err)
 		} else {
 			stageOK = true
@@ -2196,7 +1796,7 @@ func (p *walkPass) run(ctx context.Context, cutoff time.Time, reconcile bool) {
 	// after a complete staged walk — a cancelled (partial) walk would make
 	// present files look missing.
 	switch {
-	case stageOK && walkComplete && ctx.Err() == nil && p.results != nil:
+	case stageOK && walkComplete && ctx.Err() == nil:
 		started := time.Now()
 		for _, stream := range chs {
 			if stream.started.Before(started) {
@@ -2204,8 +1804,6 @@ func (p *walkPass) run(ctx context.Context, cutoff time.Time, reconcile bool) {
 			}
 		}
 		reconcileStore(ctx, p.results, started, p.dirs, p.markMissing)
-	case stageOK && walkComplete && ctx.Err() == nil:
-		reconcilePools(ctx, p.db, p.dirs, p.markMissing)
 	case stageOK && ctx.Err() == nil:
 		slog.Warn("skipping authoritative reconcile after incomplete walk")
 	default:
@@ -2217,7 +1815,6 @@ func (p *walkPass) run(ctx context.Context, cutoff time.Time, reconcile bool) {
 func loadAll( //nolint:nolintlint,revive // many params reflect the many subsystems coordinated here.
 	ctx context.Context,
 	_ context.CancelFunc,
-	db *hopper.DB,
 	litmus *litmusServer,
 	tracker *workerTracker,
 	api *apiServer,
@@ -2238,11 +1835,9 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 
 	// markMissing is false when the data root deliberately holds only part of the
 	// corpus (--dataset-incomplete). Reconcile still runs — so bad<->good pool
-	// moves among the locally-present files are relabeled — but the passes that
-	// treat a locally-absent file as gone (mark skip='missing'/'unsupported' and
-	// the archive-member cascade) are suppressed: here "not on this host" does not
-	// mean "gone from the corpus", and marking it would drop the record from
-	// training and replicate to the primary.
+	// moves among the locally-present files are relabeled — but retiring the
+	// paths of locally-absent files is suppressed: here "not on this host" does
+	// not mean "gone from the corpus".
 	markMissing := api == nil || !api.datasetIncomplete
 
 	var progress loadProgress
@@ -2270,9 +1865,11 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 	// returning so they cannot retain the DB or process-global terminal state.
 	backgroundCtx, stopBackground := context.WithCancel(ctx)
 	defer stopBackground()
+	results := api.results
+	stamps := carriedStamps{results}
 	var dashWG sync.WaitGroup
 	dashWG.Go(func() {
-		runDashboard(backgroundCtx, &progress, litmus, tracker, db, start, maxAnalyzed, len(dirs), rescanAge)
+		runDashboard(backgroundCtx, &progress, litmus, tracker, results, start, maxAnalyzed, len(dirs))
 	})
 
 	// Local time-series cache for the dashboard queue graphs. Historical queue
@@ -2296,41 +1893,30 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 				}
 			}()
 		}
-		wd.configure(&progress, litmus, tracker, api, db, start, maxAnalyzed, len(dirs), "", rescanAge, metrics)
+		wd.configure(&progress, litmus, tracker, api, start, len(dirs), "", metrics)
 	}
 
-	// The verdict store, when the API holds one: the walk, the queue graphs
-	// and the progress baseline read it.
-	var results *store.Store
-	if api != nil {
-		results = api.results
-	}
 	// Seed the progress denominators carried over from prior runs off the
-	// startup critical path. CountAnalyzed/CountPending are full count(*) scans
-	// over the samples table whose supporting partial index
-	// (idx_samples_unanalyzed_id) may still be building
-	// in the background after a deploy — a fresh index build can leave them
-	// taking minutes. The dashboard is already configured above, so it switches
+	// startup critical path: the counts behind them can take minutes while a
+	// fresh deploy's indexes are still building. The dashboard is already configured above, so it switches
 	// to the live view immediately and these baselines fill in once the counts
 	// return; until then the session delta is simply measured from zero.
 	dashWG.Go(func() {
-		seedProgressBaseline(backgroundCtx, db, results, &progress)
+		seedProgressBaseline(backgroundCtx, results, &progress)
 	})
 
 	// Queue maintenance: reap poison samples and (when the cache is open)
 	// sample queue depths for the graphs, on one ticker tied to ctx.
 	dashWG.Go(func() {
-		runQueueMaintenance(backgroundCtx, db, results, &progress, metrics, rescanAge)
+		runQueueMaintenance(backgroundCtx, results, &progress, metrics)
 	})
-	if results != nil {
-		dashWG.Go(func() {
-			sweepRescans(backgroundCtx, results, rescanAge)
-		})
-	}
+	dashWG.Go(func() {
+		sweepRescans(backgroundCtx, results, rescanAge)
+	})
 
 	// The walk records into the verdict schema when the API does.
 	pass := &walkPass{
-		db: db, results: results, cache: cache, progress: &progress, dirs: dirs, source: source,
+		results: results, cache: cache, progress: &progress, dirs: dirs, source: source,
 		experimentTag: experimentTag, start: start, nworkers: nworkers, markMissing: markMissing,
 	}
 
@@ -2357,18 +1943,18 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 		slog.Warn("corpus walks paused by --pause-walk; new files will not be ingested until restarted without it")
 		progress.walkDone.Store(true)
 	} else {
-		cutoff, reconcile := startupWalkScope(ctx, db, forceWalk)
+		cutoff, reconcile := startupWalkScope(ctx, stamps, forceWalk)
 		if reconcile {
 			slog.Info("startup walk: full pass with reconcile")
 			// Stamped before the walk, not after: this is the marker that stops
 			// the next start from launching a second full pass beside this one.
-			recordReconcileAttempt(ctx, db, initialStart)
+			recordReconcileAttempt(ctx, stamps, initialStart)
 		} else {
 			slog.Info("startup walk: incremental (reconcile still current)", "since", cutoff)
 		}
 		pass.run(ctx, cutoff, reconcile)
 		if reconcile {
-			recordReconcileDone(ctx, db, initialStart)
+			recordReconcileDone(ctx, stamps, initialStart)
 		}
 	}
 
@@ -2397,9 +1983,9 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 					lastStart = reconStart
 					progress.walkDone.Store(false)
 					slog.Info("starting full reconcile walk")
-					recordReconcileAttempt(ctx, db, reconStart)
+					recordReconcileAttempt(ctx, stamps, reconStart)
 					pass.run(ctx, time.Time{}, true)
-					recordReconcileDone(ctx, db, reconStart)
+					recordReconcileDone(ctx, stamps, reconStart)
 				case <-ctx.Done():
 					return
 				}
@@ -2421,46 +2007,8 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 	return int(progress.inserted.Load() + progress.skipped.Load())
 }
 
-// reconcilePools anti-joins the just-staged present-set against samples to flag
-// moved/missing/relabeled files. Only called after a complete, staged walk.
-// markMissing=false (--dataset-incomplete) keeps the relabel pass but suppresses
-// the missing/unsupported marking and cascade.
-//
-// It runs to completion; the pass is not on a clock. It used to be capped at 20
-// minutes on the theory that a pathological pass would be abandoned and retried
-// next cycle, but a reconcile is all-or-nothing — an abandoned one leaves the
-// corpus exactly as it found it, and the once-a-day guard then declined to try
-// again for another day. On this corpus that combination meant no reconcile
-// landed for six days, and a pool renamed on disk was never re-learned, which
-// starved the whole worker fleet. Bounding blast radius (see ReconcilePools'
-// breakers) is the protection that actually holds; bounding wall-clock only
-// guaranteed the work never finished.
-func reconcilePools(ctx context.Context, db *hopper.DB, dirs []struct{ dir, label string }, markMissing bool) {
-	dataRoot := filepath.Dir(dirs[0].dir)
-	if err := validateRequiredMounts(dataRoot, requiredReconcileMounts); err != nil {
-		slog.Error("reconcile skipped: sample storage is not authoritative", "error", err)
-		return
-	}
-	toDiskPath := func(path string) string {
-		return sampleDiskPath(dataRoot, filepath.FromSlash(path))
-	}
-	st, err := db.ReconcilePools(ctx, toDiskPath, markMissing)
-	if err != nil {
-		slog.Error("reconcile pools failed", "error", err)
-		return
-	}
-	if st.Relabeled+st.MarkedMissing+st.MarkedUnsupported+st.CascadedMissing+st.Revived > 0 {
-		slog.Info("reconciled pools",
-			"relabeled", st.Relabeled,
-			"missing", st.MarkedMissing,
-			"unsupported", st.MarkedUnsupported,
-			"cascaded_missing", st.CascadedMissing,
-			"revived", st.Revived)
-	}
-}
-
-// reconcileStore is reconcilePools on the verdict schema: the paths the walk
-// saw are learned, labels follow pools, and paths the walk did not see and
+// reconcileStore settles the catalog against a reconcile walk: the paths the
+// walk saw are learned, labels follow pools, and paths the walk did not see and
 // that are gone from disk are retired, within the same breakers. started is
 // when the walk began listing: what the catalog recorded since is newer.
 func reconcileStore(ctx context.Context, st *store.Store, started time.Time, dirs []struct{ dir, label string }, markMissing bool) {
@@ -2484,22 +2032,18 @@ func reconcileStore(ctx context.Context, st *store.Store, started time.Time, dir
 	}
 }
 
-// walkStager batches every standalone file seen this walk into walk_staging,
-// which ReconcilePools anti-joins against samples to find moved/missing files.
-// Appending to an unlogged staging table is far cheaper than the per-file
-// last_seen_at UPDATE it replaces (millions of indexed writes per walk).
+// walkStager batches every standalone file seen this walk into the store's
+// walk staging, which reconcileStore compares with the catalog to find
+// moved/missing files. Appending to a staging table is far cheaper than a
+// per-file write to the catalog (millions of indexed writes per walk).
 type walkStager struct {
 	err   error
 	stage func(context.Context, []hopper.SampleLocationKey) error
 	batch []hopper.SampleLocationKey
 }
 
-// stagerFor stages into the verdict schema when a results store is set, else
-// into the legacy tables.
-func stagerFor(db *hopper.DB, results *store.Store) *walkStager {
-	if results == nil {
-		return &walkStager{stage: db.StageLocations}
-	}
+// stagerFor stages into the verdict schema.
+func stagerFor(results *store.Store) *walkStager {
 	return &walkStager{stage: func(ctx context.Context, keys []hopper.SampleLocationKey) error {
 		shas, paths := make([][]byte, 0, len(keys)), make([]string, 0, len(keys))
 		for _, k := range keys {
@@ -2536,7 +2080,7 @@ func (s *walkStager) flush(ctx context.Context) {
 // this one goroutine so batches stay coherent without cross-goroutine plumbing;
 // parallelism comes from running one instance per directory.
 func (p *walkPass) runDir(ctx context.Context, target struct{ dir, label string }, fileCh <-chan labeledPath, stage bool) error {
-	db, results, source, cache, progress := p.db, p.results, p.source, p.cache, p.progress
+	results, source, cache, progress := p.results, p.source, p.cache, p.progress
 	batch := make([]*hopper.Sample, 0, loadBatchSize)
 	batchKeys := make([]cacheKey, 0, loadBatchSize)
 	pathBySha := make(map[string]string, loadBatchSize)
@@ -2548,27 +2092,15 @@ func (p *walkPass) runDir(ctx context.Context, target struct{ dir, label string 
 	// incremental walk must not record a partial present-set.
 	var stager *walkStager
 	if stage {
-		stager = stagerFor(db, results)
+		stager = stagerFor(results)
 	}
 
 	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
-		var (
-			n, queued int64
-			err       error
-		)
-		if results != nil {
-			var got store.Ingested
-			got, err = ingest(ctx, results, batch, store.QueueNew)
-			n, queued = got.New, got.Queued
-		} else {
-			// Only newly inserted rows; needsAnalysis also includes pre-existing
-			// unanalyzed samples, which would double-count on each periodic re-walk.
-			n, _, err = db.InsertSampleBatch(ctx, batch)
-			queued = n
-		}
+		got, err := ingest(ctx, results, batch, store.QueueNew)
+		n, queued := got.New, got.Queued
 		if err != nil {
 			pipelineErr = errors.Join(pipelineErr, fmt.Errorf("insert batch in %s: %w", target.dir, err))
 			if ctx.Err() == nil {
@@ -2684,8 +2216,8 @@ func (p *walkPass) runDir(ctx context.Context, target struct{ dir, label string 
 // immediately so the graphs and reaper don't wait a full interval, then ticks
 // until ctx is cancelled.
 func runQueueMaintenance(
-	ctx context.Context, db *hopper.DB, st *store.Store, progress *loadProgress,
-	metrics *metricsStore, rescanAge time.Duration,
+	ctx context.Context, st *store.Store, progress *loadProgress,
+	metrics *metricsStore,
 ) {
 	const interval = 5 * time.Minute
 	const retention = 8 * 24 * time.Hour // a little beyond the 72h graph window
@@ -2693,23 +2225,8 @@ func runQueueMaintenance(
 	defer ticker.Stop()
 
 	for {
-		// The verdict store's queue retires a file handed out too often by
-		// itself (queue_next leaves it out); the reapers are the legacy
-		// tables'.
-		if st == nil {
-			if n, err := db.ReapStuck(ctx); err != nil {
-				slog.Warn("reap stuck samples failed", "error", err)
-			} else if n > 0 {
-				slog.Info("reaped stuck samples", "count", n, "max_attempts", hopper.MaxClaimAttempts)
-			}
-			if n, err := db.ReapOversized(ctx); err != nil {
-				slog.Warn("reap oversized samples failed", "error", err)
-			} else if n > 0 {
-				slog.Info("reaped oversized samples", "count", n, "max_job_bytes", int64(hopper.MaxJobBytes))
-			}
-		}
 		if metrics != nil {
-			sampleQueueMetrics(ctx, db, st, progress, metrics, rescanAge, retention)
+			sampleQueueMetrics(ctx, st, progress, metrics, retention)
 		}
 
 		select {
@@ -2728,13 +2245,13 @@ func runQueueMaintenance(
 // minutes blew the query timeout and stopped every sample from being recorded.
 // Best-effort throughout — a slow count just skips one sample.
 func sampleQueueMetrics(
-	ctx context.Context, db *hopper.DB, st *store.Store, progress *loadProgress, metrics *metricsStore,
-	rescanAge, retention time.Duration,
+	ctx context.Context, st *store.Store, progress *loadProgress, metrics *metricsStore,
+	retention time.Duration,
 ) {
 	qctx, cancel := context.WithTimeout(ctx, dashQueryTimeout)
 	defer cancel()
 
-	pending, d, err := queueDepths(qctx, db, st, rescanAge)
+	pending, d, err := queueDepths(qctx, st)
 	if err != nil {
 		slog.Warn("queue metrics: queue depths failed", "error", err)
 		return
@@ -2750,7 +2267,7 @@ func sampleQueueMetrics(
 	// costs the flow graph one point, and dropping the whole snapshot for it
 	// would cost the queue-depth graphs a point too.
 	var added int64
-	if n, err := arrivalWatermark(qctx, db, st); err == nil {
+	if n, err := arrivalWatermark(qctx, st); err == nil {
 		added = n
 	} else {
 		slog.Debug("queue metrics: arrival watermark failed", "error", err)
@@ -2781,8 +2298,8 @@ func sampleQueueMetrics(
 // before this returns aren't clobbered: the session delta stays correct
 // throughout — measured from zero until the baseline lands, then from it.
 // Best-effort: a failed count leaves the baseline at its zero value.
-func seedProgressBaseline(ctx context.Context, db *hopper.DB, st *store.Store, progress *loadProgress) {
-	n, err := countAnalyzed(ctx, db, st)
+func seedProgressBaseline(ctx context.Context, st *store.Store, progress *loadProgress) {
+	n, err := countAnalyzed(ctx, st)
 	if err != nil {
 		slog.Debug("seed baseline: count analyzed failed", "error", err)
 		return
@@ -2792,14 +2309,8 @@ func seedProgressBaseline(ctx context.Context, db *hopper.DB, st *store.Store, p
 
 	// Without the pending count the denominator reflects all prior work, so
 	// pre-existing unanalyzed samples can't push analyzed past queued (>100%).
-	var pending int64
-	if st == nil {
-		pending, err = db.CountPending(ctx)
-	} else {
-		var depths map[store.Priority]int64
-		depths, _, err = st.Depths(ctx)
-		pending = firstScansOf(depths)
-	}
+	depths, _, err := st.Depths(ctx)
+	pending := firstScansOf(depths)
 	if err != nil {
 		slog.Debug("seed baseline: count pending failed", "error", err)
 		progress.queued.Add(n)
@@ -2818,10 +2329,9 @@ func runDashboard( //nolint:nolintlint,gocognit,revive,maintidx // complex dashb
 	progress *loadProgress,
 	_ *litmusServer,
 	tracker *workerTracker,
-	db *hopper.DB,
+	st *store.Store,
 	start time.Time,
 	maxAnalyzed, ndirs int,
-	rescanAge time.Duration,
 ) {
 	interval := 10 * time.Second
 	if !isTTY() {
@@ -2861,16 +2371,13 @@ func runDashboard( //nolint:nolintlint,gocognit,revive,maintidx // complex dashb
 
 		// Oldest active claim per worker, read from the in-memory tracker.
 		oldestClaims := tracker.oldestPerWorker(staleClaimAge)
-		var newestAnalyzedAt time.Time
-		if db != nil {
-			newestAnalyzedAt, _ = db.NewestAnalyzedAt(ctx) //nolint:errcheck // best-effort; zero time is acceptable fallback
-			if lastRescanAt.IsZero() || time.Since(lastRescanAt) >= rescanRecompute {
-				qctx, cancel := context.WithTimeout(ctx, dashQueryTimeout)
-				d, _ := db.RescanDepths(qctx, rescanAge) //nolint:errcheck // best-effort; zero is acceptable fallback
-				rescanPending = d.Total()
-				cancel()
-				lastRescanAt = time.Now()
-			}
+		newestAnalyzedAt, _ := st.LatestScanned(ctx) //nolint:errcheck // best-effort; zero time is acceptable fallback
+		if lastRescanAt.IsZero() || time.Since(lastRescanAt) >= rescanRecompute {
+			qctx, cancel := context.WithTimeout(ctx, dashQueryTimeout)
+			_, d, _ := queueDepths(qctx, st) //nolint:errcheck // best-effort; zero is acceptable fallback
+			rescanPending = d.Total()
+			cancel()
+			lastRescanAt = time.Now()
 		}
 
 		analyzedAbs := progress.analyzed.Load()
@@ -3315,13 +2822,6 @@ func isLowerHex(s string) bool {
 // shape of a forager sha256-named file.
 func isHexSHA256Name(s string) bool {
 	return len(s) == 64 && isLowerHex(s)
-}
-
-// checkMarker looks for a sibling marker file that contradicts the given label.
-// Returns "benign" or "bad" if a marker exists, "" otherwise.
-func checkMarker(path string) string {
-	kind, _ := markerInfo(path)
-	return kind
 }
 
 func markerInfo(path string) (kind string, mtime *time.Time) {
@@ -3826,531 +3326,6 @@ func unknownToEmpty(s string) string {
 	return s
 }
 
-func cmdStats(ctx context.Context) error {
-	f := flag.NewFlagSet("stats", flag.ExitOnError)
-	dsn := f.String("db", "", "postgres connection string")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	counts, err := db.CountByLabel(ctx)
-	if err != nil {
-		return err
-	}
-	var total int
-	for label, n := range counts {
-		writeStdoutf("%-10s %d\n", label, n)
-		total += n
-	}
-	writeStdoutf("%-10s %d\n", "total", total)
-	return nil
-}
-
-func cmdBackfill(ctx context.Context) error {
-	f := flag.NewFlagSet("backfill", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	// Migrate runs only schema migrations. Backfill is intentionally explicit
-	// so normal startup/load paths do not spend minutes rewriting old rows.
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-
-	pending, err := db.BackfillPending(ctx)
-	if err != nil {
-		return err
-	}
-	logBackfillPending(pending)
-	if pending.TotalRows() == 0 {
-		slog.Info("backfill skipped; no matching rows")
-		return nil
-	}
-
-	slog.Info("backfilling explicit legacy data repairs")
-	stats, err := db.Backfill(ctx)
-	if err != nil {
-		return err
-	}
-	slog.Info("backfill complete", "scanned", stats.Scanned, "updated", stats.Updated, "markers_cleared", stats.MarkersCleared)
-	return nil
-}
-
-// cmdBackfillLitmusLevel installs the lvl derive trigger and drains the
-// existing litmus corpus at a resumable, low-rate pace. The cursor and pacing
-// state live in hopper_kv, so an interrupted process can be restarted without
-// rescanning from the beginning. The default 72-hour window is deliberately a
-// target, not a lock or transaction lifetime: each batch commits independently.
-func cmdBackfillLitmusLevel(ctx context.Context) error {
-	f := flag.NewFlagSet("backfill-lvl", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	batch := f.Int("batch", 5000, "rows per committed batch")
-	hours := f.Float64("hours", 72, "target duration for the initial corpus")
-	reindex := f.Bool("reindex", true, "when the backfill finishes, rebuild the samples.lvl "+
-		"indexes to reclaim the bloat its updates leave behind (once per database)")
-	force := f.Bool("force-reindex", false, "rebuild the samples.lvl indexes even if this database has already done so")
-	parseFlags(f, os.Args[2:])
-	if *batch <= 0 {
-		return errors.New("-batch must be positive")
-	}
-	if *hours < 0 {
-		return errors.New("-hours must not be negative")
-	}
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-
-	slog.Info("backfilling samples.lvl", "batch", *batch, "target_hours", *hours)
-	stats, err := db.BackfillLitmusLevel(ctx, *batch, time.Duration(*hours*float64(time.Hour)))
-	if err != nil {
-		return err
-	}
-	slog.Info("litmus level backfill complete", "total", stats.Total,
-		"scanned", stats.Scanned, "updated", stats.Updated, "cursor", stats.Cursor,
-		"done", stats.Done)
-
-	// Only once the corpus is drained. Rebuilding a half-filled index just means
-	// the remaining half bloats it again, and this command is meant to be re-run
-	// after an interrupted pass -- so an unfinished run must leave the repair for
-	// the run that finishes.
-	switch {
-	case !*reindex:
-	case !stats.Done && !*force:
-		slog.Info("backfill incomplete; leaving the samples.lvl indexes to the run that finishes",
-			"cursor", stats.Cursor)
-	default:
-		if err := db.ReindexLitmusLevel(ctx, *force); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// cmdRehealCrit repairs the max_crit/suspicious_count columns that the
-// samples_derive_cleave_cols trigger zeroed for every cleave v8 row (the per-file
-// trait array was renamed 'find'->'traits' in v8; the trigger only knew 'find',
-// so it derived max_crit=0 for all post-v8 samples and silently dropped them from
-// the bloom's bad tiers and every criticality gate). Migrate first so the fixed
-// trigger is in place before healing, then drain the broken backlog. Idempotent:
-// only rows whose corrected criticality is non-zero are rewritten.
-func cmdRehealCrit(ctx context.Context) error {
-	f := flag.NewFlagSet("reheal-crit", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-
-	slog.Info("rehealing max_crit/suspicious_count for cleave v8 rows")
-	n, err := db.RehealCleaveCrit(ctx)
-	if err != nil {
-		return err
-	}
-	slog.Info("reheal-crit complete", "rows_repaired", n)
-	return nil
-}
-
-// cmdRepairParents clears samples.parent on rows the ledger says are stored on
-// disk under their own sha. Such a row makes handleFile stream-extract from an
-// archive for bytes it could open directly, and answer 422 when that archive no
-// longer holds the member — see repairStandaloneParentsPG. Safe to re-run.
-func cmdRepairParents(ctx context.Context) error {
-	f := flag.NewFlagSet("repair-parents", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	dryRun := f.Bool("dry-run", false, "report how many rows would be repaired, change nothing")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-
-	slog.Info("repairing samples.parent on rows stored standalone", "dry_run", *dryRun)
-	n, err := db.RepairStandaloneParents(ctx, *dryRun)
-	if err != nil {
-		return err
-	}
-	slog.Info("repair-parents complete", "rows_repaired", n, "dry_run", *dryRun)
-	return nil
-}
-
-// cmdBackfillPURL derives samples.purl_base for older rows that have a package
-// coordinate but no stored PURL identity — the backlog from before forager
-// derived it on write, plus rows whose runtime ecosystem the old registry-only
-// mapping could not translate (javascript/rust/java/…), which is what kept the
-// bad-PURL bloom near-empty. It rebuilds from the ecosystem + package columns via
-// the shared pkgparse builder and never overwrites an existing purl_base, so it is
-// safe to re-run.
-func cmdBackfillPURL(ctx context.Context) error {
-	f := flag.NewFlagSet("backfill-purl", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-
-	slog.Info("backfilling purl_base from ecosystem+package")
-	n, err := db.BackfillPURL(ctx)
-	if err != nil {
-		return err
-	}
-	slog.Info("backfill-purl complete", "rows_filled", n)
-	return nil
-}
-
-// cmdBackfillClaims projects identity claims out of stored envelopes that
-// already carry ident blocks (generation >= 8) — rows analyzed after v8
-// shipped but before the claims table existed, and the completeness sweeper
-// to run once a --pre-ident rescan wave has drained. Resumable (--start-id)
-// and idempotent; safe to re-run any time.
-// cmdBackfillVersion recovers samples.version from the stored location
-// filename. Run it before reconcile-corroborated: a package row with an
-// identity but no recorded release cannot be narrowed against an advisory's
-// affected list, so reconciling first reads "unrecorded version" as "version
-// the advisory does not name" and clears real evidence.
-func cmdBackfillVersion(ctx context.Context) error {
-	f := flag.NewFlagSet("backfill-version", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	dryRun := f.Bool("dry-run", false, "report what would be filled without writing")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	// No migration, for the same reason reconcile-corroborated skips it: this
-	// writes a column that has always existed, and taking the whole schema's
-	// DDL locks on a live cluster to change nothing is how the last
-	// maintenance command failed to run at all.
-	slog.Info("recovering samples.version from location filenames", "dry_run", *dryRun)
-	n, err := db.BackfillVersion(ctx, *dryRun)
-	if err != nil {
-		return err
-	}
-	verb := "filled"
-	if *dryRun {
-		verb = "would fill"
-	}
-	fmt.Printf("%s %d sample versions from their location filename\n", verb, n)
-	slog.Info("backfill-version complete", "rows_filled", n, "dry_run", *dryRun)
-	return nil
-}
-
-func cmdBackfillClaims(ctx context.Context) error {
-	f := flag.NewFlagSet("backfill-claims", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	startID := f.Int64("start-id", 0, "resume the walk after this samples.id")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-
-	slog.Info("backfilling claims from stored ident-bearing envelopes", "start_id", *startID)
-	rows, claims, err := db.BackfillClaims(ctx, *startID)
-	if err != nil {
-		return err
-	}
-	slog.Info("backfill-claims complete", "rows_walked", rows, "claims_upserted", claims)
-	return nil
-}
-
-// cmdCanonicalizePURLs rewrites every stored purl_base onto the current
-// canonical spelling — the follow-up whenever a normalization fold changes
-// (the AUR namespace move, PEP 503 PyPI names, extension-id case folds).
-// Batched by id cursor so it never locks more than ~20k rows at a time,
-// idempotent (canonicalization is a fixed point), and safe to re-run or
-// interrupt. Run with -dry-run first to see how many rows a fold touches;
-// rebuild the published bloom filters afterwards so the exported keys match.
-// cmdDropSightings clears the named sources out of the ledger so that a
-// re-walk rebuilds them.
-//
-// The old rows record only that somebody flagged something. A re-walk through
-// parallax records which releases, how strong a claim, which body of evidence,
-// and when the source itself published it — but it cannot correct the old rows
-// in place, because a version-less row and a versioned one are different keys
-// and both would survive. Dropping first is what makes the rebuild a
-// correction rather than an addition.
-//
-// Sequence: drop, then let forager's sightings sync run (it walks every list),
-// then the corroborated flag is set again as the rows land.
-//
-// Name only sources parallax re-walks completely. Anything whose rows arrive
-// one at a time — virustotal and triage lookups, cyclotron's blog sweeps —
-// would simply be lost.
-func cmdDropSightings(ctx context.Context) error {
-	f := flag.NewFlagSet("drop-sightings", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	list := f.String("sources", "", "comma-separated sources to drop (required)")
-	dryRun := f.Bool("dry-run", true, "report what would be dropped without deleting")
-	parseFlags(f, os.Args[2:])
-
-	var sources []string
-	for name := range strings.SplitSeq(*list, ",") {
-		if name = strings.TrimSpace(name); name != "" {
-			sources = append(sources, name)
-		}
-	}
-	if len(sources) == 0 {
-		return errors.New("drop-sightings: -sources is required")
-	}
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	// Deliberately does NOT migrate.
-	//
-	// This command counts and deletes rows by source; it reads no column the
-	// original sightings table lacked. Migrating first would take the whole
-	// schema's DDL locks on a live database to change nothing — and against a
-	// running hopper it does not merely waste time, it loses the lock race and
-	// the command never gets to do its job.
-	counts, err := db.DropSightings(ctx, sources, *dryRun)
-	if err != nil {
-		return err
-	}
-	// Printed, not just logged: the whole point of the dry run is for a person
-	// to read the counts before deleting anything, and hopper's logs go to a
-	// file. A destructive command that appears to do nothing is its own hazard.
-	var total int64
-	slices.Sort(sources)
-	for _, source := range sources {
-		n := counts[source]
-		total += n
-		if n == 0 {
-			fmt.Printf("%-16s %10s  nothing recorded under this name\n", source, "-")
-			continue
-		}
-		fmt.Printf("%-16s %10d\n", source, n)
-	}
-	fmt.Printf("%-16s %10d\n", "TOTAL", total)
-
-	if *dryRun {
-		fmt.Println("\ndry run: nothing deleted. Re-run with -dry-run=false to delete,")
-		fmt.Println("then rebuild with: forager sightings -db <dsn>")
-		slog.Info("drop-sightings dry run", "rows", total)
-		return nil
-	}
-	fmt.Println("\ndropped. Rebuild with: forager sightings -db <dsn>")
-	slog.Info("sightings dropped", "rows", total)
-	return nil
-}
-
-// cmdReconcileCorroborated makes samples.corroborated match the sightings ledger
-// exactly, in both directions: it marks samples something cites and clears
-// samples nothing cites any more.
-//
-// This is a REPAIR TOOL, not part of normal operation. Nothing schedules it and
-// nothing depends on it: the sightings_corroborate triggers settle the flag
-// inside the transaction that writes the ledger, in both directions, and the
-// ingest side covers the one case a trigger cannot see (a citation already on
-// file when the sample arrives). A correct database gets zero and zero from this.
-//
-// What it is for is history and restores — samples that arrived before either of
-// those mechanisms existed, and any database loaded from a dump taken without
-// them. Run it once after deploying them, and after a restore. If a scheduled run
-// ever reports a nonzero count, that is a bug in the triggers or the ingest fill,
-// not routine maintenance: find the writer that got past them.
-//
-// Run it AFTER a drop-and-rebuild, not between the two: the re-walk re-cites
-// most of what a drop orphaned, so reconciling first only does the work twice.
-// Safe to interrupt — each batch commits on its own and re-running finishes.
-// cmdDedupeLocations shares duplicate top-level bytes within filesystems.
-// --consolidate also retires copies on other filesystems, using classification
-// before age to select the survivor. Workflow paths and unresolved rulings stay.
-// ZFS snapshots may retain freed blocks until they expire.
-func cmdDedupeLocations(ctx context.Context) error {
-	f := flag.NewFlagSet("dedupe-locations", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	dataDir := f.String("data", "", "sample data root")
-	dryRun := f.Bool("dry-run", false, "report what would be collapsed without changing anything (does not verify contents)")
-	consolidate := f.Bool("consolidate", false, "also retire copies on other filesystems, retaining the oldest copy in the resolved label directory")
-	verify := f.Bool("verify", false, "rehash sample bytes instead of trusting catalogued SHA256 identities")
-	workers := f.Int("workers", 4, "maximum sample groups to process concurrently")
-	batch := f.Int("batch", 500, "samples to examine per database round trip")
-	limit := f.Int("limit", 0, "stop after examining this many samples (0 = no limit)")
-	after := f.String("after", "", "resume from this sha256 (exclusive)")
-	parseFlags(f, os.Args[2:])
-
-	if *dataDir == "" {
-		return errors.New("pass --data <directory> (the sample tree holding the copies)")
-	}
-	if resolved, err := filepath.EvalSymlinks(*dataDir); err == nil {
-		*dataDir = resolved
-	}
-	if *batch <= 0 {
-		return errors.New("--batch must be positive")
-	}
-	if *workers <= 0 {
-		return errors.New("--workers must be positive")
-	}
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	var examined, linked, removed, obsolete, unresolved, skipped int
-	var saved int64
-	cursor := *after
-	started := time.Now()
-	for {
-		if err := ctx.Err(); err != nil {
-			break
-		}
-		size := *batch
-		if *limit > 0 && *limit-examined < size {
-			size = *limit - examined
-		}
-		if size <= 0 {
-			break
-		}
-		shas, err := db.DuplicateLocationSHAs(ctx, cursor, size)
-		if err != nil {
-			return err
-		}
-		if len(shas) == 0 {
-			break
-		}
-		result, err := dedupeLocationBatch(ctx, shas, *workers, func(ctx context.Context, sha string) (hopper.DedupeResult, error) {
-			return db.DedupeLocationsWithOptions(ctx, *dataDir, sha, hopper.LocationDedupeOptions{
-				Consolidate: *consolidate, DryRun: *dryRun, Verify: *verify,
-			})
-		})
-		if err != nil {
-			return fmt.Errorf("dedupe batch after %q failed; resume from that cursor: %w", cursor, err)
-		}
-		examined += len(shas)
-		linked += result.Linked
-		removed += result.Removed
-		obsolete += result.Obsolete
-		unresolved += result.Unresolved
-		skipped += result.Skipped
-		saved += result.BytesSaved
-		// Advance only after the entire batch succeeds. A retry from the preceding
-		// cursor safely revisits any groups completed out of order before a failure.
-		cursor = shas[len(shas)-1]
-		rate := float64(examined) / time.Since(started).Seconds()
-
-		slog.Info("dedupe progress", "examined", examined, "linked", linked,
-			"removed", removed, "obsolete", obsolete, "unresolved", unresolved, "skipped", skipped, "saved", humanBytes(saved),
-			"workers", *workers, "verify", *verify, "samples_per_second", rate, "cursor", cursor)
-
-		fmt.Printf("dedupe: examined=%d linked=%d retired=%d obsolete=%d unresolved=%d skipped=%d saved=%s rate=%.1f/s cursor=%s\n",
-			examined, linked, removed-obsolete, obsolete, unresolved, skipped, humanBytes(saved), rate, cursor)
-	}
-
-	verb, retired := "collapsed", "retired"
-	if *dryRun {
-		verb, retired = "would collapse", "would be retired"
-	}
-	fmt.Printf("examined %d samples with multiple locations; %s %d copies (%s); skipped %d\n",
-		examined, verb, linked, humanBytes(saved), skipped)
-	fmt.Printf("%d cross-filesystem copies %s; %d obsolete location rows %s; %d unresolved samples left unconsolidated\n",
-		removed-obsolete, retired, obsolete, retired, unresolved)
-	if examined > 0 {
-		fmt.Printf("resume with --after %s\n", cursor)
-	}
-	return nil
-}
-
-// dedupeLocationBatch bounds concurrent disk I/O and joins every worker before
-// returning. Callers must advance their resume cursor only on complete success.
-func dedupeLocationBatch(
-	ctx context.Context, shas []string, workers int,
-	dedupe func(context.Context, string) (hopper.DedupeResult, error),
-) (hopper.DedupeResult, error) {
-	if workers <= 0 {
-		return hopper.DedupeResult{}, errors.New("dedupe workers must be positive")
-	}
-	results := make([]hopper.DedupeResult, len(shas))
-	group, workerCtx := errgroup.WithContext(ctx)
-	group.SetLimit(workers)
-	for i, sha := range shas {
-		group.Go(func() error {
-			if err := workerCtx.Err(); err != nil {
-				return err
-			}
-			result, err := dedupe(workerCtx, sha)
-			results[i] = result
-			return err
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return hopper.DedupeResult{}, err
-	}
-	var total hopper.DedupeResult
-	for _, r := range results {
-		total.Linked += r.Linked
-		total.Removed += r.Removed
-		total.Obsolete += r.Obsolete
-		total.Unresolved += r.Unresolved
-		total.Skipped += r.Skipped
-		total.BytesSaved += r.BytesSaved
-	}
-	return total, nil
-}
-
-// humanBytes formats a byte count in the powers-of-1024 units df -h prints, so
-// a reported saving can be compared against the pool directly.
-func humanBytes(n int64) string {
-	if n < 1024 {
-		return fmt.Sprintf("%d B", n)
-	}
-	div, exp := int64(1024), 0
-	for v := n / 1024; v >= 1024; v /= 1024 {
-		div *= 1024
-		exp++
-	}
-	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
-}
-
 // cmdReopenAcquisitions is the deliberate counterpart to the terminal claim.
 //
 // A target that has been claimed for recovery is never retried by the system:
@@ -4402,219 +3377,19 @@ func cmdReopenAcquisitions(ctx context.Context) error {
 	return nil
 }
 
-func cmdReconcileCorroborated(ctx context.Context) error {
-	f := flag.NewFlagSet("reconcile-corroborated", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	// No migration: this reads and writes columns that have always existed,
-	// and taking the whole schema's DDL locks on a live cluster to change
-	// nothing is how the last maintenance command failed to run at all.
-	//
-	// Mark first, then clear. The two are independent — one walks the ledger,
-	// the other walks the flagged samples — but in this order a subject that is
-	// both newly cited and newly orphaned settles on the ledger's answer.
-	slog.Info("marking samples the ledger cites (pass 1 of 2)")
-	marked, err := db.RemarkCorroborated(ctx)
-	if err != nil {
-		return err
-	}
-	slog.Info("clearing samples nothing cites (pass 2 of 2)", "marked", marked)
-	cleared, err := db.ReconcileCorroborated(ctx)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("marked %d samples a sighting cites, cleared %d cited by nothing or only at another version\n",
-		marked, cleared)
-	slog.Info("corroboration reconciled", "marked", marked, "cleared", cleared)
-	return nil
-}
-
-func cmdCanonicalizePURLs(ctx context.Context) error {
-	f := flag.NewFlagSet("canonicalize-purls", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	dryRun := f.Bool("dry-run", false, "report what would be rewritten without writing")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	// No migration, for the same reason reconcile-corroborated skips it: this
-	// rewrites purl_base and sightings.subject, columns that have always
-	// existed, so the whole schema's DDL is taken to change nothing.
-	//
-	// It is not merely wasteful. Index migrations run with lock_timeout = 0 and
-	// so wait forever, and invalidPGIndex reads indisvalid = false as "left
-	// broken by a crash" when it is equally the state of an index another
-	// hopper is building right now. On 2026-08-24 that combination parked this
-	// command for 22 minutes trying to DROP idx_samples_sighted_purl out from
-	// under the production hopper that was 24 minutes into building it.
-	slog.Info("canonicalizing stored purl_base spellings", "dry_run", *dryRun)
-	n, err := db.CanonicalizePURLBases(ctx, *dryRun)
-	if err != nil {
-		return err
-	}
-	// The sightings ledger keys corroboration by the same version-less
-	// canonical purl_base; drifted subject spellings would silently miss the
-	// exact-match joins, so re-key it in the same pass.
-	s, err := db.CanonicalizeSightingSubjects(ctx, *dryRun)
-	if err != nil {
-		return err
-	}
-	// Rewriting a subject does not touch samples.corroborated — AddSightings
-	// sets that as it writes, and nothing has written since. A citation that
-	// only now names a real sample would stay uncorroborated without this, which
-	// is precisely how digest-wearing-a-purl rows left 767 confirmed-malicious
-	// samples looking uncited to the acquit queue.
-	var marked int64
-	if !*dryRun && s > 0 {
-		if marked, err = db.RemarkCorroborated(ctx); err != nil {
-			return err
-		}
-	}
-	slog.Info("canonicalize-purls complete",
-		"rows_rewritten", n, "sightings_rewritten", s, "samples_marked_corroborated", marked, "dry_run", *dryRun)
-	return nil
-}
-
-// cmdPrune drops sample_locations rows whose files are gone from disk (ENOENT)
-// and marks any top-level sample left with no surviving location skip='missing'.
-// It stats the tree directly, so it MUST run on a host that holds the full sample
-// corpus — on a partial mirror it would mark present-in-corpus files missing. The
-// serving loop (`hopper load`) deliberately never prunes; this is the explicit,
-// operator-run maintenance step instead. A 40%-of-rows safety cap aborts the
-// unmount/wrong-root case; --force lifts it after you've confirmed the mount. A
-// re-observed file auto-reverts skip to ” on the next walk, so a mistaken prune
-// self-heals.
-func cmdPrune(ctx context.Context) error {
-	f := flag.NewFlagSet("prune", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	dataDir := f.String("data", "", "fully mounted sample data root")
-	force := f.Bool("force", false, "bypass the 40%-of-rows safety cap (use only after confirming the data root is fully mounted)")
-	parseFlags(f, os.Args[2:])
-
-	if *dataDir == "" {
-		return errors.New("pass --data <directory> (the fully-mounted sample tree)")
-	}
-	// Resolve symlinks + absolute so paths match the roots stored in the DB.
-	if resolved, err := filepath.EvalSymlinks(*dataDir); err == nil {
-		*dataDir = resolved
-	}
-	if abs, err := filepath.Abs(*dataDir); err == nil {
-		*dataDir = abs
-	}
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-
-	maxFraction := 0.40
-	if *force {
-		maxFraction = 1.0
-	}
-	removed, err := db.PruneMissingLocations(ctx, *dataDir, maxFraction)
-	switch {
-	case err == nil:
-		slog.Info("pruned missing locations", "removed", removed, "data_dir", *dataDir)
-		return nil
-	case errors.As(err, new(*hopper.PruneSafetyExceeded)):
-		return fmt.Errorf("prune safety cap tripped — refusing to delete; pass --force after confirming the data root is fully mounted: %w", err)
-	default:
-		return fmt.Errorf("prune missing locations: %w", err)
-	}
-}
-
-// cmdRepairMissing looks for on-disk bytes backing skip='missing' samples
-// without re-walking the data root: it stats samples.path plus every path
-// hopper already has on file in sample_locations for that sha256. When
-// found, the sample's authoritative path is repointed there (preferring
-// whichever candidate sits under the pool directory matching the sample's
-// label, e.g. bad/) and skip is cleared. --dry-run by default (pass --apply
-// to write) since this flips label-bearing skip flags, not just location
-// bookkeeping like prune.
-func cmdRepairMissing(ctx context.Context) error {
-	f := flag.NewFlagSet("repair-missing", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	dataDir := f.String("data", "", "fully mounted sample data root")
-	apply := f.Bool("apply", false, "write the fixes (default: report only)")
-	parseFlags(f, os.Args[2:])
-
-	if *dataDir == "" {
-		return errors.New("pass --data <directory> (the fully-mounted sample tree)")
-	}
-	if resolved, err := filepath.EvalSymlinks(*dataDir); err == nil {
-		*dataDir = resolved
-	}
-	if abs, err := filepath.Abs(*dataDir); err == nil {
-		*dataDir = abs
-	}
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-
-	stats, err := db.RepairMissingLocations(ctx, *dataDir, *apply)
-	if err != nil {
-		return fmt.Errorf("repair missing locations: %w", err)
-	}
-	if *apply {
-		slog.Info("repair-missing complete", "checked", stats.Checked,
-			"fixed", stats.Fixed, "still_missing", stats.StillMissing)
-	} else {
-		slog.Info("repair-missing dry-run (pass --apply to write)", "checked", stats.Checked,
-			"would_fix", stats.Fixed, "still_missing", stats.StillMissing)
-	}
-	return nil
-}
-
-// cmdRescan queues files for re-analysis. With --go-modules it queues, in the
-// verdict store's queue, up to --limit Go-named files still typed "zip" whose
-// last scan predates scan's go_module type, as an operator's rescan
-// (store.QueueRequested): see rescanGoModules.
-//
-// Every other mode writes the legacy tables' repair tier (rescan_priority=1),
-// drained behind new ingestion so it never starves fresh work. Workers claim
-// from the verdict store's queue when serve runs with --store (the default),
-// so those modes are inert there, and they go with the legacy tables on
-// 2027-01-01 (PLAN_TODO.md, "Legacy tables"). With
-// --missing-members it flags every truncated archive that has no member rows —
-// the historical data-loss backlog from the old async explosion. With
-// --missing-litmus it flags every top-level sample that has a cleave verdict but
-// no litmus (ml) envelope; those rows match no claim tier's predicate, so this
-// is the only thing that makes them reachable again. With
-// --pre-ident it flags every active top-level sample whose stored envelope
-// predates the per-file identity block (claims backfill; --types narrows the
-// sweep for a tiered rollout, --dry-run counts without flagging). Otherwise it
-// flags the SHA-256s given as arguments. With --type it queues labeled files of
-// one type scanned before --before as operator rescans in the verdict store
-// (store.QueueStaleType). For an interactive, ahead-of-new rescan
-// of a single file, use prism's per-file rescan button (RequestRescan).
+// cmdRescan queues files in the verdict store's queue for re-analysis, as
+// an operator's rescan (store.QueueRequested) unless noted. The SHA-256s given
+// as arguments are queued one by one, each subject to rescanRequestCooldown.
+// With --go-modules it queues up to --limit Go-named files still typed "zip"
+// whose last scan predates scan's go_module type (rescanGoModules). With
+// --good-with-hostile it queues good archives holding a hostile file, last
+// scanned before --before (store.QueueGoodWithHostile). With --type it queues labeled files of one type
+// scanned before --before (store.QueueStaleType). For an interactive,
+// ahead-of-new rescan of a single file, use prism's per-file rescan button
+// (POST /v1/work/rescan).
 func cmdRescan(ctx context.Context) error {
 	f := flag.NewFlagSet("rescan", flag.ExitOnError)
 	dsn := f.String("db", "", "database connection string")
-	missingMembers := f.Bool("missing-members", false, "flag every truncated archive that has no member rows")
-	missingLitmus := f.Bool("missing-litmus", false, "flag every top-level sample with a cleave verdict but no litmus (ml) envelope")
-	preIdent := f.Bool("pre-ident", false, "flag active top-level samples analyzed before the identity-block envelope (claims backfill)")
-	types := f.String("types", "", "with --pre-ident: comma-separated file_type filter, e.g. pe,macho,elf (empty = every type)")
 	goModules := f.Bool("go-modules", false,
 		"queue Go-named files still typed zip, scanned before go_module was recognized, as operator rescans in the verdict store")
 	goodWithHostile := f.Bool("good-with-hostile", false,
@@ -4627,8 +3402,8 @@ func cmdRescan(ctx context.Context) error {
 		"queue labeled top-level files of this file_type last scanned before --before (required), "+
 			"as operator rescans in the verdict store, so training reads their current traits")
 	label := f.String("label", "", "with --go-modules or --type: only files with this label, e.g. bad (default: any)")
-	storeSchema := f.String("store", "verdict", "with --go-modules, --type or --good-with-hostile: schema holding the verdict tables")
-	dryRun := f.Bool("dry-run", false, "with --pre-ident, --go-modules, --type or --good-with-hostile: count matching rows without queueing them")
+	storeSchema := f.String("store", "verdict", "schema holding the verdict tables")
+	dryRun := f.Bool("dry-run", false, "with --go-modules, --type or --good-with-hostile: count matching rows without queueing them")
 	parseFlags(f, os.Args[2:])
 
 	if *goodWithHostile {
@@ -4680,66 +3455,34 @@ func cmdRescan(ctx context.Context) error {
 		return rescanGoModules(ctx, st, *before, *label, *limit, *dryRun)
 	}
 
-	db, err := openDB(ctx, *dsn)
+	// Single files, by digest: queued as the API's rescan request queues them.
+	if f.NArg() == 0 {
+		return errors.New("rescan: pass --go-modules, --type, --good-with-hostile, or one or more SHA-256 arguments")
+	}
+	sums := make([][]byte, f.NArg())
+	for i, arg := range f.Args() {
+		sum, err := hex.DecodeString(arg)
+		if err != nil || len(sum) != sha256.Size {
+			return fmt.Errorf("rescan: %q is not a SHA-256", arg)
+		}
+		sums[i] = sum
+	}
+	st, pool, err := openExistingStore(ctx, databaseDSN(*dsn), *storeSchema)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		return err
-	}
-
-	if *missingMembers {
-		n, err := db.QueueMissingMembersForRepair(ctx)
+	defer pool.Close()
+	queued := 0
+	for _, sum := range sums {
+		ok, err := st.Rescan(ctx, sum, time.Now().Add(-rescanRequestCooldown))
 		if err != nil {
 			return err
 		}
-		slog.Info("queued memberless archives for repair", "count", n)
-		return nil
-	}
-
-	if *missingLitmus {
-		n, err := db.QueueMissingLitmusForRepair(ctx)
-		if err != nil {
-			return err
+		if ok {
+			queued++
 		}
-		slog.Info("queued litmus-less samples for repair", "count", n)
-		return nil
 	}
-
-	if *preIdent {
-		var fileTypes []string
-		for t := range strings.SplitSeq(*types, ",") {
-			if t = strings.TrimSpace(t); t != "" {
-				fileTypes = append(fileTypes, t)
-			}
-		}
-		n, err := db.QueuePreIdentForRepair(ctx, fileTypes, *dryRun)
-		if err != nil {
-			return err
-		}
-		slog.Info("pre-ident rescan", "matched", n, "types", *types, "dry_run", *dryRun)
-		return nil
-	}
-
-	shas := f.Args()
-	if len(shas) == 0 {
-		return errors.New("rescan: pass --missing-members, --missing-litmus, --pre-ident, " +
-			"--go-modules, --type, --good-with-hostile, or one or more SHA-256 arguments")
-	}
-	norm := make([]string, len(shas))
-	for i, s := range shas {
-		s = strings.ToLower(s)
-		if !validSHA256(s) {
-			return fmt.Errorf("rescan: %q is not a SHA-256", shas[i])
-		}
-		norm[i] = s
-	}
-	n, err := db.QueueRescan(ctx, norm)
-	if err != nil {
-		return err
-	}
-	slog.Info("queued samples for repair-tier rescan", "requested", len(norm), "queued", n)
+	slog.Log(ctx, levelNotice, "queued operator rescans", "requested", len(sums), "queued", queued)
 	return nil
 }
 
@@ -4756,10 +3499,11 @@ func rescanGoModules(ctx context.Context, st *store.Store, before, label string,
 		return err
 	}
 	if dryRun {
-		slog.Info("go-module rescan dry-run", "matched", n, "label", label, "before", cutoff.Format(time.RFC3339))
+		slog.Log(ctx, levelNotice, "go-module rescan dry-run", "matched", n, "label", label, "before", cutoff.Format(time.RFC3339))
 		return nil
 	}
-	slog.Info("queued go-module candidates as operator rescans", "queued", n, "limit", limit, "label", label, "before", cutoff.Format(time.RFC3339))
+	slog.Log(ctx, levelNotice, "queued go-module candidates as operator rescans",
+		"queued", n, "limit", limit, "label", label, "before", cutoff.Format(time.RFC3339))
 	return nil
 }
 
@@ -4801,167 +3545,6 @@ func rescanCutoff(before string, limit int, dryRun bool) (time.Time, error) {
 	return cutoff, nil
 }
 
-func logBackfillPending(p hopper.BackfillPending) {
-	slog.Info("backfill pending rows",
-		"total", p.TotalRows(),
-		"cleave_columns", p.CleaveColumns,
-		"file_type_empties", p.FileTypeEmpties,
-		"archive_member_litmus_candidates", p.ArchiveMemberLitmus,
-		"archive_member_analyzed_at", p.ArchiveMemberAnalyzed,
-		"stale_good_markers", p.StaleGoodMarkers,
-		"stale_bad_markers", p.StaleBadMarkers)
-}
-
-// cmdPurgeUnsupported deletes samples that were analyzed but cleave could
-// not classify — i.e. the file_type column came back empty. Dry-run by
-// default: pass --apply to actually delete. Uses the idx_samples_file_type
-// index so it's cheap even on multi-million-row tables.
-func cmdPurgeUnsupported(ctx context.Context) error {
-	f := flag.NewFlagSet("purge-unsupported", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	apply := f.Bool("apply", false, "actually delete rows (default is dry-run)")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	if !*apply {
-		n, err := db.PurgeUnsupported(ctx, true)
-		if err != nil {
-			return err
-		}
-		writeStdoutf("would delete %d unsupported row(s) (cleave_result set, file_type empty)\n", n)
-		writeStdoutLine("re-run with --apply to actually delete")
-		return nil
-	}
-
-	slog.Info("purging unsupported rows")
-	n, err := db.PurgeUnsupported(ctx, false)
-	if err != nil {
-		return err
-	}
-	slog.Info("purge complete", "deleted", n)
-	return nil
-}
-
-// cmdNormalizeEcosystems re-applies pkgparse.NormalizeEcosystem to every
-// distinct ecosystem value already stored, rewriting legacy/junk labels to
-// their canonical runtime or clearing them when no runtime is known. It
-// repairs rows written before the normalizer existed (feed names like
-// "objectivesee", file-type tags like "c_linux") that the sticky upsert
-// would otherwise preserve forever. Dry-run by default; pass --apply to write.
-func cmdNormalizeEcosystems(ctx context.Context) error {
-	f := flag.NewFlagSet("normalize-ecosystems", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	apply := f.Bool("apply", false, "actually rewrite rows (default is dry-run)")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	values, err := db.DistinctEcosystems(ctx)
-	if err != nil {
-		return err
-	}
-
-	// Build the old→new remap, skipping values that already normalize to
-	// themselves. The whole set is applied in one pass per table below.
-	mapping := make(map[string]string, len(values))
-	var cleared int
-	for _, v := range values {
-		n := pkgparse.NormalizeEcosystem(v)
-		if n == v {
-			continue
-		}
-		mapping[v] = n
-		if n == "" {
-			cleared++
-			writeStdoutf("would clear %q (no known runtime)\n", v)
-		} else {
-			writeStdoutf("would rewrite %q -> %q\n", v, n)
-		}
-	}
-
-	if !*apply {
-		writeStdoutf("%d distinct value(s) would change (%d cleared); re-run with --apply to write\n", len(mapping), cleared)
-		return nil
-	}
-	rows, err := db.UpdateEcosystems(ctx, mapping)
-	if err != nil {
-		return err
-	}
-	slog.Info("ecosystem normalization complete", "distinct_changed", len(mapping), "cleared", cleared, "rows_updated", rows)
-	return nil
-}
-
-// cmdBackfillEcosystems fills in samples.ecosystem for rows that have none,
-// reading the answer from the sample's own analyzed file type
-// (pkgparse.NormalizeEcosystem over samples.file_type).
-//
-// It repairs the population normalize-ecosystems structurally cannot: a
-// hash-corpus sample (MalwareBazaar, tria.ge, MalShare, vx-underground) has no
-// registry to name, so before pkgparse's table learned the file-type
-// vocabulary its ecosystem was written empty — and a value→value remap has no
-// value to work from. Analysis has since typed the bytes, which is the missing
-// answer: a PE is "windows", a Mach-O "macos", a maldoc "document".
-//
-// A row that already carries an ecosystem is never touched — this fills the
-// empty column, it does not overrule a registry — and a file type that names
-// no single platform (zip, html, text) is left empty rather than guessed.
-// Dry-run by default; pass --apply to write. Idempotent and safe to re-run.
-func cmdBackfillEcosystems(ctx context.Context) error {
-	f := flag.NewFlagSet("backfill-ecosystems", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	apply := f.Bool("apply", false, "actually write rows (default is dry-run)")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	counts, err := db.FileTypesMissingEcosystem(ctx)
-	if err != nil {
-		return err
-	}
-
-	// Build file_type → ecosystem, dropping the types that name no platform.
-	// They are reported as skipped: a big count against an unmapped type is
-	// the signal that pkgparse's file-type block is missing an entry.
-	mapping := make(map[string]string, len(counts))
-	var fillable, skipped int
-	for _, ft := range slices.Sorted(maps.Keys(counts)) {
-		eco := pkgparse.NormalizeEcosystem(ft)
-		if eco == "" {
-			skipped += counts[ft]
-			writeStdoutf("skip %-10s %8d row(s) — no ecosystem for this file type\n", ft, counts[ft])
-			continue
-		}
-		mapping[ft] = eco
-		fillable += counts[ft]
-		writeStdoutf("fill %-10s %8d row(s) -> %s\n", ft, counts[ft], eco)
-	}
-
-	if !*apply {
-		writeStdoutf("%d sample(s) across %d file type(s) would be filled, %d left empty; "+
-			"re-run with --apply to write\n", fillable, len(mapping), skipped)
-		return nil
-	}
-	rows, err := db.SetEcosystemFromFileType(ctx, mapping)
-	if err != nil {
-		return err
-	}
-	slog.Info("ecosystem backfill complete", "file_types", len(mapping), "rows_updated", rows, "left_empty", skipped)
-	return nil
-}
-
 // cmdCascadeBackfill passes the good and bad labels archives already carry to
 // the files inside them, for archives labeled before their contents were (see
 // store.Cascade). Dry-run by default; re-run with --apply to write. Idempotent.
@@ -4999,278 +3582,6 @@ func cmdCascadeBackfill(ctx context.Context) error {
 			got.Total(), archives, got.Good, got.Bad, got.Unknown)
 		writeStdoutf("a file in several archives is counted under each; re-run with --apply to write\n")
 	}
-	return nil
-}
-
-// cmdCleanup walks each cleanup stage, reports how many rows match, and
-// (with --apply) prompts per stage before deleting. Without --apply the
-// command is read-only — always safe to run for a quick status report.
-func cmdCleanup(ctx context.Context) error {
-	f := flag.NewFlagSet("cleanup", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	apply := f.Bool("apply", false, "actually delete rows (default is count-only)")
-	yes := f.Bool("yes", false, "skip per-stage confirmation prompts")
-	only := f.String("stage", "", "only operate on the named stage")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	stages := hopper.CleanupStages
-	if *only != "" {
-		s, ok := hopper.CleanupStageByName(*only)
-		if !ok {
-			names := make([]string, len(hopper.CleanupStages))
-			for i := range hopper.CleanupStages {
-				names[i] = hopper.CleanupStages[i].Name
-			}
-			return fmt.Errorf("unknown stage %q; valid: %s", *only, strings.Join(names, ", "))
-		}
-		stages = []hopper.CleanupStage{s}
-	}
-
-	reader := bufio.NewReader(os.Stdin)
-	var totalDeleted int64
-	for _, s := range stages {
-		n, err := db.CountCleanup(ctx, s)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			writeStdoutf("%-11s  0 rows\n", s.Name)
-			continue
-		}
-		writeStdoutf("%-11s  %d rows — %s\n", s.Name, n, s.Description)
-
-		if !*apply {
-			continue
-		}
-
-		if !*yes {
-			writeStdoutf("  delete %d rows? [y/N] ", n)
-			ans, err := reader.ReadString('\n')
-			if err != nil && !errors.Is(err, io.EOF) {
-				return fmt.Errorf("read confirmation: %w", err)
-			}
-			switch strings.TrimSpace(strings.ToLower(ans)) {
-			case "y", "yes":
-			default:
-				writeStdoutLine("  skipped")
-				continue
-			}
-		}
-
-		deleted, err := db.ApplyCleanup(ctx, s)
-		if err != nil {
-			return err
-		}
-		writeStdoutf("  deleted %d rows\n", deleted)
-		totalDeleted += deleted
-	}
-
-	if *apply {
-		writeStdoutf("\nTotal deleted: %d rows\n", totalDeleted)
-		return nil
-	}
-	writeStdoutLine("")
-	writeStdoutLine("Dry run. To delete:")
-	writeStdoutLine("  hopper cleanup --apply                    # prompt per stage")
-	writeStdoutLine("  hopper cleanup --apply --yes              # no prompts")
-	writeStdoutLine("  hopper cleanup --apply --stage=missing    # one stage only")
-	return nil
-}
-
-type sampleListFunc func(context.Context, *hopper.DB, int, int) ([]*hopper.Sample, error)
-
-// reviewOpts bundles the flags shared by the review subcommands so their
-// setup can return a single value instead of a 5-tuple.
-type reviewOpts struct {
-	fs    *flag.FlagSet
-	dsn   *string
-	score *int
-	limit *int
-	flush *bool
-}
-
-func reviewFlags(name string) reviewOpts {
-	fs := flag.NewFlagSet(name, flag.ExitOnError)
-	score := fs.Int("threshold", 85, "score threshold")
-	fs.IntVar(score, "score", 85, "score threshold (deprecated: use --threshold)")
-	return reviewOpts{
-		fs:    fs,
-		dsn:   fs.String("db", "", "database connection string"),
-		score: score,
-		limit: fs.Int("limit", 100, "maximum rows to print"),
-		flush: fs.Bool("flush", false, "delete matching review markers and restore the underlying label"),
-	}
-}
-
-func runReviewCommand(ctx context.Context, args []string, name string, list sampleListFunc) error {
-	o := reviewFlags(name)
-	parseFlags(o.fs, args)
-
-	db, err := openDB(ctx, *o.dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	samples, err := list(ctx, db, *o.score, *o.limit)
-	if err != nil {
-		return err
-	}
-	if *o.flush {
-		return flushReviewSamples(ctx, db, name, samples)
-	}
-	for _, s := range samples {
-		age := sampleAgeDays(s.Mtime)
-		if name == "benign-review" || name == "bad-review" {
-			age = sampleAgeDays(s.MarkerMtime)
-		}
-		writeStdoutf("%4d  %-64s  %-5d  %-4s  %-6s  %-8s  %s\n",
-			s.ID, s.SHA256, s.Score, age, s.Label, s.LabelSource, s.Path)
-	}
-	return nil
-}
-
-func flushReviewSamples(ctx context.Context, db *hopper.DB, name string, samples []*hopper.Sample) error {
-	if name != "benign-review" && name != "bad-review" {
-		return fmt.Errorf("%s does not support --flush", name)
-	}
-
-	targetLabel := "bad"
-	targetSource := "flush"
-	if name == "bad-review" {
-		targetLabel = "good"
-	}
-
-	for _, s := range samples {
-		markerPath := reviewMarkerPath(name, s.Path)
-		if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove marker for %s: %w", s.Path, err)
-		}
-		if err := db.Reclassify(ctx, s.SHA256, targetLabel, targetSource); err != nil {
-			return err
-		}
-		if err := db.SetSkip(ctx, s.SHA256, ""); err != nil {
-			return err
-		}
-		writeStdoutf("flushed  %-64s  %s\n", s.SHA256, s.Path)
-	}
-	return nil
-}
-
-func reviewMarkerPath(name, samplePath string) string {
-	suffix := markerBenign
-	if name == "bad-review" {
-		suffix = markerBad
-	}
-	dir := filepath.Dir(samplePath)
-	base := filepath.Base(samplePath)
-	return filepath.Join(dir, markerPrefix+base+suffix)
-}
-
-func sampleAgeDays(ts *time.Time) string {
-	if ts == nil {
-		return ""
-	}
-	days := max(int(time.Since(*ts).Hours()/24), 0)
-	return strconv.Itoa(days)
-}
-
-func cmdTriage(ctx context.Context) error {
-	f := flag.NewFlagSet("triage", flag.ExitOnError)
-	dsn := f.String("db", "", "database connection string")
-	count := f.Int("count", 40, "maximum rows per dataset")
-	baseURL := f.String("url", "http://127.0.0.1:8081", "hopper API base URL")
-	out := f.String("out", "/var/tmp/hopper-triage", "output root directory")
-	ecosystem := f.String("ecosystem", "", "filter by ecosystem (e.g. wolfi, archlinux)")
-	fileType := f.String("file-type", "", "filter by file type (e.g. apk, pkg.tar.zst)")
-	parseFlags(f, os.Args[2:])
-
-	db, err := openDB(ctx, *dsn)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	filter := hopper.TriageFilter{Ecosystem: *ecosystem, FileType: *fileType}
-
-	type dataset struct {
-		fetch func(context.Context, int) ([]*hopper.Sample, error)
-		name  string
-	}
-	datasets := []dataset{
-		{name: "bad", fetch: func(ctx context.Context, n int) ([]*hopper.Sample, error) {
-			return db.TriageBad(ctx, n, time.Now().Add(-hopper.BadFreshness), filter)
-		}},
-		{name: "good", fetch: func(ctx context.Context, n int) ([]*hopper.Sample, error) { return db.TriageGood(ctx, n, filter) }},
-		{name: "new", fetch: func(ctx context.Context, n int) ([]*hopper.Sample, error) { return db.TriageNew(ctx, n, filter) }},
-		{name: "review", fetch: func(ctx context.Context, n int) ([]*hopper.Sample, error) { return db.TriageReview(ctx, n, filter) }},
-	}
-
-	if err := os.RemoveAll(*out); err != nil {
-		return fmt.Errorf("clear output dir: %w", err)
-	}
-
-	// Reuse connections across the serial run for throughput, and bound each
-	// attempt with its own context deadline rather than a single client Timeout:
-	// a blanket timeout would also abort a legitimately large download, while a
-	// per-attempt deadline lets a slow sample finish yet still caps a true hang.
-	client := &http.Client{
-		Transport: &http.Transport{
-			MaxIdleConns:        16,
-			MaxIdleConnsPerHost: 16,
-			IdleConnTimeout:     90 * time.Second,
-		},
-	}
-	var totalOK, totalFail int
-
-	for _, ds := range datasets {
-		samples, err := ds.fetch(ctx, *count)
-		if err != nil {
-			return fmt.Errorf("%s: %w", ds.name, err)
-		}
-		writeStdoutf("%s: fetching %d samples...\n", ds.name, len(samples))
-
-		for _, s := range samples {
-			bucket := s.Ecosystem
-			if bucket == "" {
-				bucket = s.Feed
-			}
-			if bucket == "" {
-				bucket = s.Source
-			}
-			if bucket == "" {
-				bucket = "unknown"
-			}
-			name := s.Filename
-			if name == "" {
-				name = s.SHA256
-			}
-
-			destDir := filepath.Join(*out, ds.name, bucket)
-			if err := os.MkdirAll(destDir, 0o750); err != nil {
-				return fmt.Errorf("mkdir %s: %w", destDir, err)
-			}
-			dest := filepath.Join(destDir, name)
-
-			apiURL := strings.TrimRight(*baseURL, "/") + "/v1/files/" + s.SHA256
-			detail, ok := fetchSample(ctx, client, apiURL, dest)
-			if !ok {
-				writeStdoutf("  err %-64s  %s\n", s.SHA256, detail)
-				totalFail++
-				continue
-			}
-			writeStdoutf("  ok  %-64s  %s/%s/%s\n", s.SHA256, ds.name, bucket, name)
-			totalOK++
-		}
-	}
-
-	writeStdoutf("\nSummary: %d ok, %d failed\n", totalOK, totalFail)
 	return nil
 }
 
@@ -5397,41 +3708,6 @@ func retryAfterSeconds(h string) (time.Duration, bool) {
 	return 0, false
 }
 
-func cmdFalsePositives(ctx context.Context) error {
-	return runReviewCommand(ctx, os.Args[2:], "false-positives",
-		func(ctx context.Context, db *hopper.DB, _, limit int) ([]*hopper.Sample, error) {
-			return db.FalsePositives(ctx, limit)
-		})
-}
-
-func cmdFalseNegatives(ctx context.Context) error {
-	return runReviewCommand(ctx, os.Args[2:], "false-negatives",
-		func(ctx context.Context, db *hopper.DB, _, limit int) ([]*hopper.Sample, error) {
-			return db.FalseNegatives(ctx, limit)
-		})
-}
-
-func cmdBenignReview(ctx context.Context) error {
-	return runReviewCommand(ctx, os.Args[2:], "benign-review",
-		func(ctx context.Context, db *hopper.DB, score, limit int) ([]*hopper.Sample, error) {
-			return db.BenignReview(ctx, score, limit)
-		})
-}
-
-func cmdBadReview(ctx context.Context) error {
-	return runReviewCommand(ctx, os.Args[2:], "bad-review",
-		func(ctx context.Context, db *hopper.DB, score, limit int) ([]*hopper.Sample, error) {
-			return db.BadReview(ctx, score, limit)
-		})
-}
-
-func cmdConflictReview(ctx context.Context) error {
-	return runReviewCommand(ctx, os.Args[2:], "conflict-review",
-		func(ctx context.Context, db *hopper.DB, score, limit int) ([]*hopper.Sample, error) {
-			return db.ConflictReview(ctx, score, limit)
-		})
-}
-
 func isTTY() bool {
 	fileInfo, err := os.Stdout.Stat()
 	if err != nil {
@@ -5457,11 +3733,7 @@ const poolWaitWarnRatio = 0.1
 // here for as long as it existed — found instead, on 2026-09-15, by reading
 // db_pool_wait_duration_seconds_total out of /_/metrik. The routine snapshot
 // stays at INFO for -v; the condition an operator must act on escalates.
-func logPoolStatsLoop(ctx context.Context, db *hopper.DB) {
-	pool := db.Pool()
-	if pool == nil {
-		return
-	}
+func logPoolStatsLoop(ctx context.Context, pool *pgxpool.Pool) {
 	const interval = 30 * time.Second
 	t := time.NewTicker(interval)
 	defer t.Stop()
@@ -5498,7 +3770,7 @@ func logPoolStatsLoop(ctx context.Context, db *hopper.DB) {
 		if waitDelta > budget {
 			slog.WarnContext(ctx, "pg pool saturated: callers are blocking on connections",
 				append(attrs, "wait_budget", budget.Round(time.Millisecond),
-					"remedy", "raise pool_max_conns in the DSN, or poolSize for this app")...)
+					"remedy", "raise --store-max-conns")...)
 			continue
 		}
 		slog.InfoContext(ctx, "pg pool stats", attrs...)

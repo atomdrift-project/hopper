@@ -14,19 +14,14 @@ import (
 // to NumCPU. On smaug that is 128, and this second pool (application_name
 // hopper-load-store) opened 42 sessions and held them next to hopper-load and
 // forager until hopper-db (max_connections 100) refused new ones, 2026-11-17.
-// Four is the same budget poolSize gives every non-serving consumer. Each
-// store call holds one connection for its transaction, so extra writers wait
-// on the pool instead of owning a server slot.
-//
-// The cap is not taken from pool_max_conns. Load and serve-replica open the
-// store on the same DSN as the serving pool, and that parameter is how the
-// serving pool is widened. Honoring it here would hand the store the serving
-// size again.
+// Each store call holds one connection for its transaction, so extra writers
+// wait on the pool instead of owning a server slot. load widens it with
+// --store-max-conns; pool_max_conns in the DSN is not read.
 const defaultStoreMaxConns int32 = 4
 
 // openStore opens the verdict tables in schema, on the database dsn names,
 // creating them when the schema has none: a fresh install starts empty, and
-// a migrated one (`hopper migrate`) already has them. Tables made from an
+// a migrated one already has them. Tables made from an
 // older schema.sql are upgraded (store.Upgrade), unless the session is
 // read-only.
 func openStore(ctx context.Context, dsn, schema string, maxConns int32) (*store.Store, *pgxpool.Pool, error) {

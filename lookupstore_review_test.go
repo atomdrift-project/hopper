@@ -1,9 +1,7 @@
 package hopper
 
 import (
-	"context"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/atomdrift-project/hopper/store"
@@ -50,43 +48,6 @@ func TestApplyReview(t *testing.T) {
 				t.Errorf("reviewed %+v, want none", out.Reviewed)
 			}
 		})
-	}
-}
-
-// The legacy tables answer with the review as the verdict store does: one
-// artifact reads the same whichever path serves it.
-func TestLookupRecordAppliesAReview(t *testing.T) {
-	ctx := context.Background()
-	db := mustTestDB(t, ctx)
-
-	for _, tc := range []struct {
-		sha, label, source string
-		want               int
-		reviewed           bool
-	}{
-		{strings.Repeat("1", 64), ReviewGood, "triage", -1, true},
-		{strings.Repeat("2", 64), ReviewDualUse, "triage/batch-1", 3, true},
-		{strings.Repeat("3", 64), ReviewGood, "harvest", 3, false},
-	} {
-		if err := db.InsertSample(ctx, &Sample{
-			SHA256: tc.sha, Path: "incoming/" + tc.sha + ".tgz", Source: "forager",
-			Label: tc.label, LabelSource: tc.source,
-		}); err != nil {
-			t.Fatalf("InsertSample: %v", err)
-		}
-		if err := db.UpdateLitmusResult(ctx, tc.sha, []byte(`{"v":"7","lvl":3,"eng":"2.8.0"}`)); err != nil {
-			t.Fatalf("UpdateLitmusResult: %v", err)
-		}
-		rec, err := db.LookupRecord(ctx, tc.sha, "", "")
-		if err != nil {
-			t.Fatalf("LookupRecord: %v", err)
-		}
-		if rec.FiresAt == nil || *rec.FiresAt != tc.want {
-			t.Errorf("%s from %s: fires_at %v, want %d", tc.label, tc.source, rec.FiresAt, tc.want)
-		}
-		if got := rec.Reviewed != nil && rec.Reviewed.Label == tc.label; got != tc.reviewed {
-			t.Errorf("%s from %s: reviewed %+v", tc.label, tc.source, rec.Reviewed)
-		}
 	}
 }
 

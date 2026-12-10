@@ -2,11 +2,9 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,8 +15,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-
-	"github.com/atomdrift-project/hopper"
 )
 
 // litmusServer manages a local postdoc worker subprocess. In pull mode,
@@ -898,11 +894,6 @@ func waitFor(cmd *exec.Cmd) *procExit {
 	return e
 }
 
-// extractCanonicalSHA computes the minimum SHA256 across files in the raw cleave report.
-func extractCanonicalSHA(sha256 string, raw json.RawMessage) string {
-	return hopper.ParseCleaveResult(sha256, raw).CanonicalSHA
-}
-
 // defaultRulesFeed is the rule feed hopper's local postdoc worker runs on
 // unless --rules-feed says otherwise: the zero-day feed the fleet analyzes
 // with. Named explicitly, never left to `auto`, which on a host without a rules
@@ -991,19 +982,3 @@ func (s *litmusServer) Restarts() int { return int(s.restarts.Load()) }
 
 // Workers returns the max concurrent analysis workers.
 func (s *litmusServer) Workers() int { return s.maxWorkers }
-
-func freePort(ctx context.Context) (string, net.Listener, error) {
-	var lc net.ListenConfig
-	l, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", nil, err
-	}
-	addr, ok := l.Addr().(*net.TCPAddr)
-	if !ok {
-		if err := l.Close(); err != nil {
-			slog.Warn("failed to close listener with unexpected address", "error", err)
-		}
-		return "", nil, errors.New("unexpected listener address type")
-	}
-	return strconv.Itoa(addr.Port), l, nil
-}

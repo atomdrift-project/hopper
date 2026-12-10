@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"slices"
 	"testing"
 
 	"github.com/atomdrift-project/hopper"
@@ -116,5 +117,18 @@ func TestQueueLadderDescribeGate(t *testing.T) {
 		if got := parseNextParams(q).llm; got != want {
 			t.Errorf("parseNextParams(%q).llm = %v, want %v", form, got, want)
 		}
+	}
+}
+
+// TestClaimTierOrderMatchesLadder keeps the dashboard's tier list in step with
+// the ladder a worker able to take every tier is actually offered.
+func TestClaimTierOrderMatchesLadder(t *testing.T) {
+	s := &apiServer{results: &store.Store{}}
+	var ladder []string
+	for _, tier := range s.queueLadder(bigArchiveMinSlots, 0, nil, true) {
+		ladder = append(ladder, tier.name)
+	}
+	if got := claimTierOrder(); !slices.Equal(got, ladder) {
+		t.Errorf("claimTierOrder() = %q\nqueueLadder         = %q", got, ladder)
 	}
 }

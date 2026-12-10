@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -22,14 +21,46 @@ func postSightings(t *testing.T, api *apiServer, contentType, body string) *http
 	return rec
 }
 
-func TestHandleSightingsJSONArrayAndNDJSON(t *testing.T) {
-	ctx := context.Background()
-	db := mustOpenDB(t, ctx, t.TempDir()+"/hopper.db")
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
+func TestHandleSightingsStarting(t *testing.T) {
+	api := &apiServer{} // db nil
+	rec := postSightings(t, api, "application/json", `[]`)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
 	}
-	api := &apiServer{db: db}
+}
+
+func TestHandleSightingsUppercaseSHANormalized(t *testing.T) {
+	api, st, _ := verdictAPI(t)
+	ctx := t.Context()
+
+	const upper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	const lower = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	rec := postSightings(t, api, "application/json",
+		`[{"source":"vt","subject":"`+upper+`"}]`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	m, err := st.Sightings(ctx, []string{lower})
+	if err != nil {
+		t.Fatalf("SightingsFor: %v", err)
+	}
+	if len(m[lower]) != 1 {
+		t.Fatalf("lowercased sha lookup = %d rows, want 1 (subject should be normalized)", len(m[lower]))
+	}
+}
+
+func TestHandleSightingsRejectsUnscopedLiteLLM(t *testing.T) {
+	api, _, _ := verdictAPI(t)
+	rec := postSightings(t, api, "application/json",
+		`[{"source":"jfrog","relayer":"gauntlet","subject":"pkg:pypi/litellm","affected":"*"}]`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleSightingsJSONArrayAndNDJSON(t *testing.T) {
+	api, st, _ := verdictAPI(t)
+	ctx := t.Context()
 
 	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
@@ -63,7 +94,7 @@ func TestHandleSightingsJSONArrayAndNDJSON(t *testing.T) {
 	}
 
 	// Verify the store: purl has two sources now (aikido, osv).
-	m, err := db.SightingsFor(ctx, []string{"pkg:npm/evil"})
+	m, err := st.Sightings(ctx, []string{"pkg:npm/evil"})
 	if err != nil {
 		t.Fatalf("SightingsFor: %v", err)
 	}
@@ -72,65 +103,11 @@ func TestHandleSightingsJSONArrayAndNDJSON(t *testing.T) {
 	}
 }
 
-func TestHandleSightingsRejectsUnscopedLiteLLM(t *testing.T) {
-	ctx := context.Background()
-	db := mustOpenDB(t, ctx, t.TempDir()+"/hopper.db")
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	api := &apiServer{db: db}
-	rec := postSightings(t, api, "application/json",
-		`[{"source":"jfrog","relayer":"gauntlet","subject":"pkg:pypi/litellm","affected":"*"}]`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-}
-
-func TestHandleSightingsUppercaseSHANormalized(t *testing.T) {
-	ctx := context.Background()
-	db := mustOpenDB(t, ctx, t.TempDir()+"/hopper.db")
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	api := &apiServer{db: db}
-
-	const upper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-	const lower = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	rec := postSightings(t, api, "application/json",
-		`[{"source":"vt","subject":"`+upper+`"}]`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	m, err := db.SightingsFor(ctx, []string{lower})
-	if err != nil {
-		t.Fatalf("SightingsFor: %v", err)
-	}
-	if len(m[lower]) != 1 {
-		t.Fatalf("lowercased sha lookup = %d rows, want 1 (subject should be normalized)", len(m[lower]))
-	}
-}
-
 func TestHandleSightingsBadJSON(t *testing.T) {
-	ctx := context.Background()
-	db := mustOpenDB(t, ctx, t.TempDir()+"/hopper.db")
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	api := &apiServer{db: db}
+	api, _, _ := verdictAPI(t)
 
 	rec := postSightings(t, api, "application/json", `{not json`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", rec.Code)
-	}
-}
-
-func TestHandleSightingsStarting(t *testing.T) {
-	api := &apiServer{} // db nil
-	rec := postSightings(t, api, "application/json", `[]`)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want 503", rec.Code)
 	}
 }

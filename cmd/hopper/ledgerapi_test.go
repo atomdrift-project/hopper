@@ -33,12 +33,6 @@ func TestLoadAPIStartup(t *testing.T) {
 	if status, _ := call(t, mux.ServeHTTP, http.MethodGet, "/api/next", "", nil); status != http.StatusGone {
 		t.Errorf("retired route during startup: got %d, want 410", status)
 	}
-
-	api.ready.Store(true)
-	if status, body := call(t, mux.ServeHTTP, http.MethodPost, "/v1/acquisitions/claim", "", nil); status != http.StatusNotImplemented ||
-		!strings.Contains(body, "needs_verdict_store") {
-		t.Errorf("ready legacy API: got %d %s, want the permanent Store requirement", status, body)
-	}
 }
 
 // An acquirer's writes go through hopper: claims marked attempted and

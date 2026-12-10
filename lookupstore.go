@@ -183,8 +183,7 @@ func applyReview(out *LookupRecord, label, source string) {
 }
 
 // storeLedger returns what the ledger says about a digest and a package,
-// spelled as the ledger spells them. Best-effort, as the legacy path's is: an
-// outage leaves an answer as the analysis made it, and cannot invent a
+// spelled as the ledger spells them. Best-effort: an outage leaves an answer as the analysis made it, and cannot invent a
 // conviction.
 func storeLedger(ctx context.Context, st *store.Store, sha, name string) []Sighting {
 	var subjects []string
@@ -207,8 +206,7 @@ func storeLedger(ctx context.Context, st *store.Store, sha, name string) []Sight
 }
 
 // SightingsFromStore reads the verdict store's ledger for each subject, asked
-// in the ledger's spelling and answered under the caller's, as the legacy
-// ledger answers: a scoped package's ordinary spelling must not be told
+// in the ledger's spelling and answered under the caller's: a scoped package's ordinary spelling must not be told
 // nothing is known while its rows sit under the canonical one.
 func SightingsFromStore(ctx context.Context, st *store.Store, subjects []string) (map[string][]Sighting, error) {
 	spelled := make([]string, len(subjects))
@@ -282,9 +280,9 @@ func SightingsInAncestryFromStore(ctx context.Context, st *store.Store, root str
 }
 
 // AddSightingsToStore records sightings in the verdict store's ledger by the
-// rules the legacy ledger applies (PrepareSightings), relayed by relayer:
-// /v1/sightings's write. A source's first bulk arrival is its backlog, not
-// news, and is dated as BackfillSightingsToStore dates it (see seedTimes).
+// rules PrepareSightings applies, relayed by relayer: /v1/sightings's write. A
+// source's first bulk arrival is its backlog, not news, and is dated as
+// BackfillSightingsToStore dates it.
 func AddSightingsToStore(ctx context.Context, st *store.Store, sightings []Sighting, relayer string) (int, error) {
 	return addSightingsToStore(ctx, st, sightings, relayer, false)
 }

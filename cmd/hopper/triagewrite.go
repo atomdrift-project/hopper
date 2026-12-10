@@ -17,7 +17,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -54,7 +53,7 @@ type reportRequest struct {
 // warns on one it does not recognize, so a typo shows up in the logs on the
 // first write rather than as an unexplained backlog weeks later.
 func (s *apiServer) handleReport(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil && s.results == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -82,7 +81,7 @@ func (s *apiServer) handleReport(w http.ResponseWriter, r *http.Request) {
 		v1Error(w, http.StatusBadRequest, "type_is_required", "Type is required.")
 		return
 	}
-	if _, known := hopper.TriageQueues[reportType]; !known && !triageKnown(reportType) && reportType != hopper.ReportTypeMissing {
+	if !triageKnown(reportType) && reportType != hopper.ReportTypeMissing {
 		slog.WarnContext(r.Context(), "report type is not a registered queue or a known marker",
 			"type", reportType, "sha256", sha, "remote", r.RemoteAddr)
 	}
@@ -93,47 +92,7 @@ func (s *apiServer) handleReport(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), apiQueryTimeout)
 	defer cancel()
 
-	if s.results != nil {
-		s.fileReport(ctx, w, r, sha, reportType, &req)
-		return
-	}
-	err := retryDBAccessNoValue(ctx, "insert report", sha, func(ctx context.Context) error {
-		report := &hopper.Report{
-			EvidenceKey: req.EvidenceKey,
-			SHA256:      sha,
-			Type:        reportType,
-			Provider:    strings.TrimSpace(req.Provider),
-			Content:     req.Content,
-		}
-		if reportType == "gauntlet" {
-			return s.db.CompleteGauntlet(ctx, report)
-		}
-		return s.db.InsertReport(ctx, report)
-	})
-	if err != nil {
-		if errors.Is(err, hopper.ErrGauntletEvidence) {
-			v1Error(w, http.StatusNotFound, "unknown_gauntlet_evidence", "Unknown gauntlet evidence.")
-			return
-		}
-		// A reports row references its sample, so an integrity violation here
-		// means the sha is not one we hold — a client bug, not a server fault,
-		// and retrying it forever would never help. retryDBAccess already
-		// declines to retry a class-23 error (permanentPGError), so this only
-		// has to give it an honest status.
-		if classifyInsertFailure(err) == causeConstraint {
-			slog.WarnContext(r.Context(), "report rejected: no such sample",
-				"sha256", sha, "type", reportType, "remote", r.RemoteAddr)
-			v1Error(w, http.StatusNotFound, "unknown_sample", "Unknown sample.")
-			return
-		}
-		slog.ErrorContext(r.Context(), "report: insert failed",
-			"sha256", sha, "type", reportType, "error", err, "remote", r.RemoteAddr)
-		v1Error(w, http.StatusInternalServerError, "server_error", "Server error.")
-		return
-	}
-	slog.InfoContext(r.Context(), "report recorded",
-		"sha256", sha, "type", reportType, "remote", r.RemoteAddr)
-	writeTriageJSON(w, map[string]string{"status": "recorded"})
+	s.fileReport(ctx, w, r, sha, reportType, &req)
 }
 
 type cleaveResultRequest struct {
@@ -141,26 +100,12 @@ type cleaveResultRequest struct {
 	Result json.RawMessage `json:"result"`
 }
 
-// handleCleaveResult stores a re-scanned cleave verdict. POST /api/cleave-result.
-//
-// Deliberately narrow, and NOT a thin alias for /v1/work/result. That endpoint takes
-// a whole analysis envelope — raw, ml and llm together — because it serves a
-// scan worker submitting everything it produced. A triage consumer has only
-// re-run cleave; it has no ML and no interpretation to send, and routing it
-// through the full store would write those absent sections over the ones
-// already on the row. The narrow endpoint touches exactly the column the caller
-// actually recomputed.
-//
-// The caller sends only the envelope: ParseCleaveResult derives the canonical
-// sha, the file info and the traits version, so the server's parse is the
-// authoritative one and there is no second copy for a client to get wrong.
-//
-// A parse yielding no file type DELETES the sample — that is UpdateCleaveResult's
-// long-standing contract for an envelope describing nothing analyzable, not
-// something introduced here. It is reported as "deleted" rather than "stored" so
-// a caller is never told its write-back landed when the row is gone.
+// handleCleaveResult answers a triage consumer's re-scanned cleave verdict.
+// POST /api/cleave-result. The envelope is not written: the file is queued for
+// a whole scan instead (see rescanForCleave), and the answer says whether it
+// was "queued" or left "unchanged".
 func (s *apiServer) handleCleaveResult(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil && s.results == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -179,9 +124,8 @@ func (s *apiServer) handleCleaveResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(req.Result) == 0 {
-		// Refused rather than passed through: an empty envelope parses to no
-		// file type, which UpdateCleaveResult treats as a delete. A caller that
-		// forgot to attach its scan must not thereby remove the sample.
+		// Refused: a caller that forgot to attach its scan has sent nothing to
+		// act on, and must be told so rather than see a rescan queued.
 		v1Error(w, http.StatusBadRequest, "result_is_required", "Result is required.")
 		return
 	}
@@ -191,31 +135,5 @@ func (s *apiServer) handleCleaveResult(w http.ResponseWriter, r *http.Request) {
 	// abort it partway.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), resultStoreTimeout)
 	defer cancel()
-	if s.results != nil {
-		s.rescanForCleave(ctx, w, sha, r.RemoteAddr)
-		return
-	}
-
-	parsed := hopper.ParseCleaveResult(sha, req.Result)
-	deleted := parsed.FileInfo.FileType == ""
-	err := retryDBAccessNoValue(ctx, "update cleave result", sha, func(ctx context.Context) error {
-		return s.db.UpdateCleaveResult(ctx, sha, req.Result, &parsed, parsed.TraitsVersion)
-	})
-	if err != nil {
-		slog.ErrorContext(r.Context(), "cleave result: store failed",
-			"sha256", sha, "error", err, "remote", r.RemoteAddr)
-		v1Error(w, http.StatusInternalServerError, "server_error", "Server error.")
-		return
-	}
-
-	status := "stored"
-	if deleted {
-		status = "deleted"
-		slog.WarnContext(r.Context(), "cleave result described nothing analyzable; sample deleted",
-			"sha256", sha, "remote", r.RemoteAddr)
-	} else {
-		slog.InfoContext(r.Context(), "cleave result stored",
-			"sha256", sha, "traits_version", parsed.TraitsVersion, "remote", r.RemoteAddr)
-	}
-	writeTriageJSON(w, map[string]string{"status": status})
+	s.rescanForCleave(ctx, w, sha, r.RemoteAddr)
 }

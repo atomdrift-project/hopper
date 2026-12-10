@@ -14,23 +14,17 @@ claim from the verdict store's queue whenever serve runs with `--store` (the
 default), so anything that writes only the legacy tables does nothing in
 production today.
 
-Still on the legacy tables, to port or retire before the drop:
+Code removed 2026-12-10: hopper no longer reads or writes the legacy tables,
+and the SQLite backend, `schema.sql`, `schema_sqlite.sql`, `pg.go`,
+`internal/migrate` and the legacy-only CLIs, rescan modes, dashboard halves and
+metrics are gone. Every route and command uses the verdict store.
 
-- [ ] File serving's recovery and "missing" marker, the hash cache's "already
-  inserted" mark, and the upload handler's lookup of a known file (`PLAN.md`,
-  "Labels and moves").
-- [ ] The CLIs that change labels: `demote-sighted`, `migrate-purgatory`, marker
-  resolution, `cascade-backfill`.
-- [ ] Every `rescan` mode except `--go-modules`: `--missing-members`,
-  `--missing-litmus`, `--pre-ident` and the SHA-256 form set the legacy
-  `rescan_priority`, which no claim reads under `--store`.
-- [ ] The backfill CLIs that read or heal the legacy columns (`backfill`,
-  `backfill-*`, `reheal-crit`, `repair-parents`), and the legacy halves of the
-  dashboard and metrics (`observeLegacy`, the legacy corpus counts).
-- [ ] `internal/migrate`, which reads the legacy tables to build the verdict
-  schema: keep it only while a rebuild from them is still wanted.
-- [ ] Decide what replaces the SQLite backend (`schema_sqlite.sql`), which is the
-  legacy schema and backs local databases and most root-package tests.
+- [ ] Drop `public.hopper_kv` and `public.hopper_migrations` (ask first). The
+  reconcile stamps fall back to `public.hopper_kv` (`store.LegacyKV`) until a
+  full walk has written them to `verdict.hopper_kv`; remove the fallback with
+  the table.
+- [ ] Not ported: path-prefix rescans (`--force-rescan` is accepted and
+  ignored, with a warning).
 
 ## Completed
 

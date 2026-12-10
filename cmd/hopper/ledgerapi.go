@@ -54,7 +54,7 @@ var (
 func (s *apiServer) handleSightingKeys(op sightingKeyOp) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.results == nil {
-			v1Error(w, http.StatusNotImplemented, "needs_verdict_store", "Needs the verdict store.")
+			writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 			return
 		}
 		var reqs []sightingKeyRequest
@@ -105,7 +105,7 @@ type acquisitionRequest struct {
 // failure it has answered the request.
 func (s *apiServer) decodeAcquisition(w http.ResponseWriter, r *http.Request) (*acquisitionRequest, bool) {
 	if s.results == nil {
-		v1Error(w, http.StatusNotImplemented, "needs_verdict_store", "Needs the verdict store.")
+		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return nil, false
 	}
 	var req acquisitionRequest

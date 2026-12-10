@@ -61,8 +61,8 @@ func (s *apiServer) serveFileFromStore(ctx context.Context, w http.ResponseWrite
 // returns that path. It forgets each path the file is not at: the file was
 // moved or deleted, and the next walk learns where it went. A mirror that
 // holds rows for bytes it lacks (--dataset-incomplete) forgets nothing, nor
-// does a server whose data root is unreachable, where every path would look
-// gone.
+// does a server whose data root is unreachable or a required mount missing,
+// where every path under it would look gone.
 func (s *apiServer) openStorePaths(ctx context.Context, sha string, paths []string) (*openedFile, error) {
 	var last error
 	for _, path := range paths {
@@ -77,6 +77,11 @@ func (s *apiServer) openStorePaths(ctx context.Context, sha string, paths []stri
 		if _, rerr := os.Stat(s.dataRoot); rerr != nil {
 			slog.ErrorContext(ctx, "data root inaccessible; not forgetting a path",
 				"data_root", s.dataRoot, "sha256", sha, "path", path, "error", rerr)
+			continue
+		}
+		if merr := validateRequiredMounts(s.dataRoot, s.requiredMounts); merr != nil {
+			slog.ErrorContext(ctx, "sample storage not authoritative; not forgetting a path",
+				"sha256", sha, "path", path, "error", merr)
 			continue
 		}
 		if uerr := s.results.Unlocate(ctx, sha, path); uerr != nil {

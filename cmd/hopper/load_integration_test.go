@@ -68,30 +68,19 @@ func TestLoadIngestsAndServesWorker(t *testing.T) {
 	data := filepath.Join(tmp, "data")
 	copyTree(t, "testdata/load", data)
 
-	// Hopper's legacy tables and its verdict store each get a schema of
-	// their own, dropped afterwards.
-	suffix := time.Now().UnixNano()
-	legacy, verdict := fmt.Sprintf("load_%d", suffix), fmt.Sprintf("load_v_%d", suffix)
+	// The verdict store gets a schema of its own, dropped afterwards.
+	verdict := fmt.Sprintf("load_v_%d", time.Now().UnixNano())
 	admin, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+legacy); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() {
 		ctx := context.WithoutCancel(ctx)
-		for _, s := range []string{legacy, verdict} {
-			if _, err := admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+s+" CASCADE"); err != nil {
-				t.Errorf("drop %s: %v", s, err)
-			}
+		if _, err := admin.Exec(ctx, "DROP SCHEMA IF EXISTS "+verdict+" CASCADE"); err != nil {
+			t.Errorf("drop %s: %v", verdict, err)
 		}
 		admin.Close(ctx) //nolint:errcheck // test teardown
 	})
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +112,7 @@ func TestLoadIngestsAndServesWorker(t *testing.T) {
 		t: t, bin: bin, home: home,
 		args: []string{
 			"load",
-			"--db", dsn + sep + "search_path=" + legacy, "--store", verdict, "--data", data,
+			"--db", dsn, "--store", verdict, "--data", data,
 			"--postdoc", postdoc, "--workers", "2", "--max-memory-gb", "4",
 			"--postdoc-llm", "", "--api-addr", api, "--dashboard-addr", "", "--pprof-addr", "", "--local", "--no-cache",
 			// Offline: the open feed needs no login, and the worker analyzes

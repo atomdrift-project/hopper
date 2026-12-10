@@ -3,25 +3,7 @@ package main
 import (
 	"os"
 	"testing"
-
-	"github.com/atomdrift-project/hopper"
 )
-
-// TestServingAppNameMatchesCLI is the guard for the bug that made hopper's pool
-// sizing dead code: poolSize branched on "hopper" while cliAppName had started
-// producing "hopper-<subcommand>". Nothing failed — the daemon just quietly ran
-// on the generic 4-connection pool. If either side is renamed, this fails.
-func TestServingAppNameMatchesCLI(t *testing.T) {
-	saved := os.Args
-	t.Cleanup(func() { os.Args = saved })
-
-	os.Args = []string{"hopper", "load", "--data", "/data/samples"}
-	if got := cliAppName(); got != hopper.ServingAppName {
-		t.Errorf("cliAppName() for the serving daemon = %q, but poolSize sizes %q.\n"+
-			"These must match or the daemon silently falls back to the generic pool.",
-			got, hopper.ServingAppName)
-	}
-}
 
 // TestCliAppNameIsPrefixed documents the shape the constant has to track.
 func TestCliAppNameIsPrefixed(t *testing.T) {

@@ -1,7 +1,6 @@
 package hopper
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,7 +12,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -80,19 +78,11 @@ func isWorkflowPool(root string, legacy bool) bool {
 	}
 }
 
-// MoveLocation moves one exact top-level location and updates its catalog state.
-// The destination is published and recorded before the source is removed. The
-// old sample_locations row is retained until cleanup succeeds, making it the
-// durable retry record for every crash window without a separate moves table.
-func (db *DB) MoveLocation(ctx context.Context, opts MoveLocationOptions) (MoveLocationResult, error) {
-	return moveLocation(ctx, db, opts, true)
-}
-
 // MoveCatalog is what a move asks of a catalog: whether either end is
 // recorded, to record the destination (and any label change) before the
 // source is removed, to retire the source after, and where else the same
-// bytes sit to publish by hard link. DB is one; cmd/hopper adapts the verdict
-// schema's store to it.
+// bytes sit to publish by hard link. cmd/hopper adapts the verdict schema's
+// store to it.
 type MoveCatalog interface {
 	TopLevelLocationsRecorded(ctx context.Context, sha, first, second string) (firstOK, secondOK bool, err error)
 	PrepareLocationMove(ctx context.Context, sha, oldRel, newRel string, relabel *LocationRelabel, expectedLabel string) (bool, error)
@@ -100,8 +90,7 @@ type MoveCatalog interface {
 	DonorLocationsForSHA(ctx context.Context, sha, pool string, limit int) ([]*SampleLocation, error)
 }
 
-// MoveLocation moves one physical location as DB.MoveLocation does,
-// recording it in cat.
+// MoveLocation moves one physical location, recording it in cat.
 func MoveLocation(ctx context.Context, cat MoveCatalog, opts MoveLocationOptions) (MoveLocationResult, error) {
 	return moveLocation(ctx, cat, opts, true)
 }
@@ -725,259 +714,6 @@ func copyMoveFile(ctx context.Context, dst, src *os.File) (int64, error) {
 	}
 }
 
-// DedupeResult reports what one sample's dedupe pass did.
-type DedupeResult struct {
-	Removed    int   // total physical and obsolete locations retired
-	Obsolete   int   // retired locations whose source file was already absent
-	Unresolved int   // samples lacking an unambiguous classified survivor
-	Linked     int   // redundant copies collapsed onto a survivor's inode
-	Skipped    int   // copies left alone (missing, unverifiable, already shared)
-	BytesSaved int64 // sum of the collapsed copies' sizes
-}
-
-// LinkDuplicateLocations collapses a sample's duplicate on-disk copies onto one
-// inode per filesystem, so N recorded observations of the same bytes cost one
-// copy of them instead of N.
-//
-// It touches only the filesystem. sample_locations is deliberately left alone:
-// every path still resolves to the same bytes afterwards, so the catalog was
-// never wrong and needs no update. That is what makes this safe to interrupt at
-// any point and safe to run repeatedly — a second pass finds the inodes already
-// shared and does nothing.
-//
-// Two rules keep it from destroying data:
-//
-//   - A victim is hashed before it is replaced. The catalog says it holds this
-//     sha; if it does not, it holds something nobody has a record of, and
-//     overwriting it would lose that silently. Such a copy is skipped, not
-//     replaced.
-//   - The survivor is hashed through an open descriptor, and every link made
-//     from it is checked to be that same inode before it replaces anything.
-//     Hashing a path and then linking the path would leave a window in which
-//     the survivor is renamed away and an unverified inode takes its place.
-//
-// Replacement is link-to-temp then rename, never unlink-then-link: rename is
-// atomic, so a victim's path resolves to a complete file at every instant, and
-// a crash mid-sweep leaves a walker-ignored temp file rather than a hole.
-//
-// dryRun reports what would be collapsed without hashing anything, so it is
-// cheap but proves only that the copies are distinct inodes on one filesystem.
-func LinkDuplicateLocations(ctx context.Context, dataRoot, sha string, rels []string, dryRun bool) (DedupeResult, error) {
-	return linkDuplicateLocations(ctx, dataRoot, sha, rels, LocationDedupeOptions{DryRun: dryRun, Verify: true})
-}
-
-func linkDuplicateLocations(ctx context.Context, dataRoot, sha string, rels []string, opts LocationDedupeOptions) (DedupeResult, error) {
-	dryRun := opts.DryRun
-	var result DedupeResult
-	if dataRoot == "" {
-		return result, errors.New("hopper: dedupe requires a non-empty data root")
-	}
-	if !isLowerHexSHA256(strings.ToLower(strings.TrimSpace(sha))) {
-		return result, fmt.Errorf("hopper: invalid sha256 %q", sha)
-	}
-	if !dryRun {
-		lockRoot, err := filepath.Abs(dataRoot)
-		if err != nil {
-			return result, err
-		}
-		contentLock, err := lockMoveContent(ctx, lockRoot, strings.ToLower(strings.TrimSpace(sha)))
-		if err != nil {
-			return result, err
-		}
-		defer contentLock.Close() //nolint:errcheck // closing releases the advisory lock
-	}
-
-	byDevice := map[uint64][]dedupeCandidate{}
-	for _, rel := range rels {
-		_, abs, err := resolveMovePath(dataRoot, rel)
-		if err != nil {
-			result.Skipped++
-			continue
-		}
-		info, err := os.Lstat(abs)
-		if err != nil || !info.Mode().IsRegular() {
-			result.Skipped++
-			continue
-		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			result.Skipped++
-			continue
-		}
-
-		dev := uint64(st.Dev) //nolint:gosec,unconvert,nolintlint // Dev is int32 on Darwin and uint64 on Linux
-		byDevice[dev] = append(byDevice[dev], dedupeCandidate{abs: abs, ino: st.Ino, size: st.Size, info: info})
-	}
-	for _, group := range byDevice {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		dedupeGroup(ctx, sha, group, dryRun, opts.Verify, &result)
-	}
-	return result, nil
-}
-
-type dedupeCandidate struct {
-	info os.FileInfo
-	abs  string
-	ino  uint64
-	size int64
-}
-
-// dedupeGroup collapses one filesystem's worth of a sample's copies. Failures
-// are recorded as skips rather than errors: a sweep over millions of samples
-// must not stop because one file is unreadable.
-func dedupeGroup(ctx context.Context, sha string, group []dedupeCandidate, dryRun, verify bool, result *DedupeResult) {
-	distinct := map[uint64]bool{}
-	for _, c := range group {
-		distinct[c.ino] = true
-	}
-	if len(distinct) < 2 {
-		// One inode already backs every path here; nothing to do. This is the
-		// steady state a second pass finds.
-		return
-	}
-	// Prefer the inode that already backs the most paths: linking onto it makes
-	// the fewest changes and keeps repeated sweeps stable.
-	counts := map[uint64]int{}
-	for _, c := range group {
-		counts[c.ino]++
-	}
-	slices.SortStableFunc(group, func(a, b dedupeCandidate) int {
-		if c := cmp.Compare(counts[b.ino], counts[a.ino]); c != 0 {
-			return c
-		}
-		return strings.Compare(a.abs, b.abs)
-	})
-
-	if dryRun {
-		for _, c := range group[1:] {
-			if c.ino == group[0].ino {
-				continue
-			}
-			result.Linked++
-			result.BytesSaved += c.size
-		}
-		return
-	}
-
-	survivor, err := os.Open(group[0].abs)
-	if err != nil {
-		result.Skipped += len(group)
-		return
-	}
-	defer survivor.Close() //nolint:errcheck // read-only descriptor
-	survivorInfo, err := survivor.Stat()
-	if err != nil || !sameDedupeFile(group[0].info, survivorInfo) {
-		result.Skipped += len(group)
-		return
-	}
-	survivorStat, ok := survivorInfo.Sys().(*syscall.Stat_t)
-	if !ok {
-		result.Skipped += len(group)
-		return
-	}
-
-	if verify {
-		if got, err := hashMoveReader(ctx, survivor); err != nil || got != sha {
-			// The survivor is not what the catalog claims. Collapsing onto it would
-			// publish these bytes over every other copy, so this group is left
-			// entirely alone for a repair pass to look at.
-			slog.WarnContext(ctx, "dedupe survivor does not match catalog; group skipped",
-				"sha256", sha, "path", group[0].abs, "error", err)
-			result.Skipped += len(group)
-			return
-		}
-	}
-
-	for _, victim := range group[1:] {
-		if err := ctx.Err(); err != nil {
-			return
-		}
-		if victim.ino == survivorStat.Ino {
-			continue // already the same inode
-		}
-		saved, err := replaceWithLink(ctx, group[0].abs, victim, sha, survivorInfo, verify)
-		if err != nil {
-			slog.DebugContext(ctx, "dedupe copy skipped",
-				"sha256", sha, "path", victim.abs, "error", err)
-			result.Skipped++
-			continue
-		}
-		if saved {
-			result.Linked++
-			result.BytesSaved += victim.size
-		}
-	}
-}
-
-// replaceWithLink points victim at survivor's inode. See LinkDuplicateLocations
-// for why the victim is hashed first and why the link's identity is rechecked.
-func replaceWithLink(
-	ctx context.Context, survivor string, candidate dedupeCandidate, sha string,
-	survivorInfo os.FileInfo, verify bool,
-) (bool, error) {
-	victim := candidate.abs
-	current, err := os.Lstat(victim)
-	if err != nil {
-		return false, err
-	}
-	if !sameDedupeFile(candidate.info, current) || current.Size() != survivorInfo.Size() {
-		return false, errors.New("dedupe file metadata changed or sizes differ")
-	}
-	if verify {
-		if err := verifyMoveFile(ctx, victim, sha); err != nil {
-			return false, fmt.Errorf("victim does not match catalog: %w", err)
-		}
-	}
-	dir := filepath.Dir(victim)
-	tmp, err := os.CreateTemp(dir, movePartialPrefix+"*")
-	if err != nil {
-		return false, err
-	}
-	tmpName := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		return false, err
-	}
-	// CreateTemp made a real file; link cannot target an existing name, so drop
-	// the placeholder and take the name for the link.
-	if err := os.Remove(tmpName); err != nil {
-		return false, err
-	}
-	if err := os.Link(survivor, tmpName); err != nil {
-		return false, err
-	}
-	linkedInfo, err := os.Lstat(tmpName)
-	if err != nil {
-		removeMoveFileBestEffort(ctx, tmpName)
-		return false, err
-	}
-	if !sameDedupeFile(survivorInfo, linkedInfo) {
-		removeMoveFileBestEffort(ctx, tmpName)
-		return false, errors.New("survivor changed during dedupe")
-	}
-
-	current, err = os.Lstat(victim)
-	if err != nil || !sameDedupeFile(candidate.info, current) {
-		removeMoveFileBestEffort(ctx, tmpName)
-		return false, errors.New("dedupe victim changed before replacement")
-	}
-	if err := os.Rename(tmpName, victim); err != nil {
-		removeMoveFileBestEffort(ctx, tmpName)
-		return false, err
-	}
-	if err := syncMoveDir(dir); err != nil {
-		slog.WarnContext(ctx, "dedupe dir sync failed", "dir", dir, "error", err)
-	}
-	return true, nil
-}
-
-func removeMoveFileBestEffort(ctx context.Context, name string) {
-	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.WarnContext(ctx, "dedupe temp left behind", "tmp", name, "error", err)
-	}
-}
-
 // hashMoveReader hashes from an already-open descriptor, so the bytes hashed
 // are the inode held open rather than whatever a path resolves to later.
 func hashMoveReader(ctx context.Context, f *os.File) (string, error) {
@@ -1071,19 +807,6 @@ func moveDonors(ctx context.Context, cat MoveCatalog, root, sha, oldRel, newRel 
 		return nil
 	}
 	return selectMoveDonors(locs, root, pool, oldRel, newRel)
-}
-
-// poolPathBounds returns the half-open byte range covering every path under
-// pool's root. '/' is 0x2f, so '0' is exactly its successor and no path can
-// sort between "pool/…" and "pool0".
-//
-// This is only equivalent to a "pool/" prefix under byte ordering, which is why
-// its PG caller pins the comparison (and idx_sl_donor) to COLLATE "C": the
-// database's en_US.UTF-8 ignores punctuation at primary strength, so there
-// "pending/a" sorts after "pending0" and the range would exclude the whole pool
-// it names. SQLite's default BINARY collation is already byte ordering.
-func poolPathBounds(pool string) (lo, hi string) {
-	return pool + "/", pool + "0"
 }
 
 // selectMoveDonors is the pure half of moveDonors: which of a sample's known

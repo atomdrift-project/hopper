@@ -7,7 +7,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/atomdrift-project/hopper"
+	"github.com/jackc/pgx/v5"
 )
 
 func mustWriteFile(t *testing.T, path string, data []byte) {
@@ -91,56 +91,6 @@ func TestAttachSidecarProvenance(t *testing.T) {
 	}
 	if s3.Package != "325d52fc" {
 		t.Errorf("Package = %q, want the path's answer kept when the sidecar names none", s3.Package)
-	}
-}
-
-// TestLoadDirAttributesIncomingCorpus walks a corpus sample the way forager
-// leaves it — bytes and a .forage.json under incoming/forager, no direct
-// insert — and expects the row to carry the feed, domain, and url a direct
-// insert of the same sidecar would.
-func TestLoadDirAttributesIncomingCorpus(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	dir := t.TempDir()
-	content := []byte("virussign daily zip member bytes")
-	sum := sha256.Sum256(content)
-	sha := hex.EncodeToString(sum[:])
-	leaf := filepath.Join(dir, "incoming", "forager", "_unknown", "virussign.com", "virussign", sha)
-	mustMkdirAll(t, leaf)
-	artifact := filepath.Join(leaf, "virussign.com_f8c6.vir")
-	mustWriteFile(t, artifact, content)
-	url := "http://samples.virussign.com/samples/virussign.com_20260904_LimitedFree.zip"
-	mustWriteFile(t, artifact+sidecarSuffix, fmt.Appendf(nil,
-		`{"schema_version":"1.0","artifact":{"filename":"virussign.com_f8c6.vir","sha256":%q},`+
-			`"fetch":{"at":"2026-09-04T16:52:38Z","url":%q,"category":"bad","collector":"forager"},`+
-			`"feed":{"source_id":"virussign","format":"virussign.v1","url":%q,"at":"2026-09-04T05:07:50Z","status":"complete"}}`,
-		sha, url, url))
-
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "unknown"}}, "fs", 1, false, 0, "", nil, 0, false, false)
-
-	got, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
-	if got == nil {
-		t.Fatal("corpus sample not inserted")
-	}
-	if got.Feed != "virussign" || got.Domain != "virussign.com" || got.URL != url {
-		t.Errorf("feed/domain/url = %q/%q/%q, want virussign/virussign.com/%s", got.Feed, got.Domain, got.URL, url)
-	}
-	if got.Package != sha {
-		t.Errorf("Package = %q, want the digest, as forager's direct inserts record it", got.Package)
 	}
 }
 
@@ -221,13 +171,6 @@ func TestIsStagingPath(t *testing.T) {
 	}
 }
 
-func mustRemove(t *testing.T, path string) {
-	t.Helper()
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func mustMkdir(t *testing.T, path string) {
 	t.Helper()
 	if err := os.Mkdir(path, 0o755); err != nil {
@@ -258,15 +201,6 @@ func mustStat(t *testing.T, path string) os.FileInfo {
 	return info
 }
 
-func mustOpenDB(t *testing.T, ctx context.Context, path string) *hopper.DB {
-	t.Helper()
-	db, err := hopper.Open(ctx, path, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return db
-}
-
 func TestIsMarkerFile(t *testing.T) {
 	tests := []struct {
 		name string
@@ -285,60 +219,6 @@ func TestIsMarkerFile(t *testing.T) {
 		if got := isMarkerFile(tt.name); got != tt.want {
 			t.Errorf("isMarkerFile(%q) = %v, want %v", tt.name, got, tt.want)
 		}
-	}
-}
-
-func TestCheckMarker(t *testing.T) {
-	dir := t.TempDir()
-	sample := filepath.Join(dir, "malware.whl")
-	mustWriteFile(t, sample, []byte("sample content"))
-
-	// No marker → empty string.
-	if got := checkMarker(sample); got != "" {
-		t.Fatalf("checkMarker with no marker = %q, want empty", got)
-	}
-
-	// Create BENIGN marker → "benign".
-	benign := filepath.Join(dir, "._malware.whl.BENIGN")
-	mustWriteFile(t, benign, nil)
-	if got := checkMarker(sample); got != "benign" {
-		t.Fatalf("checkMarker with BENIGN marker = %q, want %q", got, "benign")
-	}
-
-	// Remove BENIGN, create BAD marker → "bad".
-	mustRemove(t, benign)
-	bad := filepath.Join(dir, "._malware.whl.BAD")
-	mustWriteFile(t, bad, nil)
-	if got := checkMarker(sample); got != "bad" {
-		t.Fatalf("checkMarker with BAD marker = %q, want %q", got, "bad")
-	}
-
-	// Both markers present → BENIGN wins (checked first).
-	mustWriteFile(t, benign, nil)
-	if got := checkMarker(sample); got != "benign" {
-		t.Fatalf("checkMarker with both markers = %q, want %q", got, "benign")
-	}
-}
-
-func TestCheckMarkerSubdirectory(t *testing.T) {
-	// Marker must be in the same directory as the sample.
-	dir := t.TempDir()
-	sub := filepath.Join(dir, "subdir")
-	mustMkdirAll(t, sub)
-
-	sample := filepath.Join(sub, "pkg.tar.gz")
-	mustWriteFile(t, sample, []byte("data"))
-
-	// Marker in parent dir should NOT match.
-	mustWriteFile(t, filepath.Join(dir, "._pkg.tar.gz.BENIGN"), nil)
-	if got := checkMarker(sample); got != "" {
-		t.Fatalf("checkMarker with marker in parent dir = %q, want empty", got)
-	}
-
-	// Marker in same dir should match.
-	mustWriteFile(t, filepath.Join(sub, "._pkg.tar.gz.BENIGN"), nil)
-	if got := checkMarker(sample); got != "benign" {
-		t.Fatalf("checkMarker with marker in same dir = %q, want %q", got, "benign")
 	}
 }
 
@@ -372,79 +252,6 @@ func TestWalkFilesSkipsMarkers(t *testing.T) {
 		if isMarkerFile(name) {
 			t.Errorf("walker emitted marker file %q", name)
 		}
-	}
-}
-
-func TestHashFileAppliesMarker(t *testing.T) {
-	dir := t.TempDir()
-
-	// Sample in a "bad" directory with a BENIGN marker → should flip to good + misclassified.
-	samplePath := filepath.Join(dir, "malware.whl")
-	mustWriteFile(t, samplePath, []byte("sample content!"))
-	mustWriteFile(t, filepath.Join(dir, "._malware.whl.BENIGN"), nil)
-
-	hr, err := hashFile(t.Context(), labeledPath{path: samplePath, label: "bad"}, "harvest", nil, nil)
-	if err != nil {
-		t.Fatalf("hashFile: %v", err)
-	}
-	sample := hr.sample
-
-	// hashFile doesn't apply markers — that's done in the hash worker.
-	// Verify the raw sample has the original label.
-	if sample.Label != "bad" {
-		t.Fatalf("hashFile label = %q, want %q", sample.Label, "bad")
-	}
-
-	// Simulate the marker logic from the hash worker.
-	label := "bad"
-	if marker := checkMarker(samplePath); marker != "" {
-		if (label == "bad" && marker == "benign") || (label == "good" && marker == "bad") {
-			sample.Label = marker
-			if marker == "benign" {
-				sample.Label = "good"
-			}
-			sample.LabelSource = "marker"
-			sample.Skip = "misclassified"
-		}
-	}
-
-	if sample.Label != "good" {
-		t.Errorf("after marker: label = %q, want %q", sample.Label, "good")
-	}
-	if sample.LabelSource != "marker" {
-		t.Errorf("after marker: label_source = %q, want %q", sample.LabelSource, "marker")
-	}
-	if sample.Skip != "misclassified" {
-		t.Errorf("after marker: skip = %q, want %q", sample.Skip, "misclassified")
-	}
-}
-
-func TestHashFileMarkerNoContradiction(t *testing.T) {
-	dir := t.TempDir()
-
-	// BAD marker on a bad-labeled file is not a contradiction → no change.
-	samplePath := filepath.Join(dir, "malware.whl")
-	mustWriteFile(t, samplePath, []byte("sample content!"))
-	mustWriteFile(t, filepath.Join(dir, "._malware.whl.BAD"), nil)
-
-	hr, err := hashFile(t.Context(), labeledPath{path: samplePath, label: "bad"}, "harvest", nil, nil)
-	if err != nil {
-		t.Fatalf("hashFile: %v", err)
-	}
-	sample := hr.sample
-
-	label := "bad"
-	marker := checkMarker(samplePath)
-	contradicts := (label == "bad" && marker == "benign") || (label == "good" && marker == "bad")
-	if contradicts {
-		t.Fatal("BAD marker on bad-labeled file should not be a contradiction")
-	}
-
-	if sample.Label != "bad" {
-		t.Errorf("label = %q, want %q (unchanged)", sample.Label, "bad")
-	}
-	if sample.Skip != "" {
-		t.Errorf("skip = %q, want empty (no misclassification)", sample.Skip)
 	}
 }
 
@@ -631,375 +438,33 @@ func withArgs(args []string, fn func()) {
 	fn()
 }
 
-func captureStdout(t *testing.T, fn func()) string {
-	t.Helper()
-
-	old := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout = w
-	defer func() { os.Stdout = old }()
-
-	fn()
-
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	out, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return string(out)
-}
-
 func TestCmdInit(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "init-test.db")
-	withArgs([]string{"hopper", "init", "-db", dbPath}, func() {
-		if err := cmdInit(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-	})
-	// Verify DB was created and is usable.
-	db, err := hopper.Open(t.Context(), dbPath, "hopper-test")
+	dsn := os.Getenv("HOPPER_TEST_PG_DSN")
+	if dsn == "" {
+		t.Skip("HOPPER_TEST_PG_DSN not set (a disposable Postgres database)")
+	}
+	if strings.Contains(dsn, "hopper-db") {
+		t.Fatal("HOPPER_TEST_PG_DSN names the production host; this test writes data")
+	}
+	schema := fmt.Sprintf("init_%d", time.Now().UnixNano())
+	// Twice: the second finds the tables and upgrades them.
+	for range 2 {
+		withArgs([]string{"hopper", "init", "-db", dsn, "-store", schema}, func() {
+			if err := cmdInit(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	st, pool, err := openExistingStore(t.Context(), dsn, schema)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	_, err = db.CountByLabel(t.Context())
-	if err != nil {
-		t.Fatalf("DB not usable after init: %v", err)
+	defer pool.Close()
+	if n, _, err := st.Count(t.Context(), 0); err != nil || n != 0 {
+		t.Errorf("fresh store: %d files, %v", n, err)
 	}
-}
-
-func TestCmdReset(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "reset-test.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: "aaa", Source: "test", Label: "bad", LabelSource: "test"}); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-
-	withArgs([]string{"hopper", "reset", "-db", dbPath}, func() {
-		if err := cmdReset(ctx); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	db = mustOpenDB(t, ctx, dbPath)
-	defer db.Close()
-	counts, err := db.CountByLabel(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	total := 0
-	for _, n := range counts {
-		total += n
-	}
-	if total != 0 {
-		t.Errorf("expected 0 samples after reset, got %d", total)
-	}
-}
-
-func TestCmdStats(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "stats-test.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: "s1", Source: "test", Label: "bad", LabelSource: "test"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: "s2", Source: "test", Label: "good", LabelSource: "test"}); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-
-	withArgs([]string{"hopper", "stats", "-db", dbPath}, func() {
-		if err := cmdStats(ctx); err != nil {
-			t.Fatal(err)
-		}
-	})
-}
-
-func TestCmdLoadIntegration(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "load-test.db")
-	dir := t.TempDir()
-	sample1 := []byte("malicious content!")
-	sample1Sum := sha256.Sum256(sample1)
-	sample1SHA := hex.EncodeToString(sample1Sum[:])
-	mustWriteFile(t, filepath.Join(dir, "sample1.bin"), sample1)
-	mustWriteFile(t, filepath.Join(dir, "sample2.bin"), []byte("another evil file!"))
-	reportsDir := filepath.Join(t.TempDir(), "reports")
-	mustMkdir(t, reportsDir)
-	mustWriteFile(t, filepath.Join(reportsDir, sample1SHA+".md"), []byte("# Loaded report\n"))
-
-	data := t.TempDir()
-	mustMkdir(t, filepath.Join(data, "bad"))
-	mustRename(t, dir, filepath.Join(data, "bad", "test"))
-	withArgs([]string{"hopper", "load", "-db", dbPath, "-data", data, "-workers", "2", "-postdoc", "", "-cleave", "cleave", "-pprof-addr", "", "-dashboard-addr", "", "-api-addr", "", "-reports-dir", reportsDir}, func() {
-		if err := cmdLoad(ctx); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	db := mustOpenDB(t, ctx, dbPath)
-	defer db.Close()
-	counts, err := db.CountByLabel(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if counts["bad"] != 2 {
-		t.Errorf("bad count = %d, want 2", counts["bad"])
-	}
-	samples, err := db.SamplesByLabel(ctx, "bad", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range samples {
-		if filepath.IsAbs(s.Path) {
-			t.Fatalf("stored path %q is absolute, want relative", s.Path)
-		}
-		if !strings.HasPrefix(filepath.ToSlash(s.Path), "bad/test/") {
-			t.Fatalf("stored path %q, want under bad/test/", s.Path)
-		}
-	}
-	report, err := db.LatestReport(ctx, sample1SHA, "re")
-	if err != nil {
-		t.Fatalf("latest report: %v", err)
-	}
-	if report.Content != "# Loaded report\n" {
-		t.Fatalf("report content = %q", report.Content)
-	}
-}
-
-func TestCmdImport(t *testing.T) {
-	ctx := t.Context()
-	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-
-	// Set up source DB with a sample.
-	srcPath := filepath.Join(t.TempDir(), "src.db")
-	src := mustOpenDB(t, ctx, srcPath)
-	if err := src.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := src.InsertSample(ctx, &hopper.Sample{SHA256: sha, Source: "test", Label: "bad", LabelSource: "test", Path: "bad/imported"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := src.InsertReport(ctx, &hopper.Report{SHA256: sha, Type: "re", Content: "report"}); err != nil {
-		t.Fatal(err)
-	}
-	src.Close()
-
-	dstPath := filepath.Join(t.TempDir(), "dst.db")
-	withArgs([]string{"hopper", "import", "-db", dstPath, "-from", srcPath}, func() {
-		if err := cmdImport(ctx); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	dst := mustOpenDB(t, ctx, dstPath)
-	defer dst.Close()
-	got, err := dst.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Label != "bad" {
-		t.Errorf("label = %q, want bad", got.Label)
-	}
-}
-
-func TestIngestReportsDir(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "reports.db")
-	db := mustOpenDB(t, ctx, dbPath)
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	shaWithReport := "008a1e2cfd6bf252151738bcff2b1796d0866bf8dda2e0d51d5d581e19b45cce"
-	shaExisting := "1111111111111111111111111111111111111111111111111111111111111111"
-	shaMissingSample := "2222222222222222222222222222222222222222222222222222222222222222"
-
-	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: shaWithReport, Source: "test", Label: "bad", LabelSource: "test", Path: "bad/sample"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: shaExisting, Source: "test", Label: "bad", LabelSource: "test", Path: "bad/existing"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.InsertReport(ctx, &hopper.Report{SHA256: shaExisting, Type: "re", Content: "# Existing"}); err != nil {
-		t.Fatal(err)
-	}
-
-	reportsDir := filepath.Join(t.TempDir(), "reports")
-	mustMkdir(t, reportsDir)
-	mustWriteFile(t, filepath.Join(reportsDir, shaWithReport+".md"), []byte("# RE report\n"))
-	mustWriteFile(t, filepath.Join(reportsDir, shaExisting+".md"), []byte("# Should not duplicate\n"))
-	mustWriteFile(t, filepath.Join(reportsDir, shaMissingSample+".md"), []byte("# No sample\n"))
-	mustWriteFile(t, filepath.Join(reportsDir, "not-a-sha.md"), []byte("# Invalid\n"))
-	mustWriteFile(t, filepath.Join(reportsDir, shaWithReport+".txt"), []byte("# Wrong extension\n"))
-
-	stats, err := db.IngestReportsDir(ctx, reportsDir, "re", "cyclotron")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats.Inserted != 2 || stats.SkippedExisting != 0 || stats.SkippedMissingSample != 1 || stats.SkippedInvalid != 2 {
-		t.Fatalf("stats = %+v, want inserted=2 existing=0 missing=1 invalid=2", stats)
-	}
-
-	report, err := db.LatestReport(ctx, shaWithReport, "re")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.Content != "# RE report\n" || report.Provider != "cyclotron" {
-		t.Fatalf("report = %#v", report)
-	}
-	existing, err := db.LatestReport(ctx, shaExisting, "re")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if existing.Content != "# Should not duplicate\n" {
-		t.Fatalf("existing latest report = %#v", existing)
-	}
-
-	stats, err = db.IngestReportsDir(ctx, reportsDir, "re", "cyclotron")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats.Inserted != 0 || stats.SkippedExisting != 2 {
-		t.Fatalf("second stats = %+v, want inserted=0 existing=2", stats)
-	}
-}
-
-func TestCmdLoadGood(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "load-good.db")
-	dir := t.TempDir()
-	mustWriteFile(t, filepath.Join(dir, "benign.bin"), []byte("harmless content!"))
-
-	data := t.TempDir()
-	mustMkdir(t, filepath.Join(data, "good"))
-	mustRename(t, dir, filepath.Join(data, "good", "test"))
-	withArgs([]string{"hopper", "load", "-db", dbPath, "-data", data, "-workers", "1", "-postdoc", "", "-cleave", "cleave", "-pprof-addr", "", "-dashboard-addr", "", "-api-addr", "", "-no-cache"}, func() {
-		if err := cmdLoad(ctx); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	db := mustOpenDB(t, ctx, dbPath)
-	defer db.Close()
-	counts, err := db.CountByLabel(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if counts["good"] != 1 {
-		t.Errorf("good count = %d, want 1", counts["good"])
-	}
-}
-
-func TestCmdLoadIncoming(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "load-incoming.db")
-	data := t.TempDir()
-	mustMkdir(t, filepath.Join(data, "incoming"))
-	mustMkdir(t, filepath.Join(data, "incoming", "bad"))
-	mustMkdir(t, filepath.Join(data, "incoming", "bad", "foraged"))
-	mustWriteFile(t, filepath.Join(data, "incoming", "bad", "foraged", "fresh.bin"), []byte("new sample bytes"))
-
-	withArgs([]string{"hopper", "load", "-db", dbPath, "-data", data, "-workers", "1", "-postdoc", "", "-cleave", "cleave", "-pprof-addr", "", "-dashboard-addr", "", "-api-addr", "", "-no-cache"}, func() {
-		if err := cmdLoad(ctx); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	db := mustOpenDB(t, ctx, dbPath)
-	defer db.Close()
-	samples, err := db.SamplesByLabel(ctx, "unknown", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(samples) != 1 || !strings.HasPrefix(filepath.ToSlash(samples[0].Path), "incoming/bad/foraged/") {
-		t.Fatalf("incoming samples = %+v", samples)
-	}
-}
-
-func TestCmdLoadReviewedPools(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-	root := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "reviewed.db")
-	for _, pool := range []string{"inconclusive", "dual-use", "purgatory"} {
-		mustMkdirAll(t, filepath.Join(root, pool, "datasets"))
-		mustWriteFile(t, filepath.Join(root, pool, "datasets", "sample.bin"), []byte("reviewed sample from "+pool))
-	}
-	withArgs([]string{
-		"hopper", "load", "-db", dbPath, "-data", root,
-		"-postdoc", "", "-cleave", "unused-test-cleave", "-dashboard-addr", "", "-api-addr", "", "-no-cache",
-	}, func() {
-		if err := cmdLoad(ctx); err != nil {
-			t.Fatal(err)
-		}
-	})
-	db := mustOpenDB(t, ctx, dbPath)
-	defer db.Close()
-	counts, err := db.CountByLabel(ctx)
-	if err != nil || counts["inconclusive"] != 2 || counts["dual-use"] != 1 || counts["purgatory"] != 0 {
-		t.Fatalf("loaded reviewed labels: %+v, %v", counts, err)
-	}
-}
-
-func TestCmdLoadBothDirs(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "load-both.db")
-	badDir := t.TempDir()
-	goodDir := t.TempDir()
-	mustWriteFile(t, filepath.Join(badDir, "evil.bin"), []byte("malicious payload!"))
-	mustWriteFile(t, filepath.Join(goodDir, "safe.bin"), []byte("harmless content!"))
-
-	data := t.TempDir()
-	mustMkdir(t, filepath.Join(data, "bad"))
-	mustMkdir(t, filepath.Join(data, "good"))
-	mustRename(t, filepath.Join(badDir, "evil.bin"), filepath.Join(data, "bad", "evil.bin"))
-	mustRename(t, filepath.Join(goodDir, "safe.bin"), filepath.Join(data, "good", "safe.bin"))
-
-	withArgs([]string{"hopper", "load", "-db", dbPath, "-data", data, "-workers", "1", "-postdoc", "", "-cleave", "cleave", "-pprof-addr", "", "-dashboard-addr", "", "-api-addr", ""}, func() {
-		if err := cmdLoad(ctx); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	db := mustOpenDB(t, ctx, dbPath)
-	defer db.Close()
-	counts, err := db.CountByLabel(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if counts["bad"] != 1 {
-		t.Errorf("bad = %d, want 1", counts["bad"])
-	}
-	if counts["good"] != 1 {
-		t.Errorf("good = %d, want 1", counts["good"])
+	if _, err := pool.Exec(t.Context(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+		t.Errorf("drop schema: %v", err)
 	}
 }
 
@@ -1011,113 +476,6 @@ func TestRun(t *testing.T) {
 			t.Errorf("expected unknown command error, got %v", err)
 		}
 	})
-
-	// Valid commands through run().
-	dbPath := filepath.Join(t.TempDir(), "run-test.db")
-
-	withArgs([]string{"hopper", "init", "-db", dbPath}, func() {
-		if err := run(t.Context()); err != nil {
-			t.Errorf("run init: %v", err)
-		}
-	})
-	withArgs([]string{"hopper", "stats", "-db", dbPath}, func() {
-		if err := run(t.Context()); err != nil {
-			t.Errorf("run stats: %v", err)
-		}
-	})
-	withArgs([]string{"hopper", "false-positives", "-db", dbPath}, func() {
-		if err := run(t.Context()); err != nil {
-			t.Errorf("run false-positives: %v", err)
-		}
-	})
-	withArgs([]string{"hopper", "false-negatives", "-db", dbPath}, func() {
-		if err := run(t.Context()); err != nil {
-			t.Errorf("run false-negatives: %v", err)
-		}
-	})
-	withArgs([]string{"hopper", "benign-review", "-db", dbPath}, func() {
-		if err := run(t.Context()); err != nil {
-			t.Errorf("run benign-review: %v", err)
-		}
-	})
-	withArgs([]string{"hopper", "bad-review", "-db", dbPath}, func() {
-		if err := run(t.Context()); err != nil {
-			t.Errorf("run bad-review: %v", err)
-		}
-	})
-	withArgs([]string{"hopper", "reset", "-db", dbPath}, func() {
-		if err := run(t.Context()); err != nil {
-			t.Errorf("run reset: %v", err)
-		}
-	})
-}
-
-func TestOpenDB(t *testing.T) {
-	ctx := t.Context()
-	// SQLite path.
-	dbPath := filepath.Join(t.TempDir(), "opendb-test.db")
-	t.Setenv("DATABASE_URL", dbPath)
-	db, err := openDB(ctx, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-}
-
-func TestRedactDSN(t *testing.T) {
-	tests := []struct {
-		in, want string
-	}{
-		{"postgres://user:secret@host:5432/db", "postgres://user:xxxxx@host:5432/db"},
-		{"postgres://host/db", "postgres://host/db"},
-		{"/path/to/file.db", "/path/to/file.db"},
-		{"not a url", "not%20a%20url"},
-	}
-	for _, tt := range tests {
-		got := redactDSN(tt.in)
-		if got != tt.want {
-			t.Errorf("redactDSN(%q) = %q, want %q", tt.in, got, tt.want)
-		}
-	}
-}
-
-func TestExtractCanonicalSHA(t *testing.T) {
-	// Embedded file has smaller SHA than the sample itself.
-	raw := []byte(`{"fs":[
-		{"sha":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"},
-		{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
-	]}`)
-	got := extractCanonicalSHA("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", raw)
-	if got != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
-		t.Errorf("canonical = %q", got)
-	}
-
-	// No files: canonical is the sample SHA.
-	got = extractCanonicalSHA("abcd", []byte(`{"fs":[]}`))
-	if got != "abcd" {
-		t.Errorf("canonical = %q, want abcd", got)
-	}
-
-	// Invalid JSON returns input SHA.
-	got = extractCanonicalSHA("x", []byte(`{bad`))
-	if got != "x" {
-		t.Errorf("canonical = %q, want x", got)
-	}
-}
-
-func TestFreePort(t *testing.T) {
-	port, l, err := freePort(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if closeErr := l.Close(); closeErr != nil {
-			t.Fatal(closeErr)
-		}
-	}()
-	if port == "" || port == "0" {
-		t.Errorf("freePort returned %q", port)
-	}
 }
 
 func TestHashFileTooSmall(t *testing.T) {
@@ -1200,225 +558,6 @@ func TestFlagWasSet(t *testing.T) {
 	}
 }
 
-func TestLoadDir(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-
-	// Set up a temp SQLite DB.
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	// Create sample files.
-	dir := t.TempDir()
-	mustWriteFile(t, filepath.Join(dir, "malware1.bin"), []byte("malicious payload one"))
-	mustWriteFile(t, filepath.Join(dir, "malware2.bin"), []byte("malicious payload two"))
-	mustWriteFile(t, filepath.Join(dir, "tiny"), []byte("x"))
-	mustMkdirAll(t, filepath.Join(dir, ".git"))
-	mustWriteFile(t, filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/main"))
-
-	shared := &loadProgress{}
-	shared.analyzeDurationMin.Store(math.MaxInt64)
-	n := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, "test", 2, false, 0, "", nil, 0, false, false)
-	// 2 valid files inserted (tiny skipped, .git skipped)
-	if n != 2 {
-		t.Errorf("loadAll returned %d, want 2", n)
-	}
-
-	counts, err := db.CountByLabel(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if counts["bad"] != 2 {
-		t.Errorf("bad count = %d, want 2", counts["bad"])
-	}
-}
-
-// TestLoadDirSkipsForagerSidecars verifies the load walk ingests the vendor
-// binary but never the forager metadata sidecars beside it — both the current
-// hidden ".<sha>.sidecar.json" form and the legacy bare "<sha>.json" form.
-func TestLoadDirSkipsForagerSidecars(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	binSHA := strings.Repeat("a", 64)
-	otherSHA := strings.Repeat("b", 64)
-	dir := t.TempDir()
-	host := filepath.Join(dir, "owasp-amass.github.io")
-	mustMkdirAll(t, host)
-	mustWriteFile(t, filepath.Join(host, binSHA+"-amass_Linux_amd64.zip"), []byte("real amass release binary bytes"))
-	mustWriteFile(t, filepath.Join(host, "."+binSHA+".sidecar.json"), []byte(`{"fetch_url":"https://example/x"}`))
-	mustWriteFile(t, filepath.Join(host, otherSHA+".json"), []byte(`{"fetch_url":"https://example/y"}`))
-
-	n := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "good"}}, "forager", 1, false, 0, "", nil, 0, false, false)
-	if n != 1 {
-		t.Errorf("loadAll returned %d, want 1 (only the binary, sidecars skipped)", n)
-	}
-
-	samples, err := db.SamplesByLabel(ctx, "good", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(samples) != 1 {
-		t.Fatalf("expected 1 good sample, got %d", len(samples))
-	}
-	if strings.HasSuffix(samples[0].Filename, ".json") {
-		t.Errorf("a sidecar .json was ingested as a sample: %q", samples[0].Filename)
-	}
-}
-
-// TestLoadDirReadsVendorSidecar verifies the walk reads a vendor binary's
-// sibling sidecar to fill url/feed on the row (the path supplies only
-// domain/ecosystem), so vendor provenance is recovered even without forager
-// direct-insert.
-func TestLoadDirReadsVendorSidecar(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	dir := t.TempDir()
-	host := filepath.Join(dir, "good", "foraged", "vendor", "owasp-amass.github.io")
-	mustMkdirAll(t, host)
-	content := []byte("real amass release binary content bytes")
-	sum := sha256.Sum256(content)
-	sha := hex.EncodeToString(sum[:])
-	mustWriteFile(t, filepath.Join(host, sha+"-amass_Linux_amd64.zip"), content)
-	url := "https://github.com/owasp-amass/amass/releases/download/v4.2.0/amass_Linux_amd64.zip"
-	mustWriteFile(t, filepath.Join(host, "."+sha+".sidecar.json"),
-		fmt.Appendf(nil, `{"fetch_url":%q,"source":"amass","hostname":"owasp-amass.github.io"}`, url))
-
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "good"}}, "forager", 1, false, 0, "", nil, 0, false, false)
-
-	got, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
-	if got == nil {
-		t.Fatal("vendor binary not inserted")
-	}
-	if got.URL != url {
-		t.Errorf("URL = %q, want %q (from sidecar)", got.URL, url)
-	}
-	if got.Feed != "amass" {
-		t.Errorf("Feed = %q, want amass (from sidecar)", got.Feed)
-	}
-	if got.Domain != "owasp-amass.github.io" {
-		t.Errorf("Domain = %q, want owasp-amass.github.io", got.Domain)
-	}
-	if got.Source != "forager" {
-		t.Errorf("Source = %q, want forager", got.Source)
-	}
-}
-
-func TestLoadDirWithCache(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openHashCache(ctx, cachePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cache.close(ctx)
-
-	dir := t.TempDir()
-	mustWriteFile(t, filepath.Join(dir, "sample.bin"), []byte("sample content!!"))
-
-	// First load: cache miss, hashes file.
-	s1 := &loadProgress{}
-	s1.analyzeDurationMin.Store(math.MaxInt64)
-	n1 := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, cache, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
-	if n1 != 1 {
-		t.Errorf("first load = %d, want 1", n1)
-	}
-
-	// Second load: cache hit, same hash → duplicate skipped.
-	s2 := &loadProgress{}
-	s2.analyzeDurationMin.Store(math.MaxInt64)
-	n2 := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, cache, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
-	if n2 != 1 { // 1 total (0 inserted + 1 skipped)
-		t.Errorf("second load = %d, want 1", n2)
-	}
-}
-
-// A batch postdoc cannot classify is skipped, not fatal: reconciliation still
-// runs and retires a file that is really gone.
-func TestLoadReconcilesPastClassifyFailure(t *testing.T) {
-	ctx := t.Context()
-	db, err := hopper.Open(ctx, filepath.Join(t.TempDir(), "test.db"), "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	root := t.TempDir()
-	good := filepath.Join(root, "good")
-	if err := os.Mkdir(good, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sha := strings.Repeat("a", 64)
-	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: sha, Path: "good/gone.bin", Label: "good"}); err != nil {
-		t.Fatal(err)
-	}
-
-	// A file the cache does not know, which postdoc then fails to classify.
-	mustWriteFile(t, filepath.Join(good, "new.bin"), []byte("an unclassified sample"))
-	original := classifyFiles
-	classifyFiles = func(context.Context, []string) (map[string]string, error) {
-		return nil, errors.New("injected classify failure")
-	}
-	t.Cleanup(func() { classifyFiles = original })
-
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil,
-		[]struct{ dir, label string }{{good, "good"}},
-		"test", 1, false, 0, "", nil, 0, false, false)
-	got, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Skip != "missing" {
-		t.Fatalf("skip = %q after a skipped classify batch, want missing: reconcile must still run", got.Skip)
-	}
-}
-
 func TestPostdocClassify(t *testing.T) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "postdoc")
@@ -1458,448 +597,6 @@ func TestValidateRequiredMountsFailsClosed(t *testing.T) {
 	t.Cleanup(func() { mountPointProbe = original })
 	if err := validateRequiredMounts(root, []string{"incoming"}); err == nil {
 		t.Fatal("expected an ordinary directory to fail the required-mount check")
-	}
-}
-
-func TestLoadDirMarkers(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	dir := t.TempDir()
-	mustWriteFile(t, filepath.Join(dir, "malware.bin"), []byte("malicious payload!"))
-	mustWriteFile(t, filepath.Join(dir, "._malware.bin.BENIGN"), nil)
-
-	sm := &loadProgress{}
-	sm.analyzeDurationMin.Store(math.MaxInt64)
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
-
-	// The sample should be flipped to "good" with skip="misclassified".
-	samples, err := db.SamplesByLabel(ctx, "good", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(samples) != 1 {
-		t.Fatalf("expected 1 good sample, got %d", len(samples))
-	}
-	if samples[0].Skip != "misclassified" {
-		t.Errorf("skip = %q, want misclassified", samples[0].Skip)
-	}
-	if samples[0].MarkerMtime == nil {
-		t.Fatalf("marker_mtime = nil, want set")
-	}
-}
-
-func TestLoadDirMarkersRefreshMarkerMtimeOnDuplicate(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	dir := t.TempDir()
-	samplePath := filepath.Join(dir, "malware.bin")
-	markerPath := filepath.Join(dir, "._malware.bin.BENIGN")
-	mustWriteFile(t, samplePath, []byte("malicious payload!"))
-	mustWriteFile(t, markerPath, nil)
-
-	first := time.Now().Add(-48 * time.Hour).UTC()
-	second := time.Now().Add(-24 * time.Hour).UTC()
-	if err := os.Chtimes(markerPath, first, first); err != nil {
-		t.Fatal(err)
-	}
-
-	sm := &loadProgress{}
-	sm.analyzeDurationMin.Store(math.MaxInt64)
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
-
-	samples, err := db.SamplesByLabel(ctx, "good", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(samples) != 1 || samples[0].MarkerMtime == nil {
-		t.Fatalf("expected first marker_mtime to be set, got %+v", samples)
-	}
-
-	if err := os.Chtimes(markerPath, second, second); err != nil {
-		t.Fatal(err)
-	}
-	sm = &loadProgress{}
-	sm.analyzeDurationMin.Store(math.MaxInt64)
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
-
-	samples, err = db.SamplesByLabel(ctx, "good", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(samples) != 1 || samples[0].MarkerMtime == nil {
-		t.Fatalf("expected refreshed marker_mtime to be set, got %+v", samples)
-	}
-	if !samples[0].MarkerMtime.Equal(second) {
-		t.Fatalf("marker_mtime = %v, want %v", samples[0].MarkerMtime.UTC(), second)
-	}
-}
-
-// TestLoadRehabilitatesAfterMarkerRemoved exercises the full load path twice:
-// a good/ file with a .BAD marker is flipped to bad and quarantined
-// (skip=misclassified), then the same content is re-observed in bad/ with no
-// marker, which must rehabilitate it into a clean bad training sample.
-func TestLoadRehabilitatesAfterMarkerRemoved(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "rehab.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	content := []byte("identical payload observed across two pools!")
-
-	// Phase 1: good/ file carrying a .BAD marker → flips to bad, quarantined.
-	goodDir := t.TempDir()
-	mustWriteFile(t, filepath.Join(goodDir, "x.bin"), content)
-	mustWriteFile(t, filepath.Join(goodDir, "._x.bin.BAD"), nil)
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{goodDir, "good"}}, "test", 1, false, 0, "", nil, 0, false, false)
-
-	flipped, err := db.SamplesByLabel(ctx, "bad", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(flipped) != 1 {
-		t.Fatalf("after marker flip: got %d bad samples, want 1", len(flipped))
-	}
-	if flipped[0].Skip != "misclassified" || flipped[0].LabelSource != "marker" {
-		t.Fatalf("after marker flip: skip=%q source=%q, want misclassified/marker", flipped[0].Skip, flipped[0].LabelSource)
-	}
-	sha := flipped[0].SHA256
-
-	// Phase 2: same content now in bad/ with no marker → rehabilitate.
-	badDir := t.TempDir()
-	mustWriteFile(t, filepath.Join(badDir, "x.bin"), content)
-	loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil, []struct{ dir, label string }{{badDir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
-
-	got, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Label != "bad" || got.Skip != "" || got.LabelSource != "test" {
-		t.Errorf("after rehabilitation: label=%q skip=%q source=%q, want bad/\"\"/test",
-			got.Label, got.Skip, got.LabelSource)
-	}
-}
-
-func TestHashFileMarkerBadOnGood(t *testing.T) {
-	dir := t.TempDir()
-
-	// BAD marker on a good-labeled file → flip to bad + misclassified.
-	samplePath := filepath.Join(dir, "legit.bin")
-	mustWriteFile(t, samplePath, []byte("sample content!"))
-	mustWriteFile(t, filepath.Join(dir, "._legit.bin.BAD"), nil)
-
-	hr, err := hashFile(t.Context(), labeledPath{path: samplePath, label: "good"}, "harvest", nil, nil)
-	if err != nil {
-		t.Fatalf("hashFile: %v", err)
-	}
-	sample := hr.sample
-
-	label := "good"
-	if marker := checkMarker(samplePath); marker != "" {
-		if (label == "bad" && marker == "benign") || (label == "good" && marker == "bad") {
-			sample.Label = marker
-			if marker == "benign" {
-				sample.Label = "good"
-			}
-			sample.LabelSource = "marker"
-			sample.Skip = "misclassified"
-		}
-	}
-
-	if sample.Label != "bad" {
-		t.Errorf("after marker: label = %q, want %q", sample.Label, "bad")
-	}
-	if sample.LabelSource != "marker" {
-		t.Errorf("after marker: label_source = %q, want %q", sample.LabelSource, "marker")
-	}
-	if sample.Skip != "misclassified" {
-		t.Errorf("after marker: skip = %q, want %q", sample.Skip, "misclassified")
-	}
-}
-
-func TestReviewCommands(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "review-test.db")
-	db := mustOpenDB(t, ctx, dbPath)
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	type fixture struct {
-		s      *hopper.Sample
-		traits string
-	}
-	for _, fx := range []fixture{
-		{
-			s: &hopper.Sample{
-				SHA256:      "fp",
-				Source:      "test",
-				Label:       "good",
-				LabelSource: "test",
-				Score:       90,
-				Path:        "/samples/good/fp",
-			},
-			traits: `{"l":5,"c":1.0}`, // hostile -> triggers detection for FP
-		},
-		{
-			s: &hopper.Sample{
-				SHA256:      "fn",
-				Source:      "test",
-				Label:       "bad",
-				LabelSource: "test",
-				Score:       20,
-				Path:        "/samples/bad/fn",
-			},
-		},
-		{
-			s: &hopper.Sample{
-				SHA256:      "br",
-				Source:      "test",
-				Label:       "good",
-				LabelSource: "marker",
-				Skip:        "misclassified",
-				Score:       90,
-				Path:        "/samples/bad/br",
-			},
-			traits: `{"l":5,"c":1.0}`, // hostile -> qualifies for benign-review
-		},
-		{
-			s: &hopper.Sample{
-				SHA256:      "mr",
-				Source:      "test",
-				Label:       "bad",
-				LabelSource: "marker",
-				Skip:        "misclassified",
-				Score:       20,
-				Path:        "/samples/good/mr",
-			},
-			// no traits -> max_crit=0, suspicious_count=0, qualifies for bad-review
-		},
-	} {
-		sample := fx.s
-		if err := db.InsertSample(ctx, sample); err != nil {
-			t.Fatal(err)
-		}
-		result := fmt.Appendf(nil, `{"fs":[{"sha":%q,"type":"elf","x":%d,"dp":0,"ts":[%s]}]}`,
-			sample.SHA256, sample.Score, fx.traits)
-		if err := db.UpdateCleaveResult(ctx, sample.SHA256, result, nil, ""); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	tests := []struct {
-		want string
-		args []string
-	}{
-		{want: "fp", args: []string{"hopper", "false-positives", "-db", dbPath, "-threshold", "85"}},
-		{want: "fn", args: []string{"hopper", "false-negatives", "-db", dbPath, "-threshold", "25"}},
-		{want: "br", args: []string{"hopper", "benign-review", "-db", dbPath, "-threshold", "85"}},
-		{want: "mr", args: []string{"hopper", "bad-review", "-db", dbPath, "-threshold", "25"}},
-	}
-
-	for _, tt := range tests {
-		out := captureStdout(t, func() {
-			withArgs(tt.args, func() {
-				if err := run(ctx); err != nil {
-					t.Fatalf("run(%v): %v", tt.args[1], err)
-				}
-			})
-		})
-		if !strings.Contains(out, tt.want) {
-			t.Fatalf("output for %v = %q, want substring %q", tt.args[1], out, tt.want)
-		}
-	}
-}
-
-func TestReviewFlushCommands(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "review-flush.db")
-	db := mustOpenDB(t, ctx, dbPath)
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	dir := t.TempDir()
-	benignPath := filepath.Join(dir, "marker-benign.bin")
-	badPath := filepath.Join(dir, "marker-bad.bin")
-	mustWriteFile(t, benignPath, []byte("malicious payload!"))
-	mustWriteFile(t, badPath, []byte("harmless content!"))
-	mustWriteFile(t, reviewMarkerPath("benign-review", benignPath), nil)
-	mustWriteFile(t, reviewMarkerPath("bad-review", badPath), nil)
-
-	type flushFixture struct {
-		s      *hopper.Sample
-		traits string
-	}
-	for _, fx := range []flushFixture{
-		{
-			s: &hopper.Sample{
-				SHA256:      "br-flush",
-				Source:      "test",
-				Label:       "good",
-				LabelSource: "marker",
-				Skip:        "misclassified",
-				Score:       90,
-				Path:        benignPath,
-			},
-			traits: `{"l":5,"c":1.0}`, // hostile -> benign-review
-		},
-		{
-			s: &hopper.Sample{
-				SHA256:      "mr-flush",
-				Source:      "test",
-				Label:       "bad",
-				LabelSource: "marker",
-				Skip:        "misclassified",
-				Score:       20,
-				Path:        badPath,
-			},
-			// no traits -> bad-review
-		},
-	} {
-		sample := fx.s
-		if err := db.InsertSample(ctx, sample); err != nil {
-			t.Fatal(err)
-		}
-		result := fmt.Appendf(nil, `{"fs":[{"sha":%q,"type":"elf","x":%d,"dp":0,"ts":[%s]}]}`,
-			sample.SHA256, sample.Score, fx.traits)
-		if err := db.UpdateCleaveResult(ctx, sample.SHA256, result, nil, ""); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	out := captureStdout(t, func() {
-		withArgs([]string{"hopper", "benign-review", "-db", dbPath, "-threshold", "85", "-flush"}, func() {
-			if err := run(ctx); err != nil {
-				t.Fatalf("run benign-review --flush: %v", err)
-			}
-		})
-	})
-	if !strings.Contains(out, "br-flush") {
-		t.Fatalf("benign-review flush output = %q, want br-flush", out)
-	}
-
-	out = captureStdout(t, func() {
-		withArgs([]string{"hopper", "bad-review", "-db", dbPath, "-threshold", "25", "-flush"}, func() {
-			if err := run(ctx); err != nil {
-				t.Fatalf("run bad-review --flush: %v", err)
-			}
-		})
-	})
-	if !strings.Contains(out, "mr-flush") {
-		t.Fatalf("bad-review flush output = %q, want mr-flush", out)
-	}
-
-	if _, err := os.Stat(reviewMarkerPath("benign-review", benignPath)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("benign marker still exists: %v", err)
-	}
-	if _, err := os.Stat(reviewMarkerPath("bad-review", badPath)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("bad marker still exists: %v", err)
-	}
-
-	br, err := db.SampleBySHA256(ctx, "br-flush")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if br.Label != "bad" || br.LabelSource != "flush" || br.Skip != "" {
-		t.Fatalf("benign-review flush sample = %+v, want label=bad label_source=flush skip=''", br)
-	}
-
-	mr, err := db.SampleBySHA256(ctx, "mr-flush")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mr.Label != "good" || mr.LabelSource != "flush" || mr.Skip != "" {
-		t.Fatalf("bad-review flush sample = %+v, want label=good label_source=flush skip=''", mr)
-	}
-}
-
-func TestCmdLoadHarvestMetadata(t *testing.T) {
-	useTestClassifier(t)
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "metadata.db")
-	data := t.TempDir()
-
-	badBytes := []byte("malicious package content")
-	badSum := sha256.Sum256(badBytes)
-	badSHA := hex.EncodeToString(badSum[:])
-	badPath := filepath.Join(data, "bad", "harvest", "opensourcemalware", "pypi", "evil.whl")
-	mustMkdirAll(t, filepath.Dir(badPath))
-	mustWriteFile(t, badPath, badBytes)
-	db := mustOpenDB(t, ctx, dbPath)
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.InsertSample(ctx, &hopper.Sample{
-		SHA256:      badSHA,
-		Source:      "harvest",
-		Filename:    "evil.whl",
-		Label:       "bad",
-		LabelSource: "harvest",
-		Path:        "bad/old/evil.whl",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-
-	goodBytes := []byte("benign package content")
-	goodSum := sha256.Sum256(goodBytes)
-	goodSHA := hex.EncodeToString(goodSum[:])
-	goodPath := filepath.Join(data, "good", "harvest", "npm", "safe.tgz")
-	mustMkdirAll(t, filepath.Dir(goodPath))
-	mustWriteFile(t, goodPath, goodBytes)
-
-	withArgs([]string{"hopper", "load", "-db", dbPath, "-data", data, "-workers", "2", "-postdoc", "", "-cleave", "cleave", "-pprof-addr", "", "-dashboard-addr", "", "-api-addr", ""}, func() {
-		if err := cmdLoad(ctx); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	db = mustOpenDB(t, ctx, dbPath)
-	defer db.Close()
-	bad, err := db.SampleBySHA256(ctx, badSHA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bad.Feed != "opensourcemalware" || bad.Ecosystem != "python" {
-		t.Fatalf("bad metadata feed/ecosystem = %q/%q, want opensourcemalware/python", bad.Feed, bad.Ecosystem)
-	}
-	good, err := db.SampleBySHA256(ctx, goodSHA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if good.Feed != "" || good.Ecosystem != "javascript" {
-		t.Fatalf("good metadata feed/ecosystem = %q/%q, want ''/javascript", good.Feed, good.Ecosystem)
 	}
 }
 
@@ -2244,43 +941,6 @@ func TestFillSampleProvenance(t *testing.T) {
 	}
 }
 
-// TestLoadAllPauseWalk pins the --pause-walk contract: with the flag set,
-// loadAll serves (and returns promptly in one-shot mode) without walking —
-// files sitting in the corpus directory are neither hashed nor inserted. The
-// flag exists for maintenance windows where hopper must stay up to run its
-// background index migration while shedding all walk-driven database load, so
-// an accidental walk here would defeat the flag exactly when it matters most.
-func TestLoadAllPauseWalk(t *testing.T) {
-	ctx := t.Context()
-
-	dbPath := filepath.Join(t.TempDir(), "test.db")
-	db, err := hopper.Open(ctx, dbPath, "hopper-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	dir := t.TempDir()
-	mustWriteFile(t, filepath.Join(dir, "malware1.bin"), []byte("malicious payload one"))
-	mustWriteFile(t, filepath.Join(dir, "malware2.bin"), []byte("malicious payload two"))
-
-	n := loadAll(ctx, func() {}, db, nil, newWorkerTracker(), nil, nil,
-		[]struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, true, false)
-	if n != 0 {
-		t.Errorf("loadAll with pauseWalk inserted %d samples, want 0", n)
-	}
-	byLabel, err := db.CountByLabel(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if total := byLabel["bad"] + byLabel["good"] + byLabel["unknown"]; total != 0 {
-		t.Errorf("pauseWalk load left %d samples in the DB, want 0 (%v)", total, byLabel)
-	}
-}
-
 func TestIsForagerTemp(t *testing.T) {
 	tests := []struct {
 		name string
@@ -2362,5 +1022,573 @@ func TestFillSampleProvenanceWheel(t *testing.T) {
 					tc.wantPURL, tc.wantVer, tc.wantPkg, tc.wantEcoSys)
 			}
 		})
+	}
+}
+
+func TestLoadDirWithCache(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+
+	api, _ := walkAPI(t)
+
+	cachePath := filepath.Join(t.TempDir(), "cache.db")
+	cache, err := openHashCache(ctx, cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.close(ctx)
+
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "sample.bin"), []byte("sample content!!"))
+
+	// First load: cache miss, hashes file.
+	s1 := &loadProgress{}
+	s1.analyzeDurationMin.Store(math.MaxInt64)
+	n1 := loadAll(ctx, func() {}, nil, newWorkerTracker(), api, cache, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
+	if n1 != 1 {
+		t.Errorf("first load = %d, want 1", n1)
+	}
+
+	// Second load: cache hit, same hash → duplicate skipped.
+	s2 := &loadProgress{}
+	s2.analyzeDurationMin.Store(math.MaxInt64)
+	n2 := loadAll(ctx, func() {}, nil, newWorkerTracker(), api, cache, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
+	if n2 != 1 { // 1 total (0 inserted + 1 skipped)
+		t.Errorf("second load = %d, want 1", n2)
+	}
+}
+
+// TestLoadRehabilitatesAfterMarkerRemoved exercises the full load path twice:
+// a good/ file with a .BAD marker is flipped to bad and quarantined
+// (skip=misclassified), then the same content is re-observed in bad/ with no
+// marker, which must rehabilitate it into a clean bad training sample.
+func TestLoadRehabilitatesAfterMarkerRemoved(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+	api, db := walkAPI(t)
+
+	content := []byte("identical payload observed across two pools!")
+
+	// Phase 1: good/ file carrying a .BAD marker → flips to bad, quarantined.
+	goodDir := t.TempDir()
+	mustWriteFile(t, filepath.Join(goodDir, "x.bin"), content)
+	mustWriteFile(t, filepath.Join(goodDir, "._x.bin.BAD"), nil)
+	loadAll(ctx, func() {}, nil, newWorkerTracker(), api, nil, []struct{ dir, label string }{{goodDir, "good"}}, "test", 1, false, 0, "", nil, 0, false, false)
+
+	flipped, err := db.SamplesByLabel(ctx, "bad", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(flipped) != 1 {
+		t.Fatalf("after marker flip: got %d bad samples, want 1", len(flipped))
+	}
+	if flipped[0].LabelSource != "marker" {
+		t.Fatalf("after marker flip: source=%q, want marker", flipped[0].LabelSource)
+	}
+	sha := flipped[0].SHA256
+
+	// Phase 2: same content now in bad/ with no marker → rehabilitate.
+	badDir := t.TempDir()
+	mustWriteFile(t, filepath.Join(badDir, "x.bin"), content)
+	loadAll(ctx, func() {}, nil, newWorkerTracker(), api, nil, []struct{ dir, label string }{{badDir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
+
+	got, err := db.SampleBySHA256(ctx, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Label != "bad" || got.LabelSource != "test" {
+		t.Errorf("after rehabilitation: label=%q source=%q, want bad/test", got.Label, got.LabelSource)
+	}
+}
+
+// TestLoadDirReadsVendorSidecar verifies the walk reads a vendor binary's
+// sibling sidecar to fill url/feed on the row (the path supplies only
+// domain/ecosystem), so vendor provenance is recovered even without forager
+// direct-insert.
+func TestLoadDirReadsVendorSidecar(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+
+	api, db := walkAPI(t)
+
+	dir := t.TempDir()
+	host := filepath.Join(dir, "good", "foraged", "vendor", "owasp-amass.github.io")
+	mustMkdirAll(t, host)
+	content := []byte("real amass release binary content bytes")
+	sum := sha256.Sum256(content)
+	sha := hex.EncodeToString(sum[:])
+	mustWriteFile(t, filepath.Join(host, sha+"-amass_Linux_amd64.zip"), content)
+	url := "https://github.com/owasp-amass/amass/releases/download/v4.2.0/amass_Linux_amd64.zip"
+	mustWriteFile(t, filepath.Join(host, "."+sha+".sidecar.json"),
+		fmt.Appendf(nil, `{"fetch_url":%q,"source":"amass","hostname":"owasp-amass.github.io"}`, url))
+
+	loadAll(ctx, func() {}, nil, newWorkerTracker(), api, nil, []struct{ dir, label string }{{dir, "good"}}, "forager", 1, false, 0, "", nil, 0, false, false)
+
+	got, err := db.SampleBySHA256(ctx, sha)
+	if err != nil {
+		t.Fatalf("SampleBySHA256: %v", err)
+	}
+	if got == nil {
+		t.Fatal("vendor binary not inserted")
+	}
+	if got.URL != url {
+		t.Errorf("URL = %q, want %q (from sidecar)", got.URL, url)
+	}
+	if got.Feed != "amass" {
+		t.Errorf("Feed = %q, want amass (from sidecar)", got.Feed)
+	}
+	if got.Source != "forager" {
+		t.Errorf("Source = %q, want forager", got.Source)
+	}
+}
+
+// TestLoadDirSkipsForagerSidecars verifies the load walk ingests the vendor
+// binary but never the forager metadata sidecars beside it — both the current
+// hidden ".<sha>.sidecar.json" form and the legacy bare "<sha>.json" form.
+func TestLoadDirSkipsForagerSidecars(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+
+	api, db := walkAPI(t)
+
+	binSHA := strings.Repeat("a", 64)
+	otherSHA := strings.Repeat("b", 64)
+	dir := t.TempDir()
+	host := filepath.Join(dir, "owasp-amass.github.io")
+	mustMkdirAll(t, host)
+	mustWriteFile(t, filepath.Join(host, binSHA+"-amass_Linux_amd64.zip"), []byte("real amass release binary bytes"))
+	mustWriteFile(t, filepath.Join(host, "."+binSHA+".sidecar.json"), []byte(`{"fetch_url":"https://example/x"}`))
+	mustWriteFile(t, filepath.Join(host, otherSHA+".json"), []byte(`{"fetch_url":"https://example/y"}`))
+
+	n := loadAll(ctx, func() {}, nil, newWorkerTracker(), api, nil, []struct{ dir, label string }{{dir, "good"}}, "forager", 1, false, 0, "", nil, 0, false, false)
+	if n != 1 {
+		t.Errorf("loadAll returned %d, want 1 (only the binary, sidecars skipped)", n)
+	}
+
+	samples, err := db.SamplesByLabel(ctx, "good", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(samples) != 1 {
+		t.Fatalf("expected 1 good sample, got %d", len(samples))
+	}
+	if strings.HasSuffix(samples[0].Path, ".json") {
+		t.Errorf("a sidecar .json was ingested as a sample: %q", samples[0].Path)
+	}
+}
+
+func TestLoadDirMarkers(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+
+	api, db := walkAPI(t)
+
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "malware.bin"), []byte("malicious payload!"))
+	mustWriteFile(t, filepath.Join(dir, "._malware.bin.BENIGN"), nil)
+
+	sm := &loadProgress{}
+	sm.analyzeDurationMin.Store(math.MaxInt64)
+	loadAll(ctx, func() {}, nil, newWorkerTracker(), api, nil, []struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, false, false)
+
+	// The sample should be flipped to "good", by the marker.
+	samples, err := db.SamplesByLabel(ctx, "good", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(samples) != 1 {
+		t.Fatalf("expected 1 good sample, got %d", len(samples))
+	}
+	if samples[0].LabelSource != "marker" {
+		t.Errorf("label source = %q, want marker", samples[0].LabelSource)
+	}
+}
+
+func TestLoadDir(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+
+	// Set up a temp SQLite DB.
+	api, db := walkAPI(t)
+
+	// Create sample files.
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "malware1.bin"), []byte("malicious payload one"))
+	mustWriteFile(t, filepath.Join(dir, "malware2.bin"), []byte("malicious payload two"))
+	mustWriteFile(t, filepath.Join(dir, "tiny"), []byte("x"))
+	mustMkdirAll(t, filepath.Join(dir, ".git"))
+	mustWriteFile(t, filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/main"))
+
+	shared := &loadProgress{}
+	shared.analyzeDurationMin.Store(math.MaxInt64)
+	n := loadAll(ctx, func() {}, nil, newWorkerTracker(), api, nil, []struct{ dir, label string }{{dir, "bad"}}, "test", 2, false, 0, "", nil, 0, false, false)
+	// 2 valid files inserted (tiny skipped, .git skipped)
+	if n != 2 {
+		t.Errorf("loadAll returned %d, want 2", n)
+	}
+
+	counts, err := db.CountByLabel(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["bad"] != 2 {
+		t.Errorf("bad count = %d, want 2", counts["bad"])
+	}
+}
+
+// TestLoadAllPauseWalk pins the --pause-walk contract: with the flag set,
+// loadAll serves (and returns promptly in one-shot mode) without walking —
+// files sitting in the corpus directory are neither hashed nor inserted. The
+// flag exists for maintenance windows where hopper must stay up to run its
+// background index migration while shedding all walk-driven database load, so
+// an accidental walk here would defeat the flag exactly when it matters most.
+func TestLoadAllPauseWalk(t *testing.T) {
+	ctx := t.Context()
+
+	api, db := walkAPI(t)
+
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "malware1.bin"), []byte("malicious payload one"))
+	mustWriteFile(t, filepath.Join(dir, "malware2.bin"), []byte("malicious payload two"))
+
+	n := loadAll(ctx, func() {}, nil, newWorkerTracker(), api, nil,
+		[]struct{ dir, label string }{{dir, "bad"}}, "test", 1, false, 0, "", nil, 0, true, false)
+	if n != 0 {
+		t.Errorf("loadAll with pauseWalk inserted %d samples, want 0", n)
+	}
+	byLabel, err := db.CountByLabel(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total := byLabel["bad"] + byLabel["good"] + byLabel["unknown"]; total != 0 {
+		t.Errorf("pauseWalk load left %d samples in the DB, want 0 (%v)", total, byLabel)
+	}
+}
+
+// A batch postdoc cannot classify is skipped, not fatal: reconciliation still
+// runs and retires a file that is really gone.
+func TestLoadReconcilesPastClassifyFailure(t *testing.T) {
+	ctx := t.Context()
+	api, db := walkAPI(t)
+
+	root := t.TempDir()
+	good := filepath.Join(root, "good")
+	if err := os.Mkdir(good, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sha := strings.Repeat("a", 64)
+	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: sha, Path: "good/gone.bin", Label: "good"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A file the cache does not know, which postdoc then fails to classify.
+	mustWriteFile(t, filepath.Join(good, "new.bin"), []byte("an unclassified sample"))
+	original := classifyFiles
+	classifyFiles = func(context.Context, []string) (map[string]string, error) {
+		return nil, errors.New("injected classify failure")
+	}
+	t.Cleanup(func() { classifyFiles = original })
+
+	loadAll(ctx, func() {}, nil, newWorkerTracker(), api, nil,
+		[]struct{ dir, label string }{{good, "good"}},
+		"test", 1, false, 0, "", nil, 0, false, false)
+	got, err := db.SampleBySHA256(ctx, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Path != "" {
+		t.Fatalf("path = %q after a skipped classify batch, want it retired: reconcile must still run", got.Path)
+	}
+}
+
+// TestLoadDirAttributesIncomingCorpus walks a corpus sample the way forager
+// leaves it — bytes and a .forage.json under incoming/forager, no direct
+// insert — and expects the row to carry the feed and url a direct insert of
+// the same sidecar would.
+func TestLoadDirAttributesIncomingCorpus(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+
+	api, db := walkAPI(t)
+
+	dir := t.TempDir()
+	content := []byte("virussign daily zip member bytes")
+	sum := sha256.Sum256(content)
+	sha := hex.EncodeToString(sum[:])
+	leaf := filepath.Join(dir, "incoming", "forager", "_unknown", "virussign.com", "virussign", sha)
+	mustMkdirAll(t, leaf)
+	artifact := filepath.Join(leaf, "virussign.com_f8c6.vir")
+	mustWriteFile(t, artifact, content)
+	url := "http://samples.virussign.com/samples/virussign.com_20260904_LimitedFree.zip"
+	mustWriteFile(t, artifact+sidecarSuffix, fmt.Appendf(nil,
+		`{"schema_version":"1.0","artifact":{"filename":"virussign.com_f8c6.vir","sha256":%q},`+
+			`"fetch":{"at":"2026-09-04T16:52:38Z","url":%q,"category":"bad","collector":"forager"},`+
+			`"feed":{"source_id":"virussign","format":"virussign.v1","url":%q,"at":"2026-09-04T05:07:50Z","status":"complete"}}`,
+		sha, url, url))
+
+	loadAll(ctx, func() {}, nil, newWorkerTracker(), api, nil, []struct{ dir, label string }{{dir, "unknown"}}, "fs", 1, false, 0, "", nil, 0, false, false)
+
+	got, err := db.SampleBySHA256(ctx, sha)
+	if err != nil {
+		t.Fatalf("SampleBySHA256: %v", err)
+	}
+	if got == nil {
+		t.Fatal("corpus sample not inserted")
+	}
+	if got.Feed != "virussign" || got.URL != url {
+		t.Errorf("feed/url = %q/%q, want virussign/%s", got.Feed, got.URL, url)
+	}
+}
+
+// loadSchema names a fresh verdict schema in the test database for cmdLoad to
+// create, dropped afterwards.
+func loadSchema(t *testing.T) (dsn, schema string) {
+	t.Helper()
+	dsn = strings.TrimSpace(os.Getenv("HOPPER_TEST_PG_DSN"))
+	if dsn == "" {
+		t.Skip("HOPPER_TEST_PG_DSN not set (a disposable Postgres database)")
+	}
+	if strings.Contains(dsn, "hopper-db") {
+		t.Fatal("HOPPER_TEST_PG_DSN names the production host; these tests write data")
+	}
+	schema = testSchema("load")
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Errorf("drop schema: %v", err)
+			return
+		}
+		defer conn.Close(ctx) //nolint:errcheck // test teardown
+		if _, err := conn.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
+			t.Errorf("drop schema: %v", err)
+		}
+	})
+	return dsn, schema
+}
+
+// seededCatalog creates the verdict tables in schema, for a test to seed
+// before cmdLoad runs.
+func seededCatalog(t *testing.T, dsn, schema string) catalog {
+	t.Helper()
+	st, pool, err := openStore(t.Context(), dsn, schema, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return catalog{t: t, st: st, pool: pool}
+}
+
+// loadedCatalog reads what cmdLoad recorded in schema.
+func loadedCatalog(t *testing.T, dsn, schema string) catalog {
+	t.Helper()
+	st, pool, err := openExistingStore(t.Context(), dsn, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return catalog{t: t, st: st, pool: pool}
+}
+
+func TestCmdLoadBothDirs(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+	dsn, schema := loadSchema(t)
+	badDir := t.TempDir()
+	goodDir := t.TempDir()
+	mustWriteFile(t, filepath.Join(badDir, "evil.bin"), []byte("malicious payload!"))
+	mustWriteFile(t, filepath.Join(goodDir, "safe.bin"), []byte("harmless content!"))
+
+	data := t.TempDir()
+	mustMkdir(t, filepath.Join(data, "bad"))
+	mustMkdir(t, filepath.Join(data, "good"))
+	mustRename(t, filepath.Join(badDir, "evil.bin"), filepath.Join(data, "bad", "evil.bin"))
+	mustRename(t, filepath.Join(goodDir, "safe.bin"), filepath.Join(data, "good", "safe.bin"))
+
+	withArgs([]string{"hopper", "load", "-db", dsn, "-store", schema, "-data", data, "-workers", "1", "-postdoc", "", "-cleave", "cleave", "-pprof-addr", "", "-dashboard-addr", "", "-api-addr", ""}, func() {
+		if err := cmdLoad(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	db := loadedCatalog(t, dsn, schema)
+	counts, err := db.CountByLabel(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["bad"] != 1 {
+		t.Errorf("bad = %d, want 1", counts["bad"])
+	}
+	if counts["good"] != 1 {
+		t.Errorf("good = %d, want 1", counts["good"])
+	}
+}
+
+func TestCmdLoadReviewedPools(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+	root := t.TempDir()
+	dsn, schema := loadSchema(t)
+	for _, pool := range []string{"inconclusive", "dual-use", "purgatory"} {
+		mustMkdirAll(t, filepath.Join(root, pool, "datasets"))
+		mustWriteFile(t, filepath.Join(root, pool, "datasets", "sample.bin"), []byte("reviewed sample from "+pool))
+	}
+	withArgs([]string{
+		"hopper", "load", "-db", dsn, "-store", schema, "-data", root,
+		"-postdoc", "", "-cleave", "unused-test-cleave", "-dashboard-addr", "", "-api-addr", "", "-no-cache",
+	}, func() {
+		if err := cmdLoad(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+	db := loadedCatalog(t, dsn, schema)
+	counts, err := db.CountByLabel(ctx)
+	if err != nil || counts["inconclusive"] != 2 || counts["dual-use"] != 1 || counts["purgatory"] != 0 {
+		t.Fatalf("loaded reviewed labels: %+v, %v", counts, err)
+	}
+}
+
+func TestCmdLoadIncoming(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+	dsn, schema := loadSchema(t)
+	data := t.TempDir()
+	mustMkdir(t, filepath.Join(data, "incoming"))
+	mustMkdir(t, filepath.Join(data, "incoming", "bad"))
+	mustMkdir(t, filepath.Join(data, "incoming", "bad", "foraged"))
+	mustWriteFile(t, filepath.Join(data, "incoming", "bad", "foraged", "fresh.bin"), []byte("new sample bytes"))
+
+	withArgs([]string{"hopper", "load", "-db", dsn, "-store", schema, "-data", data, "-workers", "1", "-postdoc", "", "-cleave", "cleave", "-pprof-addr", "", "-dashboard-addr", "", "-api-addr", "", "-no-cache"}, func() {
+		if err := cmdLoad(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	db := loadedCatalog(t, dsn, schema)
+	samples, err := db.SamplesByLabel(ctx, "unknown", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(samples) != 1 || !strings.HasPrefix(filepath.ToSlash(samples[0].Path), "incoming/bad/foraged/") {
+		t.Fatalf("incoming samples = %+v", samples)
+	}
+}
+
+func TestCmdLoadIntegration(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+	dsn, schema := loadSchema(t)
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "sample1.bin"), []byte("malicious content!"))
+	mustWriteFile(t, filepath.Join(dir, "sample2.bin"), []byte("another evil file!"))
+
+	data := t.TempDir()
+	mustMkdir(t, filepath.Join(data, "bad"))
+	mustRename(t, dir, filepath.Join(data, "bad", "test"))
+	withArgs([]string{"hopper", "load", "-db", dsn, "-store", schema, "-data", data, "-workers", "2", "-postdoc", "", "-cleave", "cleave", "-pprof-addr", "", "-dashboard-addr", "", "-api-addr", ""}, func() {
+		if err := cmdLoad(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	db := loadedCatalog(t, dsn, schema)
+	counts, err := db.CountByLabel(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["bad"] != 2 {
+		t.Errorf("bad count = %d, want 2", counts["bad"])
+	}
+	samples, err := db.SamplesByLabel(ctx, "bad", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range samples {
+		if filepath.IsAbs(s.Path) {
+			t.Fatalf("stored path %q is absolute, want relative", s.Path)
+		}
+		if !strings.HasPrefix(filepath.ToSlash(s.Path), "bad/test/") {
+			t.Fatalf("stored path %q, want under bad/test/", s.Path)
+		}
+	}
+}
+
+func TestCmdLoadGood(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+	dsn, schema := loadSchema(t)
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "benign.bin"), []byte("harmless content!"))
+
+	data := t.TempDir()
+	mustMkdir(t, filepath.Join(data, "good"))
+	mustRename(t, dir, filepath.Join(data, "good", "test"))
+	withArgs([]string{"hopper", "load", "-db", dsn, "-store", schema, "-data", data, "-workers", "1", "-postdoc", "", "-cleave", "cleave", "-pprof-addr", "", "-dashboard-addr", "", "-api-addr", "", "-no-cache"}, func() {
+		if err := cmdLoad(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	db := loadedCatalog(t, dsn, schema)
+	counts, err := db.CountByLabel(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["good"] != 1 {
+		t.Errorf("good count = %d, want 1", counts["good"])
+	}
+}
+
+func TestCmdLoadHarvestMetadata(t *testing.T) {
+	useTestClassifier(t)
+	ctx := t.Context()
+	dsn, schema := loadSchema(t)
+	data := t.TempDir()
+
+	badBytes := []byte("malicious package content")
+	badSum := sha256.Sum256(badBytes)
+	badSHA := hex.EncodeToString(badSum[:])
+	badPath := filepath.Join(data, "bad", "harvest", "opensourcemalware", "pypi", "evil.whl")
+	mustMkdirAll(t, filepath.Dir(badPath))
+	mustWriteFile(t, badPath, badBytes)
+	db := seededCatalog(t, dsn, schema)
+	if err := db.InsertSample(ctx, &hopper.Sample{
+		SHA256:      badSHA,
+		Source:      "harvest",
+		Filename:    "evil.whl",
+		Label:       "bad",
+		LabelSource: "harvest",
+		Path:        "bad/old/evil.whl",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.pool.Close()
+
+	goodBytes := []byte("benign package content")
+	goodSum := sha256.Sum256(goodBytes)
+	goodSHA := hex.EncodeToString(goodSum[:])
+	goodPath := filepath.Join(data, "good", "harvest", "npm", "safe.tgz")
+	mustMkdirAll(t, filepath.Dir(goodPath))
+	mustWriteFile(t, goodPath, goodBytes)
+
+	withArgs([]string{"hopper", "load", "-db", dsn, "-store", schema, "-data", data, "-workers", "2", "-postdoc", "", "-cleave", "cleave", "-pprof-addr", "", "-dashboard-addr", "", "-api-addr", ""}, func() {
+		if err := cmdLoad(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	db = loadedCatalog(t, dsn, schema)
+	bad, err := db.SampleBySHA256(ctx, badSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bad.Feed != "opensourcemalware" {
+		t.Fatalf("bad metadata feed = %q, want opensourcemalware", bad.Feed)
+	}
+	good, err := db.SampleBySHA256(ctx, goodSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if good.Feed != "" {
+		t.Fatalf("good metadata feed = %q, want none", good.Feed)
 	}
 }

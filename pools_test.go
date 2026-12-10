@@ -57,42 +57,6 @@ func TestBorrowZstdReaderConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// TestDecodeJSONFromPoolReuseIsSafe guards the assumption the buffer pool rests
-// on: a decoded value must not alias the pooled buffer, or a later decode would
-// silently rewrite an earlier caller's data.
-func TestDecodeJSONFromPoolReuseIsSafe(t *testing.T) {
-	type doc struct {
-		Name string          `json:"name"`
-		Raw  json.RawMessage `json:"raw"`
-	}
-	var first doc
-	if err := DecodeJSONFrom(strings.NewReader(`{"name":"alpha","raw":{"k":1}}`), &first); err != nil {
-		t.Fatalf("first: %v", err)
-	}
-	name, raw := first.Name, string(first.Raw)
-
-	for i := range 8 {
-		var other doc
-		body := `{"name":"` + strings.Repeat("z", 200+i) + `","raw":{"k":` + strings.Repeat("9", 50) + `}}`
-		if err := DecodeJSONFrom(strings.NewReader(body), &other); err != nil {
-			t.Fatalf("decode %d: %v", i, err)
-		}
-	}
-
-	if first.Name != name || string(first.Raw) != raw {
-		t.Errorf("first decode corrupted by reuse: name %q->%q raw %s->%s", name, first.Name, raw, first.Raw)
-	}
-}
-
-// TestDecodeJSONFromRejectsBadJSON keeps the error path intact — handleResult
-// distinguishes a truncated over-limit body from malformed input by this error.
-func TestDecodeJSONFromRejectsBadJSON(t *testing.T) {
-	var v map[string]any
-	if err := DecodeJSONFrom(strings.NewReader(`{"truncated":`), &v); err == nil {
-		t.Error("truncated document decoded without error")
-	}
-}
-
 // TestDecodeJSONFromSizeHints checks that a hint only affects allocation, never
 // the result — including hints that are wrong in either direction, since the
 // zstd path's hint is an estimate that cannot be verified before reading.
@@ -139,5 +103,41 @@ func TestDecodeJSONFromSizeHintDoesNotOverAllocate(t *testing.T) {
 		if buf.Cap() > MaxJSONSizeHint+(1<<20) {
 			t.Errorf("buffer capacity %d exceeds cap %d", buf.Cap(), MaxJSONSizeHint)
 		}
+	}
+}
+
+// TestDecodeJSONFromPoolReuseIsSafe guards the assumption the buffer pool rests
+// on: a decoded value must not alias the pooled buffer, or a later decode would
+// silently rewrite an earlier caller's data.
+func TestDecodeJSONFromPoolReuseIsSafe(t *testing.T) {
+	type doc struct {
+		Name string          `json:"name"`
+		Raw  json.RawMessage `json:"raw"`
+	}
+	var first doc
+	if err := DecodeJSONFromSize(strings.NewReader(`{"name":"alpha","raw":{"k":1}}`), 0, &first); err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	name, raw := first.Name, string(first.Raw)
+
+	for i := range 8 {
+		var other doc
+		body := `{"name":"` + strings.Repeat("z", 200+i) + `","raw":{"k":` + strings.Repeat("9", 50) + `}}`
+		if err := DecodeJSONFromSize(strings.NewReader(body), 0, &other); err != nil {
+			t.Fatalf("decode %d: %v", i, err)
+		}
+	}
+
+	if first.Name != name || string(first.Raw) != raw {
+		t.Errorf("first decode corrupted by reuse: name %q->%q raw %s->%s", name, first.Name, raw, first.Raw)
+	}
+}
+
+// TestDecodeJSONFromRejectsBadJSON keeps the error path intact — handleResult
+// distinguishes a truncated over-limit body from malformed input by this error.
+func TestDecodeJSONFromRejectsBadJSON(t *testing.T) {
+	var v map[string]any
+	if err := DecodeJSONFromSize(strings.NewReader(`{"truncated":`), 0, &v); err == nil {
+		t.Error("truncated document decoded without error")
 	}
 }

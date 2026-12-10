@@ -75,8 +75,13 @@ func TestHealth(t *testing.T) {
 	if n, err := st.Watermark(ctx); err != nil || n < 3 {
 		t.Errorf("watermark %d, %v", n, err)
 	}
-	if n, err := st.Scanned(ctx); err != nil || n != 1 {
-		t.Errorf("scanned %d, %v; want 1", n, err)
+	// The member judged inside the archive counts as analyzed too, though it
+	// was never scanned on its own.
+	if _, err := st.pool.Exec(ctx, `ANALYZE verdicts`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.Analyzed(ctx); err != nil || n != 2 {
+		t.Errorf("analyzed %d, %v; want the archive and its member", n, err)
 	}
 
 	// A cited file whose scan failed 8 times is never handed out again. It

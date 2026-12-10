@@ -14,15 +14,11 @@ import (
 
 // intakestore.go answers the producer-facing routes (/v1/intake/held,
 // /v1/intake/popular, provenance, the hot-pool drain feed, the ancestry
-// check, the cleave write-back) from whichever schema holds the corpus: the
-// verdict store when apiServer.results is set, the legacy tables otherwise.
+// check, the cleave write-back) from the verdict store.
 
 // provenance returns the capture sidecar stored for sha: nil when the file
 // has none, hopper.ErrNotFound when hopper has no such file.
 func (s *apiServer) provenance(ctx context.Context, sha string) ([]byte, error) {
-	if s.results == nil {
-		return s.db.ProvenanceBySHA256(ctx, sha)
-	}
 	digest, err := hex.DecodeString(sha)
 	if err != nil {
 		return nil, hopper.ErrNotFound
@@ -38,9 +34,6 @@ func (s *apiServer) provenance(ctx context.Context, sha string) ([]byte, error) 
 // reporting false when hopper has no such file. sample carries the sidecar
 // and the release it names (see uploadSample).
 func (s *apiServer) setProvenance(ctx context.Context, sample *hopper.Sample) (bool, error) {
-	if s.results == nil {
-		return s.db.SetProvenance(ctx, sample)
-	}
 	digest, err := hex.DecodeString(sample.SHA256)
 	if err != nil {
 		return false, fmt.Errorf("set provenance: %w", err)
@@ -50,9 +43,6 @@ func (s *apiServer) setProvenance(ctx context.Context, sample *hopper.Sample) (b
 
 // held returns the digests among shas whose bytes hopper can produce.
 func (s *apiServer) held(ctx context.Context, shas []string) ([]string, error) {
-	if s.results == nil {
-		return s.db.KnownSHA256(ctx, shas)
-	}
 	digests := make([][]byte, 0, len(shas))
 	for _, sha := range shas {
 		if d, err := hex.DecodeString(sha); err == nil {
@@ -72,9 +62,6 @@ func (s *apiServer) held(ctx context.Context, shas []string) ([]string, error) {
 
 // incoming returns a page of the hot pool's drain feed.
 func (s *apiServer) incoming(ctx context.Context, q hopper.IncomingQuery) ([]*hopper.IncomingLocation, error) {
-	if s.results == nil {
-		return s.db.OldestIncomingLocations(ctx, q)
-	}
 	if q.Class != hopper.IncomingUnknown && q.Class != hopper.IncomingClassified {
 		return nil, hopper.ErrNotFound
 	}
@@ -96,9 +83,6 @@ func (s *apiServer) incoming(ctx context.Context, q hopper.IncomingQuery) ([]*ho
 
 // setPopular records a popularity ranking.
 func (s *apiServer) setPopular(ctx context.Context, pkgs []hopper.PopularPackage) error {
-	if s.results == nil {
-		return s.db.SetPopularPackages(ctx, pkgs)
-	}
 	ranks := make([]store.Popular, len(pkgs))
 	for i, p := range pkgs {
 		ranks[i] = store.Popular{Name: p.PURLBase, Ecosystem: p.Ecosystem, Source: p.Source, Rank: p.Rank}
@@ -108,9 +92,6 @@ func (s *apiServer) setPopular(ctx context.Context, pkgs []hopper.PopularPackage
 
 // sightingsInAncestry checks a file and everything holding it for sightings.
 func (s *apiServer) sightingsInAncestry(ctx context.Context, sha string) (*hopper.SightingsAncestry, error) {
-	if s.results == nil {
-		return s.db.SightingsInAncestry(ctx, sha)
-	}
 	return hopper.SightingsInAncestryFromStore(ctx, s.results, sha)
 }
 

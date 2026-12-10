@@ -124,18 +124,6 @@ func TestLLMInputClaim(t *testing.T) {
 	}
 }
 
-// Without the verdict store the routes answer 501.
-func TestLLMInputNeedsVerdictStore(t *testing.T) {
-	mux := http.NewServeMux()
-	(&apiServer{tracker: newWorkerTracker()}).registerAPI(mux)
-	sha := strings.Repeat("a", 64)
-	for _, method := range []string{http.MethodPut, http.MethodGet} {
-		if w := serve(mux, method, llmInputPath(sha), strings.NewReader("x")); w.Code != http.StatusNotImplemented {
-			t.Errorf("%s without the verdict store: %d %s, want 501", method, w.Code, w.Body)
-		}
-	}
-}
-
 // A replica keeps no LLM inputs: it relays both routes to the primary, and
 // without a relay refuses them.
 func TestLLMInputOnReplica(t *testing.T) {

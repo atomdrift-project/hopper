@@ -19,7 +19,7 @@ collectors ──► hopper ──► postdoc workers
 
 ## What it provides
 
-- PostgreSQL and SQLite storage for samples, labels, provenance, and reports
+- PostgreSQL storage for samples, labels, provenance, verdicts, and reports
 - Pull-based jobs for horizontally scaled `postdoc worker` processes
 - A file and result API with worker liveness and retry handling
 - Local filesystem ingestion from `bad/`, `good/`, `sighted/`, `inconclusive/`, `dual-use/`, `pending/`, `review/`, and hot `incoming/` pools (legacy `purgatory/` remains readable)
@@ -31,12 +31,10 @@ collectors ──► hopper ──► postdoc workers
 - Go 1.25.4 or newer and CGO to build hopper
 - `postdoc` to classify files new to ingestion and for the default local
   analysis worker
-- PostgreSQL 17 or newer for production; several corpus operations use
-  `JSON_TABLE`
+- PostgreSQL 17 or newer; several corpus operations use `JSON_TABLE`
 
-SQLite is useful for development and small datasets. Production deployments
-should use PostgreSQL and normal database authentication, backup, and network
-controls.
+Production deployments should use normal database authentication, backup, and
+network controls.
 
 ## Build and test
 
@@ -82,12 +80,23 @@ canonical label and pool. Ingestion still discovers legacy `purgatory/` as
 all three retain the catalog label `unknown`, and moves between them preserve
 the complete suffix below the root. New API uploads land in `incoming/`.
 
-Then initialize SQLite and ingest it:
+Start a disposable local PostgreSQL instance (this needs PostgreSQL's
+`initdb`, `postgres`, `createdb`, and `pg_isready` tools) and create the
+schema:
 
 ```bash
-./hopper init --db samples.db
+./hopper serve --dir ~/.hopper --port 5433
+./hopper init --db postgres://localhost:5433/hopper
+```
+
+`hopper serve` uses trust authentication and is intended only for local
+development. Do not expose that database to a network.
+
+Then ingest the pool:
+
+```bash
 ./hopper load \
-  --db samples.db \
+  --db postgres://localhost:5433/hopper \
   --data ./samples \
   --local \
   --workers 1
@@ -100,17 +109,6 @@ carries one access policy: the API requires a bearer token, the dashboard has
 none — it is read-only, so keep it on a trusted network and never route the
 tunnel to it. `--local`, or `--dashboard-addr 127.0.0.1:8082`, binds it back to
 loopback for an SSH forward.
-
-To run a disposable local PostgreSQL instance instead, install PostgreSQL's
-`initdb`, `postgres`, `createdb`, and `pg_isready` tools, then run:
-
-```bash
-./hopper serve --dir ~/.hopper --port 5433
-./hopper init --db postgres://localhost:5433/hopper
-```
-
-`hopper serve` uses trust authentication and is intended only for local
-development. Do not expose that database to a network.
 
 ## Production outline
 
@@ -211,19 +209,9 @@ trimmed to the one release) and whose feed record names the dataset. The
 document's package name, version, PURL and tarball URL replace the walk's
 filename guesses. Only npm documents are understood today.
 
-Rows a walk wrote before this existed are repaired with
-`hopper backfill-dataset-metadata --data <root> [--path-prefix bad/datasets/]`:
-it pairs each provenance-less artifact with the document beside it and, with
-`--apply`, stores the sidecar and adopts its identity. `--purge` also runs the
-`dataset_metadata` cleanup stage, deleting the documents (and their exploded
-members) that were ingested as samples. Dry-run by default.
-
 ## Useful commands
 
 ```bash
-./hopper stats --db "$DATABASE_URL"
-./hopper false-positives --db "$DATABASE_URL"
-./hopper false-negatives --db "$DATABASE_URL"
 ./hopper rescan --db "$DATABASE_URL" <sha256>
 # Rescan Go module zips scanned before go_module was recognized, as operator
 # rescans in the verdict queue (newest first, 1000 per run by default;
@@ -231,7 +219,6 @@ members) that were ingested as samples. Dry-run by default.
 ./hopper rescan --db "$DATABASE_URL" --go-modules --dry-run
 ./hopper rescan --db "$DATABASE_URL" --go-modules --limit 1000
 ./hopper rescan --db "$DATABASE_URL" --good-with-hostile --before 2026-12-11 --dry-run
-./hopper import --from old.db --db "$DATABASE_URL"
 
 # Relabel by SHA-256. The master moves the bytes into the corrected pool
 # bucket and flips the label in one operation; nothing is uploaded.
@@ -248,33 +235,7 @@ HOPPER_PLAN_DSN="$DATABASE_URL" go test ./... -run TestPlanAudit -count=1
 ```
 
 The bare `./hopper` command prints the maintained command list, including
-triage, cleanup, backfill, and corpus-reconciliation operations.
-
-To migrate the old pool, deploy the new binary first, then pause corpus ingestion
-and other movers on the full corpus host. Run the preview and apply against the
-database paired with that host's complete data root:
-
-```bash
-./hopper migrate-purgatory --db "$DATABASE_URL" --data /data/samples --dry-run
-./hopper migrate-purgatory --db "$DATABASE_URL" --data /data/samples --apply
-```
-
-The migration moves every catalogued standalone `purgatory/` observation to
-`inconclusive/`, preserving its suffix and provenance sidecar. It repairs contained
-member paths, then renames remaining `purgatory` labels, including archive members
-and samples stored outside the old pool. Attribution, skip state, and historical
-audit records are preserved; the rename adds an audit event. Each file move and
-catalog update is resumable: re-run after an interruption. Missing bytes,
-destination collisions, or samples with a newer classification are reported as
-failures and left for repair; label renaming waits until location moves succeed.
-Inspect the migration logs for affected paths. Index any uncatalogued artifacts
-with the new binary before migrating. Once migration completes, resume ingestion
-and other movers. Run separately for independent corpus hosts/catalogs; database
-replication does not move files on a replica's filesystem.
-
-Existing samples default to `inconclusive`. Move confirmed dual-use samples into
-`dual-use` with an explicit ruling after reviewing their rationale; the migration
-does not infer which ones belong there.
+triage, relabeling, rescan and backfill operations.
 
 Collimator reads the verdict schema. Its per-route training-set export uses
 `samples_labeled_route` (`file_type, id` over the labeled corpus) and prism's
@@ -284,120 +245,6 @@ concurrently on an older primary. The replica-only training indexes that
 `hopper init -replica` once built on the legacy `public.samples` were retired on
 2026-11-28: those tables no longer replicate and nothing reads them.
 
-## Pruning recorded locations
-
-Run on the host holding the fully mounted sample tree. The default is a read-only
-preview; `--apply` is required to modify catalog rows.
-
-```sh
-hopper prune-locations --data /data/samples --dry-run --limit 10000
-hopper prune-locations --data /data/samples --checkpoint prune.json --apply
-hopper prune-locations --data /data/samples --checkpoint prune.json --apply --resume
-```
-
-Pruning has no per-SHA, label, archive or member occurrence caps. Valid
-observations are retained regardless of their number. Ingestion records new
-observations even if old `location-member-cap/` markers remain in the key/value
-table; those markers have no effect in the updated binaries. Removed cap flags
-and `--phase cap`/`--phase all` are rejected. `--phase obsolete` remains accepted.
-Deploy the updated ingestion binaries everywhere to stop old admission policies.
-
-Cleanup removes redundant observations whose outer file is proven absent. It
-preserves a child's final parent relationship, even if its archive is gone; a
-physical copy alone does not replace that traversal edge. It also preserves a
-standalone sample's final observation. These rows count as `protected`. It checks
-only the file before the first `!!`, never archive members. URLs, paths outside
-the data root, and stat errors other than absence are preserved.
-
-An absent member path can belong to an archive that moved. When the parent SHA
-has a recorded live copy, cleanup rebases the member and its primary path onto
-that copy. It matches the old prefix against recorded and retired archive paths;
-ambiguous prefixes are kept as `unmapped`. Incomplete parent lookups cannot prove
-absence and are also kept. Rebases preserve parent and relation type. Existing
-destinations only absorb a source when those fields match; conflicts preserve
-the source. `rebase_duplicates` estimates merges into compatible destinations
-that already exist; `rebase_conflicts` reports preserved incompatible targets.
-Other rebases repair paths without reducing the row count.
-
-Use repeatable `--require-mount LABEL` flags for required pool mounts.
-Independently, absent paths under missing or empty pool directories are kept as
-uncheckable (`pool_guarded`). Apply refreshes absence before mutations and
-refuses a batch when more than `--max-obsolete-fraction` (default 40%) of that
-batch or the pass is obsolete, provided there are more than 50 victims. Preview
-reports `safety_trips` instead of stopping. `--force` disables this missing-file
-safety threshold after mount verification; relationship protection still applies.
-This threshold and `--batch`/`--limit` control execution, never retention of valid
-observations. Apply validates and locks source rows and rechecks the surviving
-relationship in each deletion transaction. Preview may overestimate removals
-across batches because it does not delete earlier batches.
-
-**Wait for disk deduplication and archive moves to finish before applying.**
-The obsolete pass does not hold filesystem move locks. It removes no files,
-labels, analysis or samples. Obsolete primary paths are replaced with usable
-retained locations. Without one, the primary keeps a retained relationship's
-path and parent and an empty skip becomes `missing`. Retired paths of SHAs that
-contain members are recorded in `sample_location_history` with reason `prune`
-so later member rebases remain possible. Removed leaf observations are not
-copied into history; metadata unique to obsolete observations is discarded.
-
-`--batch` bounds pages and transactions; `--limit` bounds rows inspected in this
-invocation. Checkpoints advance after completed batches and retain the initial
-upper location-ID boundary. Newer IDs are deferred. Start recurring sweeps
-without `--resume` to revisit previously checked paths. Preview checkpoints
-cannot be resumed in apply mode. Earlier policy checkpoints must be replaced.
-
-## Deduplicating local top-level files
-
-Run on the host holding the sample tree:
-
-```sh
-hopper dedupe-locations --data /data/samples --db "$DSN" --dry-run
-hopper dedupe-locations --data /data/samples --db "$DSN" --consolidate --dry-run
-hopper dedupe-locations --data /data/samples --db "$DSN" --consolidate
-```
-
-By default, duplicate top-level files on the same filesystem become hard links;
-all paths and labels remain. Separate ZFS datasets count as separate filesystems.
-The command trusts the database SHA256 and matching file sizes; it checks inode
-identity and modification times without reading sample contents. Use `--verify`
-to rehash bytes before replacement. Already shared inodes require no writes.
-
-With `--consolidate`, copies on other filesystems are retired in favor of the
-oldest present location in the sample's resolved label directory. Age means
-`first_seen_at`, with path as a tie-breaker, rather than file mtime. Conflicted
-classifications and samples without a matching location remain unconsolidated.
-Workflow locations (`incoming`, `pending`, `review`) are retained. Same-filesystem
-paths remain, including paths in different label directories; hard linking does
-not resolve their classification conflicts.
-
-Before removing a copy, Hopper checks both files' metadata, applies the existing sidecar
-merge policy, repairs primary and archive-member paths, and records the retired
-physical location. Interrupted moves can be retried. Dry runs do not hash files,
-so their counts and byte savings are estimates. ZFS snapshots may delay space
-recovery. Use `--limit` for a bounded trial, `--batch` for database page size, and
-`--after` with the reported SHA to resume. `--workers` defaults to four concurrent
-sample groups; `--workers 1` processes them serially. A failed batch retains the
-previous resume cursor so completed work can be safely retried. Finish disk deduplication before obsolete-location pruning. The per-file
-occurrence cap preserves every recorded physical copy.
-
-Moves and hard-link deduplication share up to 256 advisory lock files named
-`.hopper-move-lock-XX` in the data root. These are ignored by the corpus walker
-and serialize operations on the same SHA across processes, including moves in
-opposite directions. Their count is fixed rather than growing with the corpus.
-
-For scheduled runs, `scripts/master/dedupe-weekly.py` invokes a prebuilt binary
-with `--consolidate`, captures progress in a dated output file, and records the
-latest PID and exit status in its state directory. It uses a process lock to
-skip overlapping runs. `--initial-pid-file` also guards an initial sweep started
-outside the wrapper; `--check` validates the configuration without starting work.
-Cron should invoke the wrapper with absolute paths and run as the corpus owner.
-The installed smaug schedule is Sunday at 03:00 local time. Inspect it with
-`crontab -l`; logs and `weekly-dedupe.json` live in
-`/home/t/.local/state/hopper/`. Each weekly run starts from the beginning so it
-can find duplicates introduced anywhere in the SHA range; already shared inodes
-require no hashing or writes.
-
-
 ## Gauntlet history
 
 `POST /v1/gauntlet/runs` accepts a bounded, complete run envelope and answers
@@ -406,11 +253,9 @@ every scanner verdict, in the verdict schema when the results store is
 configured. Identical replays are no-ops; conflicting immutable content returns
 409. The authenticated write follows the existing primary/replica relay policy.
 
-`hopper ingest-gauntlet --dsn /path/history.sqlite --input history.ndjson`
-imports the same envelopes directly, including into an otherwise empty database.
-Both SQLite and Postgres are supported. History has no foreign key to the live
-sample catalog and survives corpus pruning. `hopper import` transfers history
-and preserves Gauntlet review evidence keys.
+History has no foreign key to the live sample catalog and survives corpus
+pruning.
+
 
 `gauntlet_runs`, `gauntlet_samples`, and `gauntlet_results` preserve original
 observations. `gauntlet_withdrawals` stores later withdrawal facts independently

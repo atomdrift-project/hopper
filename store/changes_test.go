@@ -1,9 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -216,5 +218,146 @@ func TestPolicyOnlyUploadInvalidatesRootAndMember(t *testing.T) {
 	r.write(ctx, t, st)
 	if got := a.take(); len(got) != 0 {
 		t.Fatalf("unchanged policy announced %q", got)
+	}
+}
+
+// A rescan of the corpus under new rules rewrites most verdicts without
+// changing the severity any lookup is served. None of that is announced:
+// each announcement costs beamline a zone purge, and on 2026-12-09 these
+// rewrites queued some 170 flushes a second, crowding out the reviews.
+func TestRescanThatKeepsSeverityAnnouncesNothing(t *testing.T) {
+	rescan := func(r *result, n int) {
+		r.header = strings.NewReplacer(
+			`"ruleset":"r`+strconv.Itoa(n-1)+`"`, `"ruleset":"r`+strconv.Itoa(n)+`"`,
+			"T"+strconv.Itoa(13+n)+":00:00Z", "T"+strconv.Itoa(14+n)+":00:00Z").Replace(r.header)
+	}
+	for _, tc := range []struct {
+		name   string
+		before func(*result)
+		stored string // SQL run on the stored verdicts before the rescan
+		after  func(*testing.T, *result)
+	}{
+		{
+			name: "a level that moves inside its band",
+			after: func(t *testing.T, r *result) {
+				t.Helper()
+				setLevel(t, r, 20)
+			},
+		},
+		{
+			name: "another juror reaching the same class",
+			after: func(t *testing.T, r *result) {
+				t.Helper()
+				opinion(t, r.files[1], "verdict")["by"] = "ml"
+			},
+		},
+		{
+			name: "a legacy verdict given the default cutoff",
+			after: func(_ *testing.T, r *result) {
+				r.header = strings.Replace(r.header, `"level":25`, `"cutoff":25`, 1)
+			},
+		},
+		{
+			name:   "a cutoff stored under its earlier spelling",
+			before: func(r *result) { r.header = strings.Replace(r.header, `"level":25`, `"cutoff":3000`, 1) },
+			stored: `UPDATE verdicts SET summary = (summary - 'cutoff') || '{"default_fpr": 3000}' WHERE summary ? 'cutoff'`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := open(t)
+			ctx := t.Context()
+			r := archive()
+			if tc.before != nil {
+				tc.before(r)
+			}
+			r.write(ctx, t, st)
+			if tc.stored != "" {
+				if _, err := st.pool.Exec(ctx, tc.stored); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := listen(st, "package bytes", "script bytes")
+			rescan(r, 2)
+			if tc.after != nil {
+				tc.after(t, r)
+			}
+			if stats := r.write(ctx, t, st); stats.Verdicts == 0 && tc.after != nil {
+				t.Fatalf("the rescan rewrote no verdict, so it tests nothing: %+v", stats)
+			}
+			if got := a.take(); len(got) != 0 {
+				t.Errorf("announced %q, want nothing", got)
+			}
+		})
+	}
+}
+
+// opinion is the opinion key of a result file, as a map to change.
+func opinion(t *testing.T, file map[string]any, key string) map[string]any {
+	t.Helper()
+	m, ok := file[key].(map[string]any)
+	if !ok {
+		t.Fatalf("file has no %s opinion: %v", key, file)
+	}
+	return m
+}
+
+// setLevel gives both files of an archive() result the level fires_at.
+func setLevel(t *testing.T, r *result, fires int) {
+	t.Helper()
+	for _, f := range r.files {
+		opinion(t, f, "verdict")["fires_at"] = fires
+		opinion(t, f, "floor")["fires_at"] = fires
+	}
+}
+
+// A member whose own lookup is now served another severity is announced
+// with the artifact, and each says what it was served before and after.
+func TestSeverityChangeAnnouncedWithFromAndTo(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	r := archive()
+	r.write(ctx, t, st)
+	var got []Change
+	st.OnChange(func(_ context.Context, changes []Change) { got = append(got, changes...) })
+
+	// Level 600 at the default cutoff of 25 is past hostile and inside the
+	// suspicious band, which reaches 32 times the cutoff (800).
+	r.header = strings.NewReplacer(`"ruleset":"r1"`, `"ruleset":"r2"`, "T15:00:00Z", "T16:00:00Z").Replace(r.header)
+	setLevel(t, r, 600)
+	for _, f := range r.files {
+		opinion(t, f, "verdict")["class"] = "suspicious"
+		opinion(t, f, "floor")["class"] = "suspicious"
+	}
+	r.write(ctx, t, st)
+	want := map[string]bool{"package bytes": true, "script bytes": true}
+	for _, c := range got {
+		name := ""
+		for n := range want {
+			if bytes.Equal(c.SHA256, digestOf(n)) {
+				name = n
+			}
+		}
+		if name == "" || c.Why != "verdict" || c.From != "hostile" || c.To != "suspicious" {
+			t.Errorf("announced %+v (%s), want a verdict change from hostile to suspicious", c, name)
+		}
+		delete(want, name)
+	}
+	if len(want) != 0 {
+		t.Errorf("not announced: %v", want)
+	}
+}
+
+// A review's announcement says which review a lookup served before and after.
+func TestLabelChangeAnnouncedWithFromAndTo(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	world(ctx, t, st, with(base("convicted", "unknown"), func(f *fixture) { f.path = "pending/convicted" }))
+	var got []Change
+	st.OnChange(func(_ context.Context, changes []Change) { got = append(got, changes...) })
+	if ok, err := st.SetLabel(ctx, digestOf("convicted"), Relabel{Label: "bad", Source: "cyclotron:fallout"}); err != nil || !ok {
+		t.Fatalf("set label: %v, %v", ok, err)
+	}
+	if len(got) != 1 || got[0].Why != "label" || got[0].From != "none" || got[0].To != "bad" {
+		t.Errorf("announced %+v, want one label change from none to bad", got)
 	}
 }

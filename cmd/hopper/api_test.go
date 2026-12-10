@@ -1,22 +1,18 @@
 package main
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -487,55 +483,6 @@ func TestHandleHeartbeatRecordsTelemetryAndConvertsAges(t *testing.T) {
 	assertAge("LastErrorAt", ws.LastErrorAt, 5)
 }
 
-func TestReleaseOwnedDropsOnlyThisWorkersClaims(t *testing.T) {
-	wt := newWorkerTracker()
-	wt.workers["a"] = &workerStats{ActiveClaims: 2}
-	wt.workers["b"] = &workerStats{ActiveClaims: 1}
-	now := time.Now()
-	wt.claims["aa"] = claim{at: now, worker: "a", path: "a1.bin"}
-	wt.claims["ab"] = claim{at: now, worker: "a", path: "a2.bin"}
-	wt.claims["bb"] = claim{at: now, worker: "b", path: "b1.bin"}
-
-	// "bb" belongs to another worker and "zz" is not held at all: a release
-	// naming them must not touch either.
-	dropped := wt.releaseOwned("a", []string{"aa", "bb", "zz"})
-	if len(dropped) != 1 || dropped[0] != "aa" {
-		t.Fatalf("dropped = %v, want [aa]", dropped)
-	}
-	if _, held := wt.claims["aa"]; held {
-		t.Error("released claim is still held")
-	}
-	if c, held := wt.claims["bb"]; !held || c.worker != "b" {
-		t.Error("another worker's claim was released")
-	}
-	if got := wt.workers["a"].ActiveClaims; got != 1 {
-		t.Errorf("worker a ActiveClaims = %d, want 1", got)
-	}
-	if got := wt.workers["b"].ActiveClaims; got != 1 {
-		t.Errorf("worker b ActiveClaims = %d, want 1", got)
-	}
-	// Released is the numerator of the abandoned-work ratio, so it must count
-	// the claim actually dropped — not everything the release asked for.
-	if got := wt.workers["a"].Released; got != 1 {
-		t.Errorf("worker a Released = %d, want 1", got)
-	}
-	if got := wt.workers["b"].Released; got != 0 {
-		t.Errorf("worker b Released = %d, want 0", got)
-	}
-
-	// Idempotent: replaying the same release is a no-op, so a retry after a
-	// partial failure cannot double-decrement the counter.
-	if again := wt.releaseOwned("a", []string{"aa"}); len(again) != 0 {
-		t.Errorf("replayed release dropped %v, want none", again)
-	}
-	if got := wt.workers["a"].ActiveClaims; got != 1 {
-		t.Errorf("ActiveClaims after replay = %d, want 1", got)
-	}
-	if got := wt.workers["a"].Released; got != 1 {
-		t.Errorf("Released after replay = %d, want 1", got)
-	}
-}
-
 func TestHandleHeartbeatRejectsInvalidWorker(t *testing.T) {
 	api := &apiServer{tracker: newWorkerTracker()}
 	req := httptest.NewRequest(http.MethodGet, "/v1/work/heartbeat?worker=bad%20name", http.NoBody)
@@ -546,54 +493,6 @@ func TestHandleHeartbeatRejectsInvalidWorker(t *testing.T) {
 	}
 	if len(api.tracker.workers) != 0 {
 		t.Fatalf("invalid worker was recorded: %v", api.tracker.workers)
-	}
-}
-
-func TestWorkerToolParsingDistinguishesLegacyFromEmptyReport(t *testing.T) {
-	if tools, caps := parseWorkerTools(nil); tools != "" || caps != nil {
-		t.Fatalf("absent tools = %q/%v, want legacy nil capabilities", tools, caps)
-	}
-	tools, caps := parseWorkerTools([]string{""})
-	if tools != "" || caps == nil {
-		t.Fatalf("empty tools report = %q/%v, want present empty capability set", tools, caps)
-	}
-	if workerCanAnalyzeFileType("elf", caps) {
-		t.Fatal("empty capability set should not accept elf")
-	}
-}
-
-func TestWorkerCanAnalyzeFileTypeRequiresReportedTools(t *testing.T) {
-	tools := workerToolSet{"upx": true, "innoextract": true, "7z": true}
-	for _, ft := range []string{"elf", "pe", "macho", "java_class", "python_bytecode", "msi", "cab", "sevenz"} {
-		if !workerCanAnalyzeFileType(ft, &tools) {
-			t.Fatalf("fully equipped worker rejected %s", ft)
-		}
-	}
-
-	noUPX := workerToolSet{"innoextract": true, "7z": true}
-	if workerCanAnalyzeFileType("elf", &noUPX) || workerCanAnalyzeFileType("pe", &noUPX) {
-		t.Fatal("missing upx should block elf and pe")
-	}
-
-	noInno := workerToolSet{"upx": true, "7z": true}
-	if workerCanAnalyzeFileType("msi", &noInno) || workerCanAnalyzeFileType("pe", &noInno) {
-		t.Fatal("missing innoextract should block msi and pe")
-	}
-	if workerCanAnalyzeFile("ole_doc", "installers/setup.msi", &noInno) {
-		t.Fatal("missing innoextract should block MSI paths even when file type is OLE")
-	}
-
-	// No file type depends on any tool beyond upx, innoextract and 7z.
-	if !workerCanAnalyzeFileType("python", &tools) {
-		t.Fatal("fully equipped worker rejected python")
-	}
-
-	no7z := workerToolSet{"upx": true, "innoextract": true}
-	if !workerCanAnalyzeFileType("cab", &no7z) || !workerCanAnalyzeFileType("seven_z", &no7z) {
-		t.Fatal("missing 7z should not block library-backed 7z/cab archive formats")
-	}
-	if workerCanAnalyzeFileType("pe", &no7z) {
-		t.Fatal("missing 7z should block PE SFX formats")
 	}
 }
 
@@ -660,159 +559,6 @@ func TestFilterCandidatesBySlots(t *testing.T) {
 	}
 }
 
-// TestClaimJobsBigArchiveDistribution asserts efficient work distribution for
-// rare multi-GB archives against two quirks the audit surfaced:
-//  1. a small worker must never be handed a big archive (routing), and
-//  2. a capable worker must claim a pending big archive even on a tiny
-//     steady-state poll — not only on a large startup poll. Before Tier B, a
-//     count=1 poll sampled too narrow a random-pivot window to surface the rare
-//     ISO, so a busy worker would seldom claim it.
-func TestClaimJobsBigArchiveDistribution(t *testing.T) {
-	ctx := context.Background()
-	db, err := hopper.Open(ctx, filepath.Join(t.TempDir(), "t.db"), "hopper-test")
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-
-	// 200 ordinary small samples plus one rare 4 GiB ISO.
-	for i := range 200 {
-		sha := fmt.Sprintf("%064x", i)
-		if err := db.InsertSample(ctx, &hopper.Sample{
-			SHA256: sha, Source: "test", Label: "good", LabelSource: "test",
-			Path: "good/small/" + sha, SizeBytes: 1 << 20,
-		}); err != nil {
-			t.Fatalf("insert small %d: %v", i, err)
-		}
-	}
-	const isoSHA = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-	if err := db.InsertSample(ctx, &hopper.Sample{
-		SHA256: isoSHA, Source: "test", Label: "good", LabelSource: "test",
-		Path: "good/iso/big.iso", SizeBytes: 4 << 30,
-	}); err != nil {
-		t.Fatalf("insert iso: %v", err)
-	}
-
-	api := &apiServer{tracker: newWorkerTracker(), db: db}
-
-	// (1) A sub-16-slot worker draining small work one job at a time is never
-	// handed the ISO.
-	for i := range 50 {
-		jobs, err := api.claimJobs(ctx, "small", 1, nil, 0, 8, true)
-		if err != nil {
-			t.Fatalf("small claim %d: %v", i, err)
-		}
-		for _, j := range jobs {
-			if j.SHA256 == isoSHA {
-				t.Fatalf("small worker (8 slots) was handed the ISO")
-			}
-		}
-	}
-
-	// (2) A capable worker's first single-job poll claims the ISO up front,
-	// despite the tiny poll window.
-	jobs, err := api.claimJobs(ctx, "big", 1, nil, 0, 16, true)
-	if err != nil {
-		t.Fatalf("big claim: %v", err)
-	}
-	if len(jobs) != 1 || jobs[0].SHA256 != isoSHA {
-		t.Fatalf("capable worker's count=1 poll = %+v, want the ISO up front", jobs)
-	}
-}
-
-// TestClaimJobsUnservableTierFallsThrough pins the starvation bug: a
-// high-priority tier whose rows all fail validation must not consume the batch
-// and hide the tiers below it. In production the sighted tier — drained before
-// the main backlog, ordered FIFO by id — accumulated a head of rows whose bytes
-// were never fetched, and answered every poll from every worker with an empty
-// job list while 600k servable samples waited behind it.
-//
-// Staged here on the upload tier, which is drained first and, unlike the
-// backlog tier, selects on source rather than "never analyzed" — so the dead
-// rows are reached in a fixed order rather than wherever a random SHA pivot
-// happens to land.
-func TestClaimJobsUnservableTierFallsThrough(t *testing.T) {
-	ctx := context.Background()
-	db, err := hopper.Open(ctx, filepath.Join(t.TempDir(), "t.db"), "hopper-test")
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-
-	// A data root holding only the backlog sample. The upload rows point at
-	// paths that were never written — a citation whose artifact was never
-	// fetched, or a pool renamed out from under the stored paths.
-	root := t.TempDir()
-	pool := filepath.Join(root, "pending")
-	if err := os.MkdirAll(pool, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// serve resolves every allowed directory through EvalSymlinks before
-	// handing it to the API, and openKnownSampleFile compares against the
-	// resolved path; on macOS the temp root is itself a symlink.
-	resolvedPool, err := filepath.EvalSymlinks(pool)
-	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
-	}
-	const goodSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	body := []byte("servable")
-	if err := os.WriteFile(filepath.Join(pool, "real.bin"), body, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.InsertSample(ctx, &hopper.Sample{
-		SHA256: goodSHA, Source: "test", Label: "unknown", LabelSource: "test",
-		Path: "pending/real.bin", SizeBytes: int64(len(body)),
-	}); err != nil {
-		t.Fatalf("insert backlog sample: %v", err)
-	}
-	// Exactly as many dead rows as the poll asks for: enough to fill the batch
-	// on their own (which is what used to end the search), and none left over to
-	// reappear as backlog candidates and make the assertion depend on where the
-	// random SHA pivot lands.
-	const dead = 4
-	for i := range dead {
-		sha := fmt.Sprintf("%064x", i)
-		if err := db.InsertSample(ctx, &hopper.Sample{
-			SHA256: sha, Source: "upload", Label: "unknown", LabelSource: "test",
-			Path: fmt.Sprintf("pending/gone/%s", sha), SizeBytes: 512,
-		}); err != nil {
-			t.Fatalf("insert dead %d: %v", i, err)
-		}
-	}
-
-	api := &apiServer{
-		tracker: newWorkerTracker(), db: db,
-		dataRoot: root, allowedDirs: []string{resolvedPool},
-	}
-
-	jobs, err := api.claimJobs(ctx, "w", dead, nil, 0, 4, true)
-	if err != nil {
-		t.Fatalf("claim: %v", err)
-	}
-	if len(jobs) != 1 || jobs[0].SHA256 != goodSHA {
-		t.Fatalf("claim = %+v, want the one servable backlog sample", jobs)
-	}
-	if jobs[0].Tier != tierUnanalyzed {
-		t.Fatalf("tier = %q, want %q", jobs[0].Tier, tierUnanalyzed)
-	}
-
-	// Local disk is authoritative here, so the rows were marked on the way past
-	// and the tier drains instead of re-offering the same dead head forever.
-	cands, err := db.UploadCandidates(ctx, 64)
-	if err != nil {
-		t.Fatalf("upload candidates: %v", err)
-	}
-	if len(cands) != 0 {
-		t.Fatalf("upload tier still holds %d unservable rows, want 0", len(cands))
-	}
-}
-
 func TestTrimClientError(t *testing.T) {
 	in := "cleave failed:\n\n   Failed to load traits\tfrom /usr/local/share/litmus/traits due to many validation errors while parsing the installed bundle"
 	got := trimClientError(in)
@@ -833,257 +579,6 @@ func TestTrimClientErrorCountsRunes(t *testing.T) {
 	}
 	if !utf8.ValidString(got) {
 		t.Fatal("trimClientError() returned invalid UTF-8")
-	}
-}
-
-func TestHandleResultStoresAfterRequestContextCanceled(t *testing.T) {
-	ctx := context.Background()
-	db := mustOpenDB(t, ctx, t.TempDir()+"/hopper.db")
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-
-	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	if err := db.InsertSample(ctx, &hopper.Sample{
-		SHA256:      sha,
-		Source:      "test",
-		Path:        "bad/sample.bin",
-		Label:       "bad",
-		LabelSource: "test",
-	}); err != nil {
-		t.Fatalf("InsertSample: %v", err)
-	}
-
-	raw := json.RawMessage(`{"fs":[{"sha":"` + sha + `","type":"elf","dp":0}]}`)
-	body, err := json.Marshal(resultRequest{
-		SHA256: sha,
-		Worker: "worker1",
-		Raw:    raw,
-		ML:     json.RawMessage(`{}`),
-	})
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-
-	reqCtx, cancelReq := context.WithCancel(ctx)
-	cancelReq()
-	req := httptest.NewRequest(http.MethodPost, "/v1/work/result", bytes.NewReader(body)).WithContext(reqCtx)
-	rec := httptest.NewRecorder()
-	api := &apiServer{db: db, tracker: newWorkerTracker(), progress: &loadProgress{}}
-
-	api.handleResult(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-
-	sample, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
-	if len(sample.CleaveResult) == 0 {
-		t.Fatal("cleave result was not stored")
-	}
-}
-
-func TestHandleResultAcknowledgesAbsentSample(t *testing.T) {
-	sha := strings.Repeat("9", 64)
-	raw := json.RawMessage(`{"fs":[{"sha":"` + sha + `","type":"elf","dp":0}]}`)
-	body, err := json.Marshal(resultRequest{SHA256: sha, Worker: "worker1", Raw: raw, ML: json.RawMessage(`{}`)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	db := mustOpenDB(t, ctx, filepath.Join(t.TempDir(), "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	api := &apiServer{db: db, tracker: newWorkerTracker(), progress: &loadProgress{}}
-	req := httptest.NewRequest(http.MethodPost, "/v1/work/result", bytes.NewReader(body))
-	rec := httptest.NewRecorder()
-	api.handleResult(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	var response struct {
-		OK     bool `json:"ok"`
-		Stored bool `json:"stored"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
-		t.Fatal(err)
-	}
-	if !response.OK || response.Stored {
-		t.Fatalf("response = %+v, want ok=true stored=false", response)
-	}
-}
-
-// A second identical result must not be written again. The producer is told it
-// changed nothing, and the row is left exactly where the first store put it —
-// this is what makes the client-side currency probe reliable rather than
-// advisory, since only the store is ordered against other producers.
-func TestHandleResultSkipsAStoreThatWouldChangeNothing(t *testing.T) {
-	ctx := context.Background()
-	db := mustOpenDB(t, ctx, filepath.Join(t.TempDir(), "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	sha := strings.Repeat("c", 64)
-	if err := db.InsertSample(ctx, &hopper.Sample{
-		SHA256: sha, Source: "test", Path: "pending/sample.bin", Label: "unknown",
-	}); err != nil {
-		t.Fatalf("InsertSample: %v", err)
-	}
-	raw := json.RawMessage(`{"rev":"b8c1c","fs":[{"sha":"` + sha + `","type":"elf","dp":0}]}`)
-	body, err := json.Marshal(resultRequest{
-		SHA256: sha, Worker: "worker1", Raw: raw, ML: json.RawMessage(`{}`),
-	})
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-	api := &apiServer{db: db, tracker: newWorkerTracker(), progress: &loadProgress{}}
-	post := func() (int, bool) {
-		rec := httptest.NewRecorder()
-		api.handleResult(rec, httptest.NewRequest(http.MethodPost, "/v1/work/result", bytes.NewReader(body)))
-		// An ordinary store answers {"ok":true}; only a skipped one names
-		// `stored`, so an absent field is a store that happened.
-		response := struct {
-			OK     bool `json:"ok"`
-			Stored bool `json:"stored"`
-		}{Stored: true}
-		if rec.Code == http.StatusOK {
-			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
-				t.Fatalf("decode response: %v", err)
-			}
-			if !response.OK {
-				t.Fatalf("ok = false, body = %s", rec.Body.String())
-			}
-		}
-		return rec.Code, response.Stored
-	}
-
-	if code, _ := post(); code != http.StatusOK {
-		t.Fatalf("first store: status = %d", code)
-	}
-	first, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
-	if len(first.CleaveResult) == 0 {
-		t.Fatal("the first result must be stored")
-	}
-
-	code, stored := post()
-	if code != http.StatusOK {
-		t.Fatalf("second store: status = %d", code)
-	}
-	if stored {
-		t.Error("the same analysis at the same version must not be written twice")
-	}
-	second, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
-	if !second.AnalyzedAt.Equal(*first.AnalyzedAt) {
-		t.Errorf("analyzed_at moved on a store that wrote nothing: %v -> %v",
-			first.AnalyzedAt, second.AnalyzedAt)
-	}
-
-	// The analyzer moving is the whole point of the key: that store must land.
-	body = bytes.ReplaceAll(body, []byte(`"rev":"b8c1c"`), []byte(`"rev":"f6eaa"`))
-	if code, stored := post(); code != http.StatusOK || !stored {
-		t.Fatalf("a new analyzer version must be stored: status = %d stored = %v", code, stored)
-	}
-	third, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
-	if !third.AnalyzedAt.After(*first.AnalyzedAt) {
-		t.Errorf("analyzed_at did not move for a real re-analysis: %v -> %v",
-			first.AnalyzedAt, third.AnalyzedAt)
-	}
-}
-
-func TestHandleResultRejectsRootSHAMismatch(t *testing.T) {
-	ctx := context.Background()
-	db := mustOpenDB(t, ctx, filepath.Join(t.TempDir(), "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	claimed := strings.Repeat("a", 64)
-	reported := strings.Repeat("b", 64)
-	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: claimed, Path: "pending/sample.bin", Label: "unknown"}); err != nil {
-		t.Fatal(err)
-	}
-	body, err := json.Marshal(resultRequest{
-		SHA256: claimed,
-		Worker: "worker1",
-		Raw:    json.RawMessage(`{"fs":[{"sha":"` + reported + `","type":"elf","dp":0}]}`),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	api := &apiServer{db: db, tracker: newWorkerTracker(), progress: &loadProgress{}}
-	rec := httptest.NewRecorder()
-	api.handleResult(rec, httptest.NewRequest(http.MethodPost, "/v1/work/result", bytes.NewReader(body)))
-	if rec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	row, err := db.SampleBySHA256(ctx, claimed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(row.CleaveResult) != 0 {
-		t.Fatal("mismatched result was stored")
-	}
-}
-
-// TestHandleResultShedsLoadWhenSaturated verifies that with no ingestion slot
-// free the handler sheds load with 503 + Retry-After instead of reading and
-// buffering the body. A pre-filled cap-1 resultSem plus a cancelled request
-// context makes acquireResult take the ctx.Done path deterministically.
-func TestHandleResultShedsLoadWhenSaturated(t *testing.T) {
-	ctx := context.Background()
-	db := mustOpenDB(t, ctx, t.TempDir()+"/hopper.db")
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-
-	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	if err := db.InsertSample(ctx, &hopper.Sample{
-		SHA256: sha, Source: "test", Path: "bad/x.bin", Label: "bad", LabelSource: "test",
-	}); err != nil {
-		t.Fatalf("InsertSample: %v", err)
-	}
-
-	api := &apiServer{
-		db: db, tracker: newWorkerTracker(), progress: &loadProgress{},
-		resultSem: make(chan struct{}, 1),
-	}
-	api.resultSem <- struct{}{} // occupy the only slot
-
-	body, err := json.Marshal(resultRequest{SHA256: sha, Worker: "w", Raw: json.RawMessage(`{"fs":[]}`)})
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-	reqCtx, cancel := context.WithCancel(ctx)
-	cancel()
-	req := httptest.NewRequest(http.MethodPost, "/v1/work/result", bytes.NewReader(body)).WithContext(reqCtx)
-	rec := httptest.NewRecorder()
-
-	api.handleResult(rec, req)
-
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want 503; body = %s", rec.Code, rec.Body.String())
-	}
-	if rec.Header().Get("Retry-After") == "" {
-		t.Error("expected Retry-After header on shed response")
-	}
-	if s, err := db.SampleBySHA256(ctx, sha); err == nil && len(s.CleaveResult) != 0 {
-		t.Error("result was stored despite load shedding")
 	}
 }
 
@@ -1362,21 +857,6 @@ func TestSweepUploadTmp(t *testing.T) {
 // trimmed; harmless when other tests reference io/os/filepath.
 var _ = io.EOF
 
-// uploadAPI builds an apiServer wired to a real sqlite DB and a fresh data
-// root for exercising the full store path.
-func uploadAPI(t *testing.T) *apiServer {
-	t.Helper()
-	db, err := hopper.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"), "hopper-test")
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	if err := db.Migrate(context.Background()); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return &apiServer{tracker: newWorkerTracker(), dataRoot: t.TempDir(), db: db}
-}
-
 // multipartUpload encodes a provenance+file body. provFirst=false puts the file
 // part before the provenance part to exercise the ordering guard.
 func multipartUpload(t *testing.T, prov []byte, file []byte, provFirst bool) (body *bytes.Buffer, contentType string) {
@@ -1423,71 +903,6 @@ func validProvenance(t *testing.T, file []byte, claimedSHA string) []byte {
 	return b
 }
 
-func TestUploadRootFor(t *testing.T) {
-	t.Parallel()
-	prov := func(collector string) *hopper.Sidecar {
-		return &hopper.Sidecar{Fetch: hopper.Fetch{Collector: collector}}
-	}
-	for _, tc := range []struct {
-		name string
-		prov *hopper.Sidecar
-		want string
-	}{
-		// Worker dependency mirroring and `atomscan --hopper` both identify as
-		// "scan+<host>"; these are registry artifacts a promoting daemon may
-		// bless into the good pool.
-		{"worker mirror", prov("scan+galadriel"), uploadDirScan},
-		{"scan with no instance suffix", prov("scan"), uploadDirScan},
-		// Prism uploads are arbitrary user submissions: own tree, never
-		// auto-promoted.
-		{"prism", prov("prism"), uploadDirPrism},
-		{"forager", prov("forager+0a45da172e3f"), uploadDirForager},
-		// Everything else keeps the fallback root, including the deprecated
-		// raw-body path that carries no sidecar at all — unattributable bytes
-		// must not land in a tree a promoting daemon watches.
-		{"unknown collector", prov("somethingelse"), uploadDir},
-		{"no provenance", nil, uploadDir},
-		// A collector must not be able to steer itself into another tree by
-		// prefixing its name.
-		{"lookalike collector", prov("scanner+evil"), uploadDir},
-		{"empty collector", prov(""), uploadDir},
-	} {
-		if got := uploadRootFor(tc.prov); got != tc.want {
-			t.Errorf("%s: uploadRootFor = %q, want %q", tc.name, got, tc.want)
-		}
-	}
-}
-
-// A sha already stored in an upload tree must keep its directory when
-// re-uploaded, even by a producer that routes elsewhere now: re-sending the
-// same bytes is idempotent, not a second copy in a new tree that the row can
-// only point at one of. Rows outside the upload trees keep the old behavior of
-// landing in the producer's root.
-func TestUploadRootKeepsExistingUploadPath(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name     string
-		existing string
-		want     string // "" means: use the producer's root, not the existing dir
-	}{
-		{"current uploads row re-sent by scan", "incoming/uploads/ab/cd/pkg.tgz", "incoming/uploads/ab/cd"},
-		{"already in the scan tree", "incoming/scan/ab/cd/pkg.tgz", "incoming/scan/ab/cd"},
-		{"already in the prism tree", "incoming/prism/ab/cd/pkg.tgz", "incoming/prism/ab/cd"},
-		{"already in the forager tree", "incoming/forager/ab/cd/pkg.tgz", "incoming/forager/ab/cd"},
-		{"legacy uploads row", "unknown/uploads/ab/cd/pkg.tgz", "unknown/uploads/ab/cd"},
-		{"legacy scan row", "unknown/scan/ab/cd/pkg.tgz", "unknown/scan/ab/cd"},
-		{"legacy prism row", "unknown/prism/ab/cd/pkg.tgz", "unknown/prism/ab/cd"},
-		{"legacy forager row", "unknown/forager/ab/cd/pkg.tgz", "unknown/forager/ab/cd"},
-		{"promoted row", "good/foraged-promote/ab/cd/pkg.tgz", ""},
-		{"foraged row", "unknown/foraged/ab/cd/pkg.tgz", ""},
-		{"no path", "", ""},
-	} {
-		if got := existingUploadDir(tc.existing); got != tc.want {
-			t.Errorf("%s: reused dir = %q, want %q", tc.name, got, tc.want)
-		}
-	}
-}
-
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)
@@ -1504,47 +919,6 @@ func postUpload(t *testing.T, api *apiServer, body *bytes.Buffer, contentType st
 	w := httptest.NewRecorder()
 	api.handleUpload(w, r)
 	return w
-}
-
-func TestHandleUploadMultipartWithoutAuthorizationEnrichesRow(t *testing.T) {
-	t.Parallel()
-	api := uploadAPI(t)
-	file := []byte("malicious package bytes")
-	sum := sha256.Sum256(file)
-	sha := hex.EncodeToString(sum[:])
-
-	body, ct := multipartUpload(t, validProvenance(t, file, sha), file, true)
-	w := postUpload(t, api, body, ct)
-	if w.Code != http.StatusOK {
-		t.Fatalf("code=%d body=%s want 200", w.Code, w.Body.String())
-	}
-
-	got, err := api.db.SampleBySHA256(context.Background(), sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256: %v", err)
-	}
-	// Trust boundary: the producer's claims fill descriptive columns, but
-	// Source marks the upload boundary and Label is never taken from the claim.
-	if got.Source != "upload" {
-		t.Errorf("Source = %q, want upload", got.Source)
-	}
-	if got.Label != "unknown" {
-		t.Errorf("Label = %q, want unknown (claim must not set label)", got.Label)
-	}
-	if got.Ecosystem != "npm" || got.Package != "evil" || got.Version != "1.0.0" || got.Feed != "npm" {
-		t.Errorf("descriptive columns not populated from provenance: %+v", got)
-	}
-	if got.URL != "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz" {
-		t.Errorf("URL = %q, want the provenance fetch URL", got.URL)
-	}
-	// No PURL in this sidecar, so the bytes are keyed by digest under the
-	// producer's tree, with the fetch host as the only legible handle.
-	if want := "incoming/forager/sha/npmjs.org/" + sha[:2] + "/" + sha[2:4] + "/" + sha + "/evil-1.0.0.tgz"; got.Path != want {
-		t.Errorf("Path = %q, want %q", got.Path, want)
-	}
-	if got.Domain != "npmjs.org" {
-		t.Errorf("Domain = %q, want npmjs.org derived from the fetch URL", got.Domain)
-	}
 }
 
 // provenanceFrom builds an upload sidecar with an explicit collector and PURL,
@@ -1564,102 +938,27 @@ func provenanceFrom(t *testing.T, file []byte, sha, collector, purl string) []by
 	return b
 }
 
-// collidingPayloads returns two distinct payloads whose digests share the first
-// four hex digits — the whole of the upload shard key. With 65536 shards a pair
-// turns up within a few hundred probes.
-func collidingPayloads(t *testing.T) (first, second []byte) {
+// uploadAPI is an upload server over a disposable verdict store.
+func uploadAPI(t *testing.T) *apiServer {
 	t.Helper()
-	seen := make(map[string][]byte)
-	for i := range 1 << 20 {
-		payload := []byte("collision probe " + strconv.Itoa(i))
-		key := hexSHA256(payload)[:4]
-		if prev, ok := seen[key]; ok {
-			return prev, payload
-		}
-		seen[key] = payload
+	api, _, _ := verdictAPI(t)
+	api.dataRoot = t.TempDir()
+	return api
+}
+
+// mustUploadPath is where the store most recently saw sha.
+func mustUploadPath(t *testing.T, api *apiServer, sha string) string {
+	t.Helper()
+	l, err := api.results.LabelOf(t.Context(), digestOf(sha))
+	if err != nil || len(l.Paths) == 0 {
+		t.Fatalf("LabelOf(%s) = %+v, %v", sha, l, err)
 	}
-	t.Fatal("no shard collision found")
-	return nil, nil
+	return l.Paths[0]
 }
 
 func hexSHA256(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
-}
-
-// TestHandleUploadShardCollision proves two distinct digests that share a shard
-// prefix and a filename both survive with their own bytes. The legacy root is
-// keyed on sha[:4] alone, so a corpus full of common basenames ("index.js",
-// "setup.py") collides routinely; storing the second over the first would leave
-// the first row pointing at bytes whose digest it no longer describes.
-//
-// An unlisted collector is what routes these there — that root still receives
-// every producer hopper does not recognize.
-func TestHandleUploadShardCollision(t *testing.T) {
-	t.Parallel()
-	api := uploadAPI(t)
-	ctx := context.Background()
-
-	first, second := collidingPayloads(t)
-	upload := func(payload []byte) {
-		t.Helper()
-		prov := provenanceFrom(t, payload, hexSHA256(payload), "some-unlisted-tool", "")
-		body, ct := multipartUpload(t, prov, payload, true)
-		if w := postUpload(t, api, body, ct); w.Code != http.StatusOK {
-			t.Fatalf("upload: code=%d body=%s want 200", w.Code, w.Body.String())
-		}
-	}
-	upload(first)
-	upload(second)
-	if !strings.HasPrefix(mustUploadPath(t, api, hexSHA256(first)), "incoming/uploads/") {
-		t.Fatal("test precondition: an unlisted collector must route to the fallback root")
-	}
-
-	rows := make([]*hopper.Sample, 0, 2)
-	for _, payload := range [][]byte{first, second} {
-		row, err := api.db.SampleBySHA256(ctx, hexSHA256(payload))
-		if err != nil {
-			t.Fatalf("SampleBySHA256: %v", err)
-		}
-		rows = append(rows, row)
-	}
-	if rows[0].Path == rows[1].Path {
-		t.Fatalf("colliding digests share path %q; one sample's bytes were overwritten", rows[0].Path)
-	}
-	// The decisive check: the bytes on disk must hash to the digest their own
-	// row records. An overwrite leaves the survivor's content under both paths.
-	for _, row := range rows {
-		stored, err := os.ReadFile(filepath.Join(api.dataRoot, row.Path))
-		if err != nil {
-			t.Fatalf("read stored sample %s: %v", row.Path, err)
-		}
-		if got := hexSHA256(stored); got != row.SHA256 {
-			t.Errorf("file at %s hashes to %s, but its row records %s", row.Path, got, row.SHA256)
-		}
-	}
-
-	// Re-uploading known bytes must land on the existing path, not spawn a
-	// third qualified copy alongside it.
-	upload(first)
-	again, err := api.db.SampleBySHA256(ctx, hexSHA256(first))
-	if err != nil {
-		t.Fatalf("SampleBySHA256 after re-upload: %v", err)
-	}
-	if again.Path != rows[0].Path {
-		t.Errorf("re-upload moved sample from %q to %q", rows[0].Path, again.Path)
-	}
-	shard := filepath.Dir(filepath.Join(api.dataRoot, rows[0].Path))
-	entries, err := os.ReadDir(shard)
-	if err != nil {
-		t.Fatalf("read shard dir: %v", err)
-	}
-	if len(entries) != 2 {
-		names := make([]string, 0, len(entries))
-		for _, e := range entries {
-			names = append(names, e.Name())
-		}
-		t.Errorf("shard holds %d files %v, want exactly the 2 colliding samples", len(entries), names)
-	}
 }
 
 func TestHandleUploadRepairsExistingPathWithWrongBytes(t *testing.T) {
@@ -1696,15 +995,6 @@ func TestHandleUploadRepairsExistingPathWithWrongBytes(t *testing.T) {
 	if got := hexSHA256(stored); got != sha {
 		t.Fatalf("repaired path hashes to %s, want %s", got, sha)
 	}
-}
-
-func mustUploadPath(t *testing.T, api *apiServer, sha string) string {
-	t.Helper()
-	row, err := api.db.SampleBySHA256(context.Background(), sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256(%s): %v", sha, err)
-	}
-	return row.Path
 }
 
 // TestHandleUploadCoordinateCollision covers the one place the coordinate tier
@@ -1794,162 +1084,6 @@ func provenanceOnlyUpload(t *testing.T, prov []byte) (body *bytes.Buffer, conten
 		t.Fatalf("close writer: %v", err)
 	}
 	return &buf, mw.FormDataContentType()
-}
-
-// postDepResult posts a dependency verdict to /v1/work/result keyed by content sha,
-// with a real cleave report (fileType keeps StoreResult from deleting the row on
-// an empty FileType). Returns the stored cleave_result for difference checks.
-func postDepResult(t *testing.T, api *apiServer, sha, fileType string, lvl int) []byte {
-	t.Helper()
-	raw := json.RawMessage(`{"fs":[{"sha":"` + sha + `","type":"` + fileType + `","dp":0}]}`)
-	ml := json.RawMessage(`{"lvl":` + strconv.Itoa(lvl) + `}`)
-	body, err := json.Marshal(resultRequest{SHA256: sha, Worker: "worker1", Raw: raw, ML: ml})
-	if err != nil {
-		t.Fatalf("marshal result: %v", err)
-	}
-	r := httptest.NewRequest(http.MethodPost, "/v1/work/result", bytes.NewReader(body))
-	w := httptest.NewRecorder()
-	api.handleResult(w, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("post result: code=%d body=%s", w.Code, w.Body.String())
-	}
-	got, err := api.db.SampleBySHA256(context.Background(), sha)
-	if err != nil {
-		t.Fatalf("SampleBySHA256 after result: %v", err)
-	}
-	return got.CleaveResult
-}
-
-// TestDependencyMirrorAndRefresh drives hopper's real handlers through exactly
-// what scan does when it mirrors a fetched dependency and later re-scans it:
-//   - first discovery (forager-style sidecar with a Feed record + initial
-//     Registry, uploaded with bytes) stores content + provenance + findings;
-//   - a re-scan (provenance-only refresh carrying a new Registry and no Feed, then
-//     an updated verdict) refreshes the registry snapshot and the findings while
-//     preserving the original discovery feed — and never re-moves the bytes.
-func TestDependencyMirrorAndRefresh(t *testing.T) {
-	api := uploadAPI(t)
-	api.progress = &loadProgress{} // handleResult records progress
-	ctx := context.Background()
-
-	file := []byte("dependency tarball bytes")
-	sum := sha256.Sum256(file)
-	sha := hex.EncodeToString(sum[:])
-
-	feed := &hopper.MetadataRecord{
-		SourceID: "npm-firehose", Format: "npm.event",
-		URL: "https://npm/feed", Status: hopper.MetadataComplete,
-	}
-	base := hopper.Sidecar{
-		SchemaVersion: hopper.SidecarSchemaVersion,
-		Artifact:      hopper.Artifact{Filename: "foo-1.0.0.tgz", SHA256: sha, SizeBytes: int64(len(file))},
-		Package:       hopper.PackageRef{Ecosystem: "npm", Name: "foo", Version: "1.0.0", PURL: "pkg:npm/foo@1.0.0", Feed: "npm"},
-		Fetch:         hopper.Fetch{Collector: "forager+test", Category: "new", At: time.Now().UTC(), URL: "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz"},
-		Feed:          feed,
-		Registry: &hopper.MetadataRecord{
-			SourceID: "npm-old", Format: "npm.packument", URL: "https://registry.npmjs.org/foo",
-			Status: hopper.MetadataComplete, Record: json.RawMessage(`{"downloads_recent":100}`),
-		},
-	}
-
-	// --- First discovery: bytes + provenance. ---
-	body, ct := multipartUpload(t, mustJSON(t, &base), file, true)
-	if w := postUpload(t, api, body, ct); w.Code != http.StatusOK {
-		t.Fatalf("initial upload: code=%d body=%s", w.Code, w.Body.String())
-	}
-	if got, err := api.db.ProvenanceBySHA256(ctx, sha); err != nil || len(got) == 0 {
-		t.Fatalf("provenance not stored on discovery: err=%v len=%d", err, len(got))
-	}
-	if s0, err := api.db.SampleBySHA256(ctx, sha); err != nil || s0.PURLBase != "pkg:npm/foo" {
-		t.Fatalf("purl_base not projected: err=%v purl_base=%q", err, s0.PURLBase)
-	}
-
-	// First verdict.
-	firstResult := postDepResult(t, api, sha, "elf", -1)
-	if len(firstResult) == 0 {
-		t.Fatal("findings not stored on first pass")
-	}
-
-	// --- Re-scan: provenance-only refresh with a new registry and no feed. ---
-	refresh := base
-	refresh.Feed = nil // scan sends no discovery feed
-	refresh.Fetch.Collector = "scan+host"
-	refresh.Registry = &hopper.MetadataRecord{
-		SourceID: "npm-new", Format: "npm.packument", URL: "https://registry.npmjs.org/foo",
-		Status: hopper.MetadataComplete, Record: json.RawMessage(`{"downloads_recent":999,"deprecated":true}`),
-	}
-	body2, ct2 := provenanceOnlyUpload(t, mustJSON(t, &refresh))
-	if w := postUpload(t, api, body2, ct2); w.Code != http.StatusOK {
-		t.Fatalf("provenance refresh: code=%d body=%s", w.Code, w.Body.String())
-	}
-
-	// The discovery feed survives; the registry snapshot is refreshed.
-	raw, err := api.db.ProvenanceBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatalf("ProvenanceBySHA256 after refresh: %v", err)
-	}
-	var stored hopper.Sidecar
-	if err := json.Unmarshal(raw, &stored); err != nil {
-		t.Fatalf("unmarshal stored provenance: %v", err)
-	}
-	if stored.Feed == nil || stored.Feed.SourceID != "npm-firehose" {
-		t.Errorf("discovery feed not preserved across refresh: %+v", stored.Feed)
-	}
-	if stored.Registry == nil || stored.Registry.SourceID != "npm-new" {
-		t.Errorf("registry snapshot not refreshed: %+v", stored.Registry)
-	}
-	if !bytes.Contains(stored.Registry.Record, []byte("deprecated")) {
-		t.Errorf("refreshed registry record missing new data: %s", stored.Registry.Record)
-	}
-
-	// --- Updated verdict on re-scan: a different report replaces the findings. ---
-	secondResult := postDepResult(t, api, sha, "pe", 100)
-	if bytes.Equal(firstResult, secondResult) {
-		t.Error("re-scan did not update the stored findings")
-	}
-}
-
-func TestHandleKnown(t *testing.T) {
-	t.Parallel()
-	api := uploadAPI(t)
-	ctx := context.Background()
-
-	have := []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}
-	for i, sha := range have {
-		if err := api.db.InsertSample(ctx, &hopper.Sample{
-			SHA256: sha, Source: "test", Path: "test/" + strconv.Itoa(i), Label: "unknown",
-		}); err != nil {
-			t.Fatalf("insert %s: %v", sha, err)
-		}
-	}
-	missing := strings.Repeat("c", 64)
-
-	reqBody := mustJSON(t, knownRequest{SHA256: append(append([]string{}, have...), missing, "NOT-HEX")})
-	r := httptest.NewRequest(http.MethodPost, "/v1/intake/held", bytes.NewReader(reqBody))
-	r.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	api.handleKnown(w, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("code=%d body=%s want 200", w.Code, w.Body.String())
-	}
-
-	var resp knownResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	gotKnown := map[string]bool{}
-	for _, s := range resp.Known {
-		gotKnown[s] = true
-	}
-	if !gotKnown[have[0]] || !gotKnown[have[1]] {
-		t.Errorf("known = %v, want both inserted digests", resp.Known)
-	}
-	if gotKnown[missing] {
-		t.Errorf("known includes the absent digest %s", missing)
-	}
-	if len(resp.Known) != 2 {
-		t.Errorf("known has %d entries, want 2 (malformed entry must be dropped)", len(resp.Known))
-	}
 }
 
 func TestHandleKnownBatchCap(t *testing.T) {
@@ -2074,65 +1208,6 @@ func TestClassifyResultError(t *testing.T) {
 	}
 }
 
-// TestHandleResultMissingRespectsDatasetIncomplete pins the disconnected-dataset
-// contract for the worker-error path: a "Path does not exist" report marks the
-// sample skip='missing' by default, but in --dataset-incomplete mode it is
-// demoted to a transient error (note recorded, skip left empty) so the record
-// stays trainable and the missing-marking never replicates to the primary.
-func TestHandleResultMissingRespectsDatasetIncomplete(t *testing.T) {
-	for _, tc := range []struct {
-		name              string
-		datasetIncomplete bool
-		wantSkip          string
-	}{
-		{"default marks missing", false, "missing"},
-		{"dataset-incomplete leaves trainable", true, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			db := mustOpenDB(t, ctx, t.TempDir()+"/hopper.db")
-			defer db.Close()
-			if err := db.Migrate(ctx); err != nil {
-				t.Fatalf("Migrate: %v", err)
-			}
-
-			sha := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-			if err := db.InsertSample(ctx, &hopper.Sample{
-				SHA256: sha, Source: "test", Path: "bad/gone.bin",
-				Label: "bad", LabelSource: "test",
-			}); err != nil {
-				t.Fatalf("InsertSample: %v", err)
-			}
-
-			body, err := json.Marshal(resultRequest{
-				SHA256: sha, Worker: "worker1", Error: "Path does not exist",
-			})
-			if err != nil {
-				t.Fatalf("Marshal: %v", err)
-			}
-			req := httptest.NewRequest(http.MethodPost, "/v1/work/result", bytes.NewReader(body))
-			rec := httptest.NewRecorder()
-			api := &apiServer{
-				db: db, tracker: newWorkerTracker(), progress: &loadProgress{},
-				datasetIncomplete: tc.datasetIncomplete,
-			}
-
-			api.handleResult(rec, req)
-			if rec.Code != http.StatusOK {
-				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-			}
-
-			sample, err := db.SampleBySHA256(ctx, sha)
-			if err != nil {
-				t.Fatalf("SampleBySHA256: %v", err)
-			}
-			if sample.Skip != tc.wantSkip {
-				t.Errorf("skip = %q, want %q", sample.Skip, tc.wantSkip)
-			}
-		})
-	}
-}
-
 // TestAcquireSlot pins the shed-fast contract: a free slot is taken instantly, a
 // saturated pool sheds with errSaturated within the bound (not blocking until
 // the client times out), and a cancelled context returns its own error so the
@@ -2189,440 +1264,6 @@ func TestAcquireSlot(t *testing.T) {
 	})
 }
 
-// TestHandleRescan covers the re-queue endpoint prism's rescan button drives: an
-// eligible top-level sample is queued (200 {"status":"queued"}), an unknown sha
-// is refused as not-eligible (409), a malformed sha is rejected before any DB
-// access (400), and a not-yet-ready server reports starting (503).
-func TestHandleRescan(t *testing.T) {
-	t.Parallel()
-	api := uploadAPI(t)
-	ctx := context.Background()
-
-	sha := strings.Repeat("a", 64)
-	if err := api.db.InsertSample(ctx, &hopper.Sample{
-		SHA256: sha, Source: "test", Path: "test/a", Label: "unknown",
-	}); err != nil {
-		t.Fatalf("InsertSample: %v", err)
-	}
-
-	post := func(target string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodPost, "/v1/work/rescan/"+target, http.NoBody)
-		r.SetPathValue("sha256", target)
-		rec := httptest.NewRecorder()
-		api.handleRescan(rec, r)
-		return rec
-	}
-
-	// Eligible: a freshly inserted, never-analyzed top-level sample re-queues.
-	rec := post(sha)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("eligible rescan: status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
-	}
-	var got map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode body: %v", err)
-	}
-	if got["status"] != "queued" {
-		t.Errorf("status field = %q, want %q", got["status"], "queued")
-	}
-
-	// Unknown sha: RequestRescan affects zero rows -> not eligible.
-	if rec := post(strings.Repeat("b", 64)); rec.Code != http.StatusConflict {
-		t.Errorf("unknown sha: status = %d, want 409", rec.Code)
-	}
-
-	// Malformed sha: rejected before any DB access.
-	if rec := post("NOT-A-VALID-SHA"); rec.Code != http.StatusBadRequest {
-		t.Errorf("bad sha: status = %d, want 400", rec.Code)
-	}
-
-	// DB still starting (db nil): 503.
-	starting := &apiServer{}
-	r := httptest.NewRequest(http.MethodPost, "/v1/work/rescan/"+sha, http.NoBody)
-	r.SetPathValue("sha256", sha)
-	rec = httptest.NewRecorder()
-	starting.handleRescan(rec, r)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Errorf("starting: status = %d, want 503", rec.Code)
-	}
-}
-
-// TestHandleFileMarksMissing: a top-level row whose bytes vanished from disk
-// must be marked skip='missing' on the first fetch (410), so the selection
-// queries promoter/gauntlet run stop returning it. Files that are present, or
-// servers in dataset-incomplete mode, must not mark.
-func TestHandleFileMarksMissing(t *testing.T) {
-	ctx := context.Background()
-	root := t.TempDir()
-	db := mustOpenDB(t, ctx, filepath.Join(root, "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatalf("EvalSymlinks: %v", err)
-	}
-
-	goneSHA := strings.Repeat("a", 64)
-	hereSHA := strings.Repeat("b", 64)
-	for _, s := range []*hopper.Sample{
-		{SHA256: goneSHA, Source: "test", Path: "bad/gone.bin", Label: "bad", LabelSource: "test"},
-		{SHA256: hereSHA, Source: "test", Path: "bad/here.bin", Label: "bad", LabelSource: "test"},
-	} {
-		if err := db.InsertSample(ctx, s); err != nil {
-			t.Fatalf("InsertSample: %v", err)
-		}
-	}
-	if err := os.MkdirAll(filepath.Join(root, "bad"), 0o750); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "bad", "here.bin"), []byte("x"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-
-	api := &apiServer{db: db, dataRoot: root, allowedDirs: []string{resolvedRoot}, tracker: newWorkerTracker()}
-
-	get := func(t *testing.T, srv *apiServer, sha string) int {
-		t.Helper()
-		r := httptest.NewRequest(http.MethodGet, "/v1/files/"+sha, http.NoBody)
-		r.SetPathValue("sha256", sha)
-		rec := httptest.NewRecorder()
-		srv.handleFile(rec, r)
-		return rec.Code
-	}
-	skipOf := func(t *testing.T, sha string) string {
-		t.Helper()
-		samp, err := db.SampleBySHA256(ctx, sha)
-		if err != nil {
-			t.Fatalf("SampleBySHA256: %v", err)
-		}
-		return samp.Skip
-	}
-
-	// Vanished bytes: 410 and the row is marked missing.
-	if code := get(t, api, goneSHA); code != http.StatusGone {
-		t.Fatalf("gone file: status = %d, want 410", code)
-	}
-	if got := skipOf(t, goneSHA); got != "missing" {
-		t.Errorf("gone file: skip = %q, want %q", got, "missing")
-	}
-	// A direct SHA fetch is also a recovery signal. If the original bytes come
-	// back before the next walk, serving clears the stale missing mark.
-	if err := os.WriteFile(filepath.Join(root, "bad", "gone.bin"), []byte("revived"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if code := get(t, api, goneSHA); code != http.StatusOK {
-		t.Fatalf("revived file: status = %d, want 200", code)
-	}
-	if got := skipOf(t, goneSHA); got != "" {
-		t.Errorf("revived file: skip = %q, want empty", got)
-	}
-
-	// Present bytes: 200 and no mark.
-	if code := get(t, api, hereSHA); code != http.StatusOK {
-		t.Fatalf("present file: status = %d, want 200", code)
-	}
-	if got := skipOf(t, hereSHA); got != "" {
-		t.Errorf("present file: skip = %q, want empty", got)
-	}
-
-	// Dataset-incomplete: local disk is not authoritative, so a vanished file
-	// still 410s this request but must not be marked.
-	if err := os.Remove(filepath.Join(root, "bad", "gone.bin")); err != nil {
-		t.Fatal(err)
-	}
-	incomplete := &apiServer{db: db, dataRoot: root, allowedDirs: []string{resolvedRoot}, tracker: newWorkerTracker(), datasetIncomplete: true}
-	if code := get(t, incomplete, goneSHA); code != http.StatusGone {
-		t.Fatalf("dataset-incomplete: status = %d, want 410", code)
-	}
-	if got := skipOf(t, goneSHA); got != "" {
-		t.Errorf("dataset-incomplete: skip = %q, want empty", got)
-	}
-}
-
-func TestHandleFileReactivatesPrunedPrimaryLocation(t *testing.T) {
-	ctx := context.Background()
-	root := t.TempDir()
-	db := mustOpenDB(t, ctx, filepath.Join(root, "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sha := strings.Repeat("2", 64)
-	rel := "pending/feed/revived.bin"
-	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: sha, Source: "test", Path: rel, Label: "unknown"}); err != nil {
-		t.Fatal(err)
-	}
-	if removed, err := db.PruneMissingLocations(ctx, root, 1); err != nil || removed != 1 {
-		t.Fatalf("prune = %d, %v", removed, err)
-	}
-	locations, err := db.TopLevelLocationsForSHA(ctx, sha)
-	if err != nil || len(locations) != 0 {
-		t.Fatalf("locations after prune = %+v, %v", locations, err)
-	}
-	abs := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(abs, []byte("back again"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	api := &apiServer{db: db, dataRoot: root, allowedDirs: []string{resolvedRoot}, tracker: newWorkerTracker()}
-	r := httptest.NewRequest(http.MethodGet, "/v1/files/"+sha, http.NoBody)
-	r.SetPathValue("sha256", sha)
-	rec := httptest.NewRecorder()
-	api.handleFile(rec, r)
-	if rec.Code != http.StatusOK || rec.Body.String() != "back again" {
-		t.Fatalf("response = %d %q", rec.Code, rec.Body.String())
-	}
-	sample, err := db.SampleBySHA256(ctx, sha)
-	if err != nil || sample.Skip != "" {
-		t.Fatalf("reactivated sample = %+v, %v", sample, err)
-	}
-	locations, err = db.TopLevelLocationsForSHA(ctx, sha)
-	if err != nil || len(locations) != 1 || locations[0].Path != rel {
-		t.Fatalf("reactivated locations = %+v, %v", locations, err)
-	}
-	retired, err := db.RetiredLocationsForSHA(ctx, sha)
-	if err != nil || len(retired) != 1 || retired[0].Path != rel {
-		t.Fatalf("retired audit after reactivation = %+v, %v", retired, err)
-	}
-}
-
-func TestHandleFileFallsBackAndHealsPrimaryPath(t *testing.T) {
-	ctx := context.Background()
-	root := t.TempDir()
-	db := mustOpenDB(t, ctx, filepath.Join(root, "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	sha := strings.Repeat("c", 64)
-	validPath := "pending/feed/sample.bin"
-	stalePath := "incoming/feed/sample.bin"
-	validAbs := filepath.Join(root, filepath.FromSlash(validPath))
-	if err := os.MkdirAll(filepath.Dir(validAbs), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	want := []byte("fallback bytes")
-	if err := os.WriteFile(validAbs, want, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// The later observation becomes samples.path, while both paths remain in
-	// sample_locations. This models a stale canonical path after a manual move.
-	for _, path := range []string{validPath, stalePath} {
-		if err := db.InsertSample(ctx, &hopper.Sample{SHA256: sha, Source: "test", Path: path, Label: "unknown"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := db.SetSkip(ctx, sha, "missing"); err != nil {
-		t.Fatal(err)
-	}
-
-	var logs bytes.Buffer
-	previousLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previousLogger) })
-
-	api := &apiServer{db: db, dataRoot: root, allowedDirs: []string{resolvedRoot}, tracker: newWorkerTracker()}
-	r := httptest.NewRequest(http.MethodGet, "/v1/files/"+sha, http.NoBody)
-	r.SetPathValue("sha256", sha)
-	rec := httptest.NewRecorder()
-	api.handleFile(rec, r)
-	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), want) {
-		t.Fatalf("fallback response = %d %q", rec.Code, rec.Body.Bytes())
-	}
-	sample, err := db.SampleBySHA256(ctx, sha)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sample.Path != validPath || sample.Skip != "" {
-		t.Fatalf("healed sample = path %q skip %q", sample.Path, sample.Skip)
-	}
-	locations, err := db.TopLevelLocationsForSHA(ctx, sha)
-	if err != nil || len(locations) != 2 {
-		t.Fatalf("active locations = %+v, %v", locations, err)
-	}
-	logText := logs.String()
-	for _, field := range []string{
-		`"msg":"sample path fallback succeeded"`,
-		`"old_path":"incoming/feed/sample.bin"`,
-		`"selected_path":"pending/feed/sample.bin"`,
-		`"candidate_count":2`,
-		`"primary_healed":true`,
-	} {
-		if !strings.Contains(logText, field) {
-			t.Errorf("fallback log missing %s: %s", field, logText)
-		}
-	}
-}
-
-func TestHandleFileFallbackMarksMissingOnlyAfterAllLocationsFail(t *testing.T) {
-	ctx := context.Background()
-	root := t.TempDir()
-	db := mustOpenDB(t, ctx, filepath.Join(root, "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sha := strings.Repeat("d", 64)
-	for _, path := range []string{"pending/feed/gone.bin", "incoming/feed/gone.bin"} {
-		if err := db.InsertSample(ctx, &hopper.Sample{SHA256: sha, Source: "test", Path: path, Label: "unknown"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	api := &apiServer{db: db, dataRoot: root, allowedDirs: []string{resolvedRoot}, tracker: newWorkerTracker()}
-	r := httptest.NewRequest(http.MethodGet, "/v1/files/"+sha, http.NoBody)
-	r.SetPathValue("sha256", sha)
-	rec := httptest.NewRecorder()
-	api.handleFile(rec, r)
-	if rec.Code != http.StatusGone {
-		t.Fatalf("status = %d, want 410", rec.Code)
-	}
-	sample, err := db.SampleBySHA256(ctx, sha)
-	if err != nil || sample.Skip != "missing" {
-		t.Fatalf("sample after failed fallbacks = %+v, %v", sample, err)
-	}
-}
-
-func TestHandleNextFallsBackBeforeMarkingClaimMissing(t *testing.T) {
-	ctx := context.Background()
-	root := t.TempDir()
-	db := mustOpenDB(t, ctx, filepath.Join(root, "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sha := strings.Repeat("1", 64)
-	wantPath := "pending/feed/claim.bin"
-	stalePath := "incoming/feed/claim.bin"
-	wantAbs := filepath.Join(root, filepath.FromSlash(wantPath))
-	if err := os.MkdirAll(filepath.Dir(wantAbs), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	content := []byte("claim fallback")
-	if err := os.WriteFile(wantAbs, content, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{wantPath, stalePath} {
-		if err := db.InsertSample(ctx, &hopper.Sample{
-			SHA256: sha, Source: "test", Path: path, Label: "unknown", SizeBytes: int64(len(content)),
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	api := &apiServer{db: db, dataRoot: root, allowedDirs: []string{resolvedRoot}, tracker: newWorkerTracker()}
-	r := httptest.NewRequest(http.MethodGet, "/v1/work/next?worker=tester&count=1&slots=1", http.NoBody)
-	rec := httptest.NewRecorder()
-	api.handleNext(rec, r)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	var response struct {
-		Jobs []hopper.ClaimJob `json:"jobs"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
-		t.Fatal(err)
-	}
-	if len(response.Jobs) != 1 || response.Jobs[0].SHA256 != sha || response.Jobs[0].Path != wantPath {
-		t.Fatalf("jobs = %+v", response.Jobs)
-	}
-	sample, err := db.SampleBySHA256(ctx, sha)
-	if err != nil || sample.Path != wantPath || sample.Skip != "" {
-		t.Fatalf("sample after claim fallback = %+v, %v", sample, err)
-	}
-}
-
-func TestHandleArchiveMemberFallsBackToKnownParentLocation(t *testing.T) {
-	ctx := context.Background()
-	root := t.TempDir()
-	db := mustOpenDB(t, ctx, filepath.Join(root, "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	parentSHA := strings.Repeat("e", 64)
-	childSHA := strings.Repeat("f", 64)
-	validPath := "pending/feed/parent.zip"
-	stalePath := "incoming/feed/parent.zip"
-	validAbs := filepath.Join(root, filepath.FromSlash(validPath))
-	if err := os.MkdirAll(filepath.Dir(validAbs), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.Create(validAbs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	zw := zip.NewWriter(f)
-	entry, err := zw.Create("pkg/member.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []byte("member bytes")
-	if _, err := entry.Write(want); err != nil {
-		t.Fatal(err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	analysis := []byte(`{"files":[{"type":"zip"}]}`)
-	for _, path := range []string{validPath, stalePath} {
-		if err := db.InsertSample(ctx, &hopper.Sample{
-			SHA256: parentSHA, Source: "test", Path: path, Label: "unknown", CleaveResult: analysis,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := db.InsertSample(ctx, &hopper.Sample{
-		SHA256: childSHA, Source: "test", Parent: parentSHA,
-		Path: parentSHA + "!!pkg/member.txt", Label: "unknown",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	api := &apiServer{db: db, dataRoot: root, allowedDirs: []string{resolvedRoot}, tracker: newWorkerTracker()}
-	r := httptest.NewRequest(http.MethodGet, "/v1/files/"+childSHA, http.NoBody)
-	r.SetPathValue("sha256", childSHA)
-	rec := httptest.NewRecorder()
-	api.handleFile(rec, r)
-	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), want) {
-		t.Fatalf("archive fallback response = %d %q", rec.Code, rec.Body.Bytes())
-	}
-	parent, err := db.SampleBySHA256(ctx, parentSHA)
-	if err != nil || parent.Path != validPath {
-		t.Fatalf("healed parent = %+v, %v", parent, err)
-	}
-}
-
 // TestUploadSampleWheelIdentity is the sckit-worm upload (2026-09-23): a bare
 // memoryos-2.0.34-py3-none-any.whl with no sidecar. Before the fix it was
 // stored as package "memoryos", version "2.0.34-py3-none-any", purl_base "" —
@@ -2665,88 +1306,114 @@ func TestUploadSampleWheelIdentity(t *testing.T) {
 	}
 }
 
-// TestHandleResultRecordsWorkerAttribution: an accepted result is stamped with
-// the qualified worker name and the scanner/traits versions that worker last
-// reported in its poll, so "which worker produced this verdict" has a durable
-// answer after the workers table has moved on to the fleet's next versions.
-func TestHandleResultRecordsWorkerAttribution(t *testing.T) {
+func TestHandleResultRejectsRootSHAMismatch(t *testing.T) {
 	ctx := context.Background()
-	db := mustOpenDB(t, ctx, filepath.Join(t.TempDir(), "hopper.db"))
-	defer db.Close()
-	if err := db.Migrate(ctx); err != nil {
+	db := newCatalog(t)
+	claimed := strings.Repeat("a", 64)
+	reported := strings.Repeat("b", 64)
+	if err := db.InsertSample(ctx, &hopper.Sample{SHA256: claimed, Path: "pending/sample.bin", Label: "unknown"}); err != nil {
 		t.Fatal(err)
 	}
-	sha := strings.Repeat("e", 64)
-	if err := db.InsertSample(ctx, &hopper.Sample{
-		SHA256: sha, Source: "test", Path: "pending/memoryos-2.0.34-py3-none-any.whl", Label: "unknown",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	api := &apiServer{db: db, tracker: newWorkerTracker(), progress: &loadProgress{}}
-	req := httptest.NewRequest(http.MethodPost, "/v1/work/result", http.NoBody)
-	worker := qualifiedWorkerName("nazgul", req.RemoteAddr)
-	api.tracker.update(worker, 4, "0.9.1", "b8c1c", 0, 0, "")
-
 	body, err := json.Marshal(resultRequest{
-		SHA256: sha, Worker: "nazgul",
-		Raw: json.RawMessage(`{"rev":"b8c1c","fs":[{"sha":"` + sha + `","type":"elf","dp":0}]}`),
-		ML:  json.RawMessage(`{}`),
+		SHA256: claimed,
+		Worker: "worker1",
+		Raw:    json.RawMessage(`{"fs":[{"sha":"` + reported + `","type":"elf","dp":0}]}`),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	api := &apiServer{results: db.st, tracker: newWorkerTracker(), progress: &loadProgress{}}
 	rec := httptest.NewRecorder()
 	api.handleResult(rec, httptest.NewRequest(http.MethodPost, "/v1/work/result", bytes.NewReader(body)))
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if n := db.verdicts(claimed); n != 0 {
+		t.Fatalf("mismatched result was stored: %d verdicts", n)
+	}
+}
+
+// TestHandleResultShedsLoadWhenSaturated verifies that with no ingestion slot
+// free the handler sheds load with 503 + Retry-After instead of reading and
+// buffering the body. A pre-filled cap-1 resultSem plus a cancelled request
+// context makes acquireResult take the ctx.Done path deterministically.
+func TestHandleResultShedsLoadWhenSaturated(t *testing.T) {
+	ctx := context.Background()
+	db := newCatalog(t)
+
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := db.InsertSample(ctx, &hopper.Sample{
+		SHA256: sha, Source: "test", Path: "bad/x.bin", Label: "bad", LabelSource: "test",
+	}); err != nil {
+		t.Fatalf("InsertSample: %v", err)
+	}
+
+	api := &apiServer{
+		results: db.st, tracker: newWorkerTracker(), progress: &loadProgress{},
+		resultSem: make(chan struct{}, 1),
+	}
+	api.resultSem <- struct{}{} // occupy the only slot
+
+	body, err := json.Marshal(resultRequest{SHA256: sha, Worker: "w", Raw: json.RawMessage(`{"fs":[]}`)})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	reqCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/work/result", bytes.NewReader(body)).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+
+	api.handleResult(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503; body = %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Error("expected Retry-After header on shed response")
+	}
+	if n := db.verdicts(sha); n != 0 {
+		t.Errorf("result was stored despite load shedding: %d verdicts", n)
+	}
+}
+
+func TestHandleResultStoresAfterRequestContextCanceled(t *testing.T) {
+	ctx := context.Background()
+	db := newCatalog(t)
+
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := db.InsertSample(ctx, &hopper.Sample{
+		SHA256:      sha,
+		Source:      "test",
+		Path:        "bad/sample.bin",
+		Label:       "bad",
+		LabelSource: "test",
+	}); err != nil {
+		t.Fatalf("InsertSample: %v", err)
+	}
+
+	raw := json.RawMessage(`{"fs":[{"sha":"` + sha + `","type":"elf","dp":0}]}`)
+	body, err := json.Marshal(resultRequest{
+		SHA256: sha,
+		Worker: "worker1",
+		Raw:    raw,
+		ML:     json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	cancelReq()
+	req := httptest.NewRequest(http.MethodPost, "/v1/work/result", bytes.NewReader(body)).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+	api := &apiServer{results: db.st, tracker: newWorkerTracker(), progress: &loadProgress{}}
+
+	api.handleResult(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	got, err := db.AnalysisAttribution(ctx, sha)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := hopper.ResultAttribution{Worker: worker, Version: "0.9.1", Traits: "b8c1c"}
-	if got != want {
-		t.Errorf("attribution = %+v, want %+v", got, want)
-	}
-}
 
-// Self-reported versions are poll query parameters, so they are bounded before
-// every result a worker submits writes them into samples.
-func TestBoundedAttribution(t *testing.T) {
-	for in, want := range map[string]string{
-		"0.9.1":                  "0.9.1",
-		"":                       "",
-		"1.0\x00evil":            "1.0",
-		"v2 with spaces":         "v2",
-		strings.Repeat("a", 200): strings.Repeat("a", maxAttributionLen),
-		"b8c1c\n" + "forged=log": "b8c1c",
-	} {
-		if got := boundedAttribution(in); got != want {
-			t.Errorf("boundedAttribution(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
-func TestUnservableTypes(t *testing.T) {
-	if got := (*workerToolSet)(nil).unservableTypes(); got != nil {
-		t.Errorf("a worker reporting no tools can run everything; got skip list %v", got)
-	}
-	all := workerToolSet{"upx": true, "innoextract": true, "7z": true}
-	if got := all.unservableTypes(); len(got) != 0 {
-		t.Errorf("fully equipped worker skips %v", got)
-	}
-	noUPX := workerToolSet{"innoextract": true, "7z": true}
-	if got := noUPX.unservableTypes(); !slices.Equal(got, []string{"elf", "pe"}) {
-		t.Errorf("without upx skips %v, want [elf pe]", got)
-	}
-	none := workerToolSet{}
-	if got := none.unservableTypes(); !slices.Equal(got, []string{"elf", "msi", "pe"}) {
-		t.Errorf("with no tools skips %v, want [elf msi pe] with pe listed once", got)
-	}
-	// Every type it skips is one workerCanAnalyzeFileType refuses.
-	for _, ft := range none.unservableTypes() {
-		if workerCanAnalyzeFileType(ft, &none) {
-			t.Errorf("%s is skipped in SQL but accepted by the Go filter", ft)
-		}
+	if n := db.verdicts(sha); n == 0 {
+		t.Fatal("result was not stored")
 	}
 }

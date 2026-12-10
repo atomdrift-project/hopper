@@ -36,7 +36,7 @@ import (
 // holds the document and whose Feed record names the dataset — the collection
 // itself is the evidence that told us the package is malware, and a sidecar
 // with no feed record would put every strongly-detected sample into the
-// acquit triage queue as an unsupported conviction (see TriageAcquit).
+// acquit triage queue as an unsupported conviction (see store/triage.go).
 
 // The per-artifact documents are hopper.DatasetMetadataNames.
 // metadataDocumentNames are tried in order for the registry record; the

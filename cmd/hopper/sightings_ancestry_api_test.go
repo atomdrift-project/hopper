@@ -4,20 +4,19 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/atomdrift-project/hopper"
+	"github.com/atomdrift-project/hopper/store"
 )
 
+// The ancestry check answers only for a file hopper knows, and says complete
+// once it has looked.
 func TestSightingsAncestryAPIRequiresCompleteKnownLineage(t *testing.T) {
-	db := mustOpenDB(t, t.Context(), t.TempDir()+"/hopper.db")
-	defer db.Close()
-	if err := db.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	sha := strings.Repeat("a", 64)
-	api := &apiServer{db: db}
+	api, st, _ := verdictAPI(t)
+	ctx := t.Context()
+	content := []byte("a file someone might have sighted")
+	sha := hexSum(content)
 	request := func(query string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodGet, "/v1/sightings/ancestry?"+query, http.NoBody)
 		w := httptest.NewRecorder()
@@ -27,7 +26,7 @@ func TestSightingsAncestryAPIRequiresCompleteKnownLineage(t *testing.T) {
 	if w := request("sha256=" + sha); w.Code != http.StatusNotFound {
 		t.Fatalf("unknown sample = %d: %s", w.Code, w.Body.String())
 	}
-	if err := db.InsertSample(t.Context(), &hopper.Sample{SHA256: sha, Path: "good/sample", Label: "good"}); err != nil {
+	if _, err := st.Ingest(ctx, []store.Arrival{{SHA256: digestOf(sha), Size: int64(len(content)), Path: "good/sample", Label: "good"}}, store.QueueNew); err != nil {
 		t.Fatal(err)
 	}
 	w := request("sha256=" + sha)
@@ -41,7 +40,7 @@ func TestSightingsAncestryAPIRequiresCompleteKnownLineage(t *testing.T) {
 	if w.Code != http.StatusOK || !body.Complete || !body.BySHA256[sha].Checked {
 		t.Fatalf("clear check = %d: %s", w.Code, w.Body.String())
 	}
-	if _, err := db.AddSightings(t.Context(), []hopper.Sighting{{Subject: sha, Source: "triage"}}); err != nil {
+	if _, err := hopper.AddSightingsToStore(ctx, st, []hopper.Sighting{{Subject: sha, Source: "triage"}}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	w = request("sha256=" + sha)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -370,7 +371,7 @@ func (s *apiServer) handleTriage(w http.ResponseWriter, r *http.Request) {
 		v1Error(w, http.StatusForbidden, "cross_site", err.Error())
 		return
 	}
-	if !s.ready.Load() || (s.db == nil && s.results == nil) || s.dataRoot == "" {
+	if !s.ready.Load() || s.results == nil || s.dataRoot == "" {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -517,7 +518,7 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 	}
 	if !oldExists && !newExists {
 		if !dryRun && verdict.OldPath == "" {
-			if recovered := s.recoverAbsent(ctx, samp); recovered != "" {
+			if recovered := s.recoverAbsent(ctx, sha); recovered != "" {
 				res.Status, res.Error = "error", recovered
 				return res
 			}
@@ -567,6 +568,25 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 	res.SourceRemoved = result.SourceRemoved
 	res.Status = "moved"
 	return res
+}
+
+// recoverAbsent looks for a file whose newest path is gone at every path the
+// store records for it, forgetting each it is not at (see openStorePaths), so
+// a stale path is not offered on every sweep. It returns the error to report
+// when the bytes turned up elsewhere, "" when they did not.
+func (s *apiServer) recoverAbsent(ctx context.Context, sha string) string {
+	l, err := s.results.LabelOf(ctx, digestOf(sha))
+	if err != nil {
+		return ""
+	}
+	f, err := s.openStorePaths(ctx, sha, l.Paths)
+	if err != nil {
+		return ""
+	}
+	if err := f.f.Close(); err != nil {
+		return "close recovered file: " + err.Error()
+	}
+	return "another location recovered; retry ruling"
 }
 
 // confirmsPoolLabel reports whether verdict is an operator's verdict that
@@ -638,31 +658,6 @@ func alreadyRuled(label, oldRel string, verdict triageVerdict) bool {
 		return label == "dual-use" && strings.HasPrefix(oldRel, dualUseTree+"/")
 	}
 	return false
-}
-
-// recoverAbsent looks for a file whose recorded path is empty where file
-// serving would, and marks it missing when it is not found, so a stale path
-// is not offered on every sweep. It returns the error to report when the
-// bytes turned up elsewhere, "" when they did not. The legacy catalog can
-// look at its other recorded paths; serving files from the verdict schema is
-// not ported yet, so there it does nothing.
-func (s *apiServer) recoverAbsent(ctx context.Context, samp *hopper.Sample) string {
-	if s.results != nil {
-		return ""
-	}
-	f, _, err := s.openKnownSampleFile(ctx, samp, "triage")
-	if f != nil {
-		return recoveredFileResult(f.Close())
-	}
-	s.markServeMissing(ctx, samp, err)
-	return ""
-}
-
-func recoveredFileResult(err error) string {
-	if err != nil {
-		return "close recovered file: " + err.Error()
-	}
-	return "primary location recovered; retry ruling"
 }
 
 // disambiguateDest finalizes a destination against what is already on disk.
@@ -753,11 +748,8 @@ func (*apiServer) triagePlan(samp *hopper.Sample, oldRel string, v triageVerdict
 	}
 	// Bucket records the wrong label the file is being rescued from, so a
 	// good→bad correction lands in bad/mislabeled-good and bad→good in
-	// good/mislabeled-bad. Fall back to "unknown" for the odd legacy row.
-	wrong := samp.Label
-	if wrong == "" {
-		wrong = "unknown"
-	}
+	// good/mislabeled-bad, and a purgatory row in mislabeled-inconclusive.
+	wrong := cmp.Or(hopper.CanonicalLabel(samp.Label), "unknown")
 	newRel := filepath.Join(v.Verdict, "mislabeled-"+wrong, filepath.Base(oldRel))
 	return placement{newRel: newRel, label: v.Verdict, source: "triage"}, nil
 }

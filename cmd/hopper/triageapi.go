@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/atomdrift-project/hopper"
 	"github.com/atomdrift-project/hopper/store"
@@ -56,28 +55,20 @@ const triageDefaultLimit = 16
 
 // triageQueue resolves the {queue} path value against the registry, answering
 // the request and reporting false when it is unknown or the DB is not up.
-func (s *apiServer) triageQueue(w http.ResponseWriter, r *http.Request) (hopper.Queue, bool) {
-	if s.db == nil && s.results == nil {
+func (s *apiServer) triageQueue(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
-		return hopper.Queue{}, false
+		return "", false
 	}
 	name := strings.ToLower(strings.TrimSpace(r.PathValue("queue")))
-	if s.results != nil {
-		if !triageKnown(name) {
-			v1Error(w, http.StatusNotFound, "unknown_queue", "No such triage queue.", "queues", store.TriageQueueNames())
-			return hopper.Queue{}, false
-		}
-		return hopper.Queue{Name: name}, true
-	}
-	q, ok := hopper.TriageQueues[name]
-	if !ok {
+	if !triageKnown(name) {
 		// 404 naming the valid set: an operator typo here is otherwise
 		// invisible, and the caller already needs the registry to know what to
-		// ask for. A []string cannot fail to marshal.
-		v1Error(w, http.StatusNotFound, "unknown_queue", "No such triage queue.", "queues", hopper.TriageQueueNames())
-		return hopper.Queue{}, false
+		// ask for.
+		v1Error(w, http.StatusNotFound, "unknown_queue", "No such triage queue.", "queues", store.TriageQueueNames())
+		return "", false
 	}
-	return q, true
+	return name, true
 }
 
 // handleTriageSelect returns the head of one queue, up to limit rows.
@@ -91,7 +82,7 @@ func (s *apiServer) triageQueue(w http.ResponseWriter, r *http.Request) (hopper.
 // litmus_result, llm_result, provenance) come back nil and cost nothing to
 // serialize — do not route a fully-populated Sample through here.
 func (s *apiServer) handleTriageSelect(w http.ResponseWriter, r *http.Request) {
-	q, ok := s.triageQueue(w, r)
+	queue, ok := s.triageQueue(w, r)
 	if !ok {
 		return
 	}
@@ -117,24 +108,18 @@ func (s *apiServer) handleTriageSelect(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), apiQueryTimeout)
 	defer cancel()
 
-	var samples []*hopper.Sample
-	var err error
-	if s.results != nil {
-		samples, err = s.triageSelectStore(ctx, q.Name, limit, excluded)
-	} else {
-		samples, err = q.Select(ctx, s.db, limit, excluded)
-	}
+	samples, err := s.triageSelectStore(ctx, queue, limit, excluded)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "triage: select failed",
-			"queue", q.Name, "limit", limit, "error", err, "remote", r.RemoteAddr)
+			"queue", queue, "limit", limit, "error", err, "remote", r.RemoteAddr)
 		v1Error(w, http.StatusInternalServerError, "server_error", "Server error.")
 		return
 	}
 	slog.InfoContext(r.Context(), "triage select",
-		"queue", q.Name, "limit", limit, "returned", len(samples), "remote", r.RemoteAddr)
+		"queue", queue, "limit", limit, "returned", len(samples), "remote", r.RemoteAddr)
 
 	writeTriageJSON(w, map[string]any{
-		"queue":              q.Name,
+		"queue":              queue,
 		"exclusions_applied": true,
 		// Never null: a client ranging over the result should not have to
 		// distinguish "no work" from "no field".
@@ -144,10 +129,10 @@ func (s *apiServer) handleTriageSelect(w http.ResponseWriter, r *http.Request) {
 
 // handleTriageDepth reports one queue's backlog. GET /v1/triage/{queue}/depth.
 // Every queue can answer: a depth is the queue's own selection run to
-// hopper.TriageDepthCap and counted, so there is no longer a "no countable
+// store.TriageDepthCap and counted, so there is no longer a "no countable
 // population" case to 404 on.
 func (s *apiServer) handleTriageDepth(w http.ResponseWriter, r *http.Request) {
-	q, ok := s.triageQueue(w, r)
+	queue, ok := s.triageQueue(w, r)
 	if !ok {
 		return
 	}
@@ -159,43 +144,13 @@ func (s *apiServer) handleTriageDepth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), apiQueryTimeout)
 	defer cancel()
 
-	if s.results != nil {
-		body, err := s.triageDepthStore(ctx, q.Name)
-		if err != nil {
-			slog.ErrorContext(r.Context(), "triage: depth failed", "queue", q.Name, "error", err, "remote", r.RemoteAddr)
-			v1Error(w, http.StatusInternalServerError, "server_error", "Server error.")
-			return
-		}
-		writeTriageJSON(w, body)
-		return
-	}
-	if hopper.IsGauntletQueue(q.Name) {
-		counts, capped, err := s.db.GauntletDepth(ctx, hopper.GauntletBounds(q.Name, time.Now()))
-		if err != nil {
-			slog.ErrorContext(r.Context(), "gauntlet depth failed", "error", err)
-			v1Error(w, http.StatusInternalServerError, "server_error", "Server error.")
-			return
-		}
-		writeTriageJSON(w, map[string]any{
-			"queue": q.Name, "depth": counts["false_positive"] + counts["miss"], "capped": capped, "by_failure": counts,
-		})
-		return
-	}
-
-	depth, capped, err := q.Count(ctx, s.db)
+	body, err := s.triageDepthStore(ctx, queue)
 	if err != nil {
-		slog.ErrorContext(r.Context(), "triage: depth failed",
-			"queue", q.Name, "error", err, "remote", r.RemoteAddr)
+		slog.ErrorContext(r.Context(), "triage: depth failed", "queue", queue, "error", err, "remote", r.RemoteAddr)
 		v1Error(w, http.StatusInternalServerError, "server_error", "Server error.")
 		return
 	}
-	writeTriageJSON(w, map[string]any{
-		"queue": q.Name,
-		"depth": depth,
-		// A queue at the cap reports the cap. Clients render that as "<cap>+"
-		// rather than as an exact backlog.
-		"capped": capped,
-	})
+	writeTriageJSON(w, body)
 }
 
 // triageLimit parses ?limit=, defaulting and bounding it. A limit that is not a
@@ -239,7 +194,7 @@ const maxSightingSubjects = 256
 // it. It also has to be a GET rather than a POST-with-a-body, because this is a
 // read a consumer makes against a replica, and every POST is refused there.
 func (s *apiServer) handleSightingsFor(w http.ResponseWriter, r *http.Request) {
-	if s.db == nil {
+	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
@@ -265,13 +220,7 @@ func (s *apiServer) handleSightingsFor(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), apiQueryTimeout)
 	defer cancel()
 
-	var bySubject map[string][]hopper.Sighting
-	var err error
-	if s.results != nil {
-		bySubject, err = hopper.SightingsFromStore(ctx, s.results, subjects)
-	} else {
-		bySubject, err = s.db.SightingsFor(ctx, subjects)
-	}
+	bySubject, err := hopper.SightingsFromStore(ctx, s.results, subjects)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "sightings lookup failed",
 			"subjects", len(subjects), "error", err, "remote", r.RemoteAddr)

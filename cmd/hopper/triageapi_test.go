@@ -3,103 +3,27 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"testing"
 
-	"github.com/atomdrift-project/hopper"
+	"github.com/atomdrift-project/hopper/store"
 )
 
-// seedUnconvictedQueue inserts n unknown-labeled samples carrying a hostile trait, which
-// is TriageNew's population. The recipe mirrors hopper's own triage tests:
-// insert, then store a cleave result whose single file entry carries a trait
-// level, because queue membership is computed from the stored analysis rather
-// than from the row alone.
-func seedUnconvictedQueue(t *testing.T, ctx context.Context, db *hopper.DB, n int) {
-	t.Helper()
-	for i := range n {
-		sha := fmt.Sprintf("%064x", i+1)
-		if err := db.InsertSample(ctx, &hopper.Sample{
-			SHA256: sha,
-			Label:  "unknown",
-			Path:   fmt.Sprintf("incoming/forager/%d.tgz", i),
-		}); err != nil {
-			t.Fatalf("InsertSample(%s): %v", sha, err)
-		}
-		// Two crit-4 traits, not one: unconvicted-suspicious now requires
-		// suspicious_count > 1 unconditionally (the OR label='unknown' arm was
-		// removed to bound the population), so a single suspicious finding no
-		// longer selects and this fixture would seed an empty queue.
-		result := fmt.Appendf(nil, `{"fs":[{"sha":%q,"type":"elf","x":0,"dp":0,"ts":[{"l":4},{"l":4}]}]}`, sha)
-		if err := db.UpdateCleaveResult(ctx, sha, result, nil, ""); err != nil {
-			t.Fatalf("UpdateCleaveResult(%s): %v", sha, err)
-		}
-	}
-}
-
-func newTriageAPI(t *testing.T, ctx context.Context) *apiServer {
-	t.Helper()
-	db := mustOpenDB(t, ctx, filepath.Join(t.TempDir(), "hopper.db"))
-	t.Cleanup(db.Close)
-	if err := db.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	return &apiServer{db: db, tracker: newWorkerTracker()}
-}
-
-// selectFrom issues one GET /v1/triage/{queue} and decodes the envelope.
-func selectFrom(t *testing.T, api *apiServer, queue, query string) (shas []string, code int) {
-	t.Helper()
-	r := httptest.NewRequest(http.MethodGet, "/v1/triage/"+queue+query, http.NoBody)
+// selectStatus issues one GET /v1/triage/{queue} and returns its status.
+func selectStatus(api *apiServer, queue string) int {
+	r := httptest.NewRequest(http.MethodGet, "/v1/triage/"+queue, http.NoBody)
 	r.SetPathValue("queue", queue)
 	rec := httptest.NewRecorder()
 	api.handleTriageSelect(rec, r)
-	if rec.Code != http.StatusOK {
-		return nil, rec.Code
-	}
-	var body struct {
-		Samples []*hopper.Sample `json:"samples"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode select body: %v (%s)", err, rec.Body.Bytes())
-	}
-	for _, s := range body.Samples {
-		shas = append(shas, s.SHA256)
-	}
-	return shas, rec.Code
-}
-
-// TestTriageSelectIsARead pins the contract: a select claims nothing, so
-// repeated selects return the same head and limit alone bounds the result.
-// Who works which sample is the consumer's to decide; the lease this replaced
-// held every returned row for two hours and stranded whole queues.
-func TestTriageSelectIsARead(t *testing.T) {
-	ctx := context.Background()
-	api := newTriageAPI(t, ctx)
-	seedUnconvictedQueue(t, ctx, api.db, 6)
-
-	first, code := selectFrom(t, api, "unconvicted-suspicious", "?limit=3")
-	if code != http.StatusOK || len(first) != 3 {
-		t.Fatalf("first select = %v, status %d; want 3 samples", first, code)
-	}
-	second, _ := selectFrom(t, api, "unconvicted-suspicious", "?limit=3")
-	if !slices.Equal(first, second) {
-		t.Errorf("second select = %v, want the same head %v", second, first)
-	}
-	all, _ := selectFrom(t, api, "unconvicted-suspicious", "?limit=64")
-	if len(all) != 6 {
-		t.Errorf("wide select returned %d samples, want all 6", len(all))
-	}
+	return rec.Code
 }
 
 func TestTriageSelectUnknownQueue(t *testing.T) {
-	ctx := context.Background()
-	api := newTriageAPI(t, ctx)
+	api, _, _ := verdictAPI(t)
 
-	_, code := selectFrom(t, api, "nosuchqueue", "")
+	code := selectStatus(api, "nosuchqueue")
 	if code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", code)
 	}
@@ -117,82 +41,8 @@ func TestTriageSelectUnknownQueue(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode: %v (%s)", err, rec.Body.Bytes())
 	}
-	if len(body.Error.Queues) != len(hopper.TriageQueues) {
-		t.Errorf("404 body listed %d queues, registry has %d", len(body.Error.Queues), len(hopper.TriageQueues))
-	}
-}
-
-// TestTriageSelectLimit covers the parsing boundary: a bad limit is reported
-// rather than silently defaulted, because the caller asked for something
-// specific and would otherwise never find out it did not get it.
-func TestTriageSelectLimit(t *testing.T) {
-	ctx := context.Background()
-	api := newTriageAPI(t, ctx)
-	seedUnconvictedQueue(t, ctx, api.db, 3)
-
-	for _, bad := range []string{"?limit=0", "?limit=-1", "?limit=abc"} {
-		if _, code := selectFrom(t, api, "unconvicted-suspicious", bad); code != http.StatusBadRequest {
-			t.Errorf("limit %q: status = %d, want 400", bad, code)
-		}
-	}
-	// Absent limit uses the default rather than erroring.
-	if _, code := selectFrom(t, api, "unconvicted-suspicious", ""); code != http.StatusOK {
-		t.Errorf("no limit: status = %d, want 200", code)
-	}
-	// An oversized limit is clamped, not refused: the caller still gets work.
-	got, code := selectFrom(t, api, "unconvicted-suspicious", "?limit=100000")
-	if code != http.StatusOK {
-		t.Fatalf("huge limit: status = %d, want 200", code)
-	}
-	if len(got) != 3 {
-		t.Errorf("huge limit returned %d samples, want the 3 that exist", len(got))
-	}
-}
-
-func TestTriageDepth(t *testing.T) {
-	ctx := context.Background()
-	api := newTriageAPI(t, ctx)
-	seedUnconvictedQueue(t, ctx, api.db, 4)
-
-	depth := func(queue string) *httptest.ResponseRecorder {
-		t.Helper()
-		r := httptest.NewRequest(http.MethodGet, "/v1/triage/"+queue+"/depth", http.NoBody)
-		r.SetPathValue("queue", queue)
-		rec := httptest.NewRecorder()
-		api.handleTriageDepth(rec, r)
-		return rec
-	}
-
-	rec := depth("unconvicted-suspicious")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("new depth: status = %d body = %s", rec.Code, rec.Body.Bytes())
-	}
-	var body struct {
-		Queue  string `json:"queue"`
-		Depth  int64  `json:"depth"`
-		Capped bool   `json:"capped"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if body.Queue != "unconvicted-suspicious" {
-		t.Errorf("queue = %q, want new", body.Queue)
-	}
-	if body.Depth != 4 {
-		t.Errorf("depth = %d, want 4", body.Depth)
-	}
-	if body.Capped {
-		t.Errorf("capped = true for a depth of %d", body.Depth)
-	}
-
-	// The queues that used to have no countable population now answer like any
-	// other: their depth is their own selection counted, so there is no
-	// "uncountable" case left to 404 on.
-	if rec := depth("acquit"); rec.Code != http.StatusOK {
-		t.Errorf("acquit depth: status = %d, want 200 — every queue answers a depth now", rec.Code)
-	}
-	if rec := depth("nosuchqueue"); rec.Code != http.StatusNotFound {
-		t.Errorf("unknown queue depth: status = %d, want 404", rec.Code)
+	if want := store.TriageQueueNames(); !slices.Equal(body.Error.Queues, want) {
+		t.Errorf("404 body listed %v, the store serves %v", body.Error.Queues, want)
 	}
 }
 
@@ -220,7 +70,7 @@ func TestTriageRoutesAreReadOnlySafe(t *testing.T) {
 }
 
 func TestTriageAdmissionBoundsSelectAndDepth(t *testing.T) {
-	api := newTriageAPI(t, context.Background())
+	api, _, _ := verdictAPI(t)
 	// Initialize the gate and occupy all of its slots, as concurrent queries do.
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
@@ -254,7 +104,7 @@ func TestTriageAdmissionBoundsSelectAndDepth(t *testing.T) {
 	for range triageQuerySlots {
 		<-api.triageSem
 	}
-	_, code := selectFrom(t, api, "popular", "")
+	code := selectStatus(api, "popular")
 	if code != http.StatusOK || len(api.triageSem) != 0 {
 		t.Fatalf("select after release: status %d, slots held %d", code, len(api.triageSem))
 	}

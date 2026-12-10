@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -124,13 +125,23 @@ func (st *Store) Watermark(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
-// Scanned counts the files scanned on their own.
-func (st *Store) Scanned(ctx context.Context) (int64, error) {
-	var n int64
-	if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM scans`).Scan(&n); err != nil {
-		return 0, fmt.Errorf("store: scanned: %w", err)
+// Analyzed estimates the files atomscan has judged, on their own or inside an
+// archive. scans holds only the former, a small share of them. It is the
+// planner's estimate, as an exact count reads hundreds of millions of rows.
+func (st *Store) Analyzed(ctx context.Context) (int64, error) {
+	var out []byte
+	if err := st.pool.QueryRow(ctx, `EXPLAIN (FORMAT JSON) SELECT FROM verdicts WHERE scanner_id = 1`).Scan(&out); err != nil {
+		return 0, fmt.Errorf("store: analyzed: %w", err)
 	}
-	return n, nil
+	var plans []struct {
+		Plan struct {
+			Rows float64 `json:"Plan Rows"`
+		} `json:"Plan"`
+	}
+	if err := json.Unmarshal(out, &plans); err != nil || len(plans) != 1 {
+		return 0, fmt.Errorf("store: analyzed: unreadable plan: %w", err)
+	}
+	return int64(plans[0].Plan.Rows), nil
 }
 
 // WorkFile is one file in a dashboard list: where it is and how atomscan
