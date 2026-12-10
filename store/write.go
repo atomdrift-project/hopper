@@ -397,8 +397,8 @@ func (w *writer) sameAs(i int, s *storedOpinion) bool {
 	if f.Scan.Level != 0 && f.Scan.Level != impliedLevel {
 		line["level"] = float64(f.Scan.Level)
 	}
-	if f.Scan.DefaultFPR != nil {
-		line["default_fpr"] = float64(*f.Scan.DefaultFPR)
+	if cutoff := f.Scan.PolicyCutoff(); cutoff != nil {
+		line["default_fpr"] = float64(*cutoff)
 	}
 	var stored map[string]any
 	if s.summary != nil && json.Unmarshal(s.summary, &stored) != nil {
@@ -738,7 +738,7 @@ func (w *writer) fileRows(i int, r *verdictRows) error {
 		Engine     string  `json:"eng,omitempty"`
 		Level      int     `json:"level,omitempty"`
 		DefaultFPR *uint16 `json:"default_fpr,omitempty"`
-	}{f.Scan.Engine, level, f.Scan.DefaultFPR})
+	}{f.Scan.Engine, level, f.Scan.PolicyCutoff()})
 	if err != nil {
 		return err
 	}

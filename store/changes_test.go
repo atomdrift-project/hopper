@@ -198,10 +198,10 @@ func TestPolicyOnlyUploadInvalidatesRootAndMember(t *testing.T) {
 	st := open(t)
 	ctx := t.Context()
 	r := archive()
-	r.header = strings.Replace(r.header, `"level":25`, `"default_fpr":3000`, 1)
+	r.header = strings.Replace(r.header, `"level":25`, `"cutoff":3000`, 1)
 	r.write(ctx, t, st)
 	a := listen(st, "package bytes", "script bytes")
-	r.header = strings.NewReplacer(`"default_fpr":3000`, `"default_fpr":0`, "T15:00:00Z", "T16:00:00Z").Replace(r.header)
+	r.header = strings.NewReplacer(`"cutoff":3000`, `"cutoff":0`, "T15:00:00Z", "T16:00:00Z").Replace(r.header)
 	r.write(ctx, t, st)
 	if got, want := a.take(), []string{"verdict package bytes", "verdict script bytes"}; !slices.Equal(got, want) {
 		t.Fatalf("announced %q, want %q", got, want)

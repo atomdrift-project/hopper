@@ -62,9 +62,19 @@ type Stamp struct {
 	Feed       string  `json:"feed"`
 	Worker     string  `json:"worker"`
 	Level      int     `json:"level"`
-	DefaultFPR *uint16 `json:"default_fpr"`
-	MaxFPR     *uint16 `json:"max_fpr"` // accepted for wire compatibility; ceiling is fixed at 65535
+	Cutoff     *uint16 `json:"cutoff"`
+	DefaultFPR *uint16 `json:"default_fpr"` // accepted for wire compatibility with older v8 uploads
+	MaxFPR     *uint16 `json:"max_fpr"`     // accepted for wire compatibility; ceiling is fixed at 65535
 	MS         int64   `json:"ms"`
+}
+
+// PolicyCutoff returns the bundle's recommended hostile cutoff, preferring
+// "cutoff" and falling back to the earlier "default_fpr" spelling.
+func (s Stamp) PolicyCutoff() *uint16 {
+	if s.Cutoff != nil {
+		return s.Cutoff
+	}
+	return s.DefaultFPR
 }
 
 // Ref is something a scanned artifact points at: a package or a URL.

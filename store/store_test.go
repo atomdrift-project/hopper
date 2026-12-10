@@ -870,7 +870,7 @@ func TestScannerCheck(t *testing.T) {
 func TestWriteModelFiringMarker(t *testing.T) {
 	st := open(t)
 	r := archive()
-	r.header = strings.Replace(r.header, `"level":25`, `"default_fpr":3000`, 1)
+	r.header = strings.Replace(r.header, `"level":25`, `"cutoff":3000`, 1)
 	r.files[0]["ml"] = map[string]any{"class": "benign", "fires_at": 65535}
 	r.write(t.Context(), t, st)
 	for _, tc := range []struct {

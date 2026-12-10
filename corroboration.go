@@ -654,7 +654,7 @@ func markWeakSighting(r *LookupRecord) {
 func corroborateWith(r *LookupRecord, a Assessment) bool {
 	if a.Confidence == Weak {
 		markWeakSighting(r)
-		if r.DefaultFPR != nil {
+		if r.Cutoff != nil {
 			r.Findings = append(r.Findings, feedFinding(a))
 			return true
 		}

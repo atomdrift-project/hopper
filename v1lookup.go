@@ -88,7 +88,7 @@ type LookupRecord struct {
 	// OwnAssignedClass when it stands. A review can settle the merged marker:
 	// cleared is -1, convicted is 0.
 	FiresAt                *int    `json:"fires_at"`
-	DefaultFPR             *uint16 `json:"default_fpr,omitempty"`
+	Cutoff                 *uint16 `json:"cutoff,omitempty"`
 	UncorroboratedSighting bool    `json:"uncorroborated_sighting,omitempty"`
 	// OwnFiresAt is atomscan's level for these bytes before threat-feed
 	// citations or the artifacts it points at tightened it into FiresAt:
@@ -612,7 +612,7 @@ func (db *DB) recordSample(ctx context.Context, query string, args ...any) (*Sam
 // does a legacy sample.
 func RecordOfStore(r *store.Record) *LookupRecord {
 	sha := hex.EncodeToString(r.SHA256)
-	out := &LookupRecord{SHA256: &sha, FiresAt: r.FiresAt, DefaultFPR: r.DefaultFPR, OwnAssignedClass: r.AssignedClass, Findings: []LookupFinding{}, State: StatePending}
+	out := &LookupRecord{SHA256: &sha, FiresAt: r.FiresAt, Cutoff: r.DefaultFPR, OwnAssignedClass: r.AssignedClass, Findings: []LookupFinding{}, State: StatePending}
 	if r.FiresAt != nil {
 		own := *r.FiresAt
 		out.OwnFiresAt = &own
