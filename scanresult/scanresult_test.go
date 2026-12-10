@@ -207,13 +207,13 @@ func TestDecodeRejects(t *testing.T) {
 			r.header = strings.Replace(r.header, `"engine":"3.0.0"`, `"engine":"`+strings.Repeat("x", MaxStamp+1)+`"`, 1)
 		}, "engine"},
 		"unbounded count": {func(r *result) { r.header = strings.Replace(r.header, `"files":2`, `"files":999999`, 1) }, "file 2"},
-		// fires_at is a smallint column: what it cannot hold is refused here,
+		// A level outside the wire range is refused here,
 		// not by the database on every retry.
 		"fractional level": {func(r *result) { r.files[1]["ml"] = json.RawMessage(`{"class":"benign","fires_at":12.5}`) }, "ml: fires_at 12.5"},
 		"level below -1":   {func(r *result) { r.files[1]["floor"] = map[string]any{"class": "benign", "fires_at": -2} }, "floor: fires_at -2"},
 		"level too large": {func(r *result) {
-			r.files[1]["verdict"] = map[string]any{"outcome": "ok", "class": "benign", "fires_at": 40000}
-		}, "verdict: fires_at 40000"},
+			r.files[1]["verdict"] = map[string]any{"outcome": "ok", "class": "benign", "fires_at": 65536}
+		}, "verdict: fires_at 65536"},
 		"level as text": {func(r *result) {
 			r.files[0]["scanners"] = map[string]any{"clamav": map[string]any{"class": "benign", "fires_at": "3"}}
 		}, `fires_at "3"`},

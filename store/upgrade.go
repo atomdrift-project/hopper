@@ -29,6 +29,18 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		slog.InfoContext(ctx, "store: upgrade skipped: the session is read-only")
 		return nil
 	}
+	var narrowFiresAt bool
+	if err := st.pool.QueryRow(ctx, `SELECT atttypid = 'smallint'::regtype
+		FROM pg_attribute WHERE attrelid = 'verdicts'::regclass AND attname = 'fires_at'`).Scan(&narrowFiresAt); err != nil {
+		return fmt.Errorf("store: upgrade: fires_at type: %w", err)
+	}
+	if narrowFiresAt {
+		if _, err := st.pool.Exec(ctx, `ALTER TABLE verdicts
+			ALTER COLUMN fires_at TYPE integer,
+			ADD CHECK (fires_at <= 65535)`); err != nil {
+			return fmt.Errorf("store: upgrade: widen fires_at: %w", err)
+		}
+	}
 	if err := st.respace(ctx); err != nil {
 		return fmt.Errorf("store: upgrade: %w", err)
 	}
@@ -69,6 +81,8 @@ func (st *Store) Upgrade(ctx context.Context) error {
 	// built by hand on the primary and galadriel the same day, so there this
 	// finds them and builds nothing.
 	for _, step := range []struct{ name, ddl string }{
+		{"verdicts_default_flagged", `CREATE INDEX CONCURRENTLY verdicts_default_flagged ON verdicts ((` + defaultClassExpr +
+			`), sample_id) WHERE scanner_id = 1 AND ` + defaultClassExpr + ` <> 'benign'`},
 		{"samples_label", `CREATE INDEX CONCURRENTLY samples_label ON samples (label, id)`},
 		{"samples_labeled_route", `CREATE INDEX CONCURRENTLY samples_labeled_route ON samples (file_type, id)
 			WHERE label IN ('bad', 'good')`},

@@ -85,7 +85,7 @@ func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
 			FROM verdicts v
 			JOIN samples s ON s.id = v.sample_id
 			LEFT JOIN names n ON n.id = s.name_id
-			WHERE v.scanner_id = $2 AND v.class = 'hostile' AND v.sample_id = ANY ($1) AND s.label <> 'good'
+			WHERE v.scanner_id = $2 AND `+raiseHostile+` AND v.sample_id = ANY ($1) AND s.label <> 'good'
 			ORDER BY s.sha256
 			LIMIT $3`, reach, atomscan, raiseRaised+1)
 		if err != nil {
@@ -120,6 +120,10 @@ func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
 	return &raised, nil
 }
 
+// raiseHostile is the conviction gate for detections, not for ledger claims.
+var raiseHostile = `(CASE WHEN v.summary ? 'default_fpr'
+  THEN ` + defaultClassSQL("v", "") + ` ELSE v.class END) = 'hostile'`
+
 // raisingRefs returns the references of file id that resolve to something
 // hostile, and whether it holds more references than were examined.
 func (st *Store) raisingRefs(ctx context.Context, id int64) (by []Raiser, truncated bool, err error) {
@@ -136,19 +140,19 @@ func (st *Store) raisingRefs(ctx context.Context, id int64) (by []Raiser, trunca
 				SELECT x.sha256, x.fires_at FROM (
 					SELECT s.id, s.sha256, v.fires_at
 					FROM samples s
-					JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2 AND v.class = 'hostile'
+					JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2 AND `+raiseHostile+`
 					WHERE r.kind <> 'url_fetch' AND s.name_id = r.name_id AND s.version = r.version AND s.label <> 'good'
 					UNION ALL
 					SELECT s.id, s.sha256, v.fires_at
 					FROM (SELECT id, sha256, label FROM samples
 					      WHERE r.kind = 'url_fetch' AND name_id = r.name_id AND version = r.version
 					      ORDER BY id DESC LIMIT 1) s
-					JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2 AND v.class = 'hostile'
+					JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2 AND `+raiseHostile+`
 					WHERE s.label <> 'good'
 					UNION ALL
 					SELECT s.id, s.sha256, v.fires_at
 					FROM samples s
-					JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2 AND v.class = 'hostile'
+					JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2 AND `+raiseHostile+`
 					WHERE r.kind = 'url_fetch' AND s.sha256 = r.fetched AND s.label <> 'good'
 				) x WHERE x.id <> $1 LIMIT 1) h
 			ORDER BY r.name_id, r.version, r.kind

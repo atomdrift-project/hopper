@@ -193,3 +193,28 @@ func TestVerdictChangeAnnounced(t *testing.T) {
 		t.Errorf("record %+v, %v; want benign", rec, err)
 	}
 }
+
+func TestPolicyOnlyUploadInvalidatesRootAndMember(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	r := archive()
+	r.header = strings.Replace(r.header, `"level":25`, `"default_fpr":3000`, 1)
+	r.write(ctx, t, st)
+	a := listen(st, "package bytes", "script bytes")
+	r.header = strings.NewReplacer(`"default_fpr":3000`, `"default_fpr":0`, "T15:00:00Z", "T16:00:00Z").Replace(r.header)
+	r.write(ctx, t, st)
+	if got, want := a.take(), []string{"verdict package bytes", "verdict script bytes"}; !slices.Equal(got, want) {
+		t.Fatalf("announced %q, want %q", got, want)
+	}
+	for _, name := range []string{"package bytes", "script bytes"} {
+		rec, err := st.BySHA256(ctx, digestOf(name))
+		if err != nil || rec.DefaultFPR == nil || *rec.DefaultFPR != 0 || rec.FiresAt == nil || *rec.FiresAt != 12 {
+			t.Fatalf("%s lookup = %+v, %v", name, rec, err)
+		}
+	}
+	r.header = strings.Replace(r.header, "T16:00:00Z", "T17:00:00Z", 1)
+	r.write(ctx, t, st)
+	if got := a.take(); len(got) != 0 {
+		t.Fatalf("unchanged policy announced %q", got)
+	}
+}

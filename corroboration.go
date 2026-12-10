@@ -632,7 +632,7 @@ func (db *DB) corroborate(ctx context.Context, r *LookupRecord, flagged bool, ve
 	if !corroborateWith(r, a) {
 		return r, 0
 	}
-	if measured != nil && *measured != *r.FiresAt {
+	if measured != nil && r.FiresAt != nil && *measured != *r.FiresAt {
 		db.corroborationCounts.tightened.Add(1)
 	}
 	return r, ledgerTTL
@@ -647,7 +647,18 @@ func Corroborate(r *LookupRecord, rows []Sighting, version string) bool {
 	return corroborateWith(r, AssessRelease(rows, version))
 }
 
+func markWeakSighting(r *LookupRecord) {
+	r.UncorroboratedSighting = true
+}
+
 func corroborateWith(r *LookupRecord, a Assessment) bool {
+	if a.Confidence == Weak {
+		markWeakSighting(r)
+		if r.DefaultFPR != nil {
+			r.Findings = append(r.Findings, feedFinding(a))
+			return true
+		}
+	}
 	confidence := a.Confidence
 	// Our own analysis, when it fired, is a second and independent voice.
 	// fired() is deliberately the same band scan calls suspicious-or-worse: a
@@ -708,6 +719,9 @@ func fromAssessment(a Assessment, sha256, purl, version string) *LookupRecord {
 		// Answerable now, from the feeds: nothing holds these bytes, so no
 		// analysis is coming that pending would promise.
 		State: StateAnalyzed,
+	}
+	if a.Confidence == Weak {
+		markWeakSighting(r)
 	}
 	if sha256 != "" {
 		d := sha256

@@ -866,3 +866,32 @@ func TestScannerCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteModelFiringMarker(t *testing.T) {
+	st := open(t)
+	r := archive()
+	r.header = strings.Replace(r.header, `"level":25`, `"default_fpr":3000`, 1)
+	r.files[0]["ml"] = map[string]any{"class": "benign", "fires_at": 65535}
+	r.write(t.Context(), t, st)
+	for _, tc := range []struct {
+		name     string
+		measured int
+	}{{"package bytes", 65535}, {"script bytes", -1}} {
+		sum := sha256.Sum256([]byte(tc.name))
+		rec, err := st.BySHA256(t.Context(), sum[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.FiresAt == nil || *rec.FiresAt != 12 || rec.DefaultFPR == nil || *rec.DefaultFPR != 3000 || rec.AssignedClass != "hostile" {
+			t.Errorf("%s: got %+v, want assigned hostile, merged marker 12, and default_fpr 3000", tc.name, rec)
+		}
+		ops, err := st.Opinions(t.Context(), []int64{rec.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ml := ops[rec.ID]["ml"]
+		if tc.measured >= 0 && (ml.FiresAt == nil || *ml.FiresAt != tc.measured) {
+			t.Errorf("%s: ml opinion fires_at = %v, want %d", tc.name, ml.FiresAt, tc.measured)
+		}
+	}
+}

@@ -66,7 +66,9 @@ type Record struct {
 	ScannedAt time.Time
 	// FiresAt is the tightest false-positive budget at which the file grades
 	// hostile: lower is worse, -1 never fires, nil means no level was measured.
-	FiresAt *int
+	FiresAt       *int
+	DefaultFPR    *uint16
+	AssignedClass string // explicit non-model or unmeasured opinion
 	// Name is the release's PURL without a version, empty for a loose file.
 	Name    string
 	Version string
@@ -126,9 +128,11 @@ var reviewedGood = `(c.label = 'good' AND ` + reviewedBy("c") + `)`
 // most 1 KB and stored inline, and recordColumns leave the report out, so
 // serving a record never reads one.
 type summary struct {
-	Engine string    `json:"eng"`
-	Reason string    `json:"reason"`
-	Top    []Finding `json:"top"`
+	DefaultFPR *uint16   `json:"default_fpr"`
+	By         string    `json:"by"`
+	Engine     string    `json:"eng"`
+	Reason     string    `json:"reason"`
+	Top        []Finding `json:"top"`
 }
 
 // Store reads and writes the verdict schema through a connection pool.
@@ -260,6 +264,10 @@ func (st *Store) record(ctx context.Context, query string, args ...any) (*Record
 	var s summary
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return nil, fmt.Errorf("store: sample %d: verdict summary: %w", r.ID, err)
+	}
+	r.DefaultFPR = s.DefaultFPR
+	if r.FiresAt == nil || assignsClass(s.By) {
+		r.AssignedClass = r.Class
 	}
 	r.Engine, r.Reason, r.Findings = cmp.Or(engine, s.Engine), s.Reason, s.Top
 	return &r, nil

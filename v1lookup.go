@@ -82,18 +82,22 @@ type LookupRecord struct {
 	SHA256 *string `json:"sha256"`
 	PURL   *string `json:"purl"`
 	// FiresAt is the tightest false-positive budget per 100 million benign
-	// files at which this artifact grades hostile: lower is worse, -1 fires at
-	// no level at all, and null means no level applies to this record. It is
-	// measured, never chosen — a caller's own budget is what it gets compared
-	// against, and that comparison does not happen here — except where a
-	// review settled it (Reviewed): cleared is -1, convicted is 0.
-	FiresAt *int `json:"fires_at"`
+	// files at which this artifact grades hostile: lower is worse, -1 fires
+	// at no level at all, and null means no numeric marker applies. The
+	// merged value may be assigned by a juror rather than measured; use
+	// OwnAssignedClass when it stands. A review can settle the merged marker:
+	// cleared is -1, convicted is 0.
+	FiresAt                *int    `json:"fires_at"`
+	DefaultFPR             *uint16 `json:"default_fpr,omitempty"`
+	UncorroboratedSighting bool    `json:"uncorroborated_sighting,omitempty"`
 	// OwnFiresAt is atomscan's level for these bytes before threat-feed
 	// citations or the artifacts it points at tightened it into FiresAt:
 	// what a reader weighs against its own analysis. Null when atomscan has
 	// not judged the bytes.
-	OwnFiresAt    *int    `json:"own_fires_at"`
-	EngineVersion *string `json:"engine_version"`
+	OwnFiresAt *int `json:"own_fires_at"`
+	// OwnAssignedClass is the explicit own grade when re-thresholding OwnFiresAt would misread it.
+	OwnAssignedClass string  `json:"own_assigned_class,omitempty"`
+	EngineVersion    *string `json:"engine_version"`
 	// TraitsVersion is the analyzer-judgment hash this verdict was produced
 	// under — hopper's invalidation key. Distinct from EngineVersion (the scan
 	// build): a build can change without the judgment changing, and this field
@@ -608,7 +612,7 @@ func (db *DB) recordSample(ctx context.Context, query string, args ...any) (*Sam
 // does a legacy sample.
 func RecordOfStore(r *store.Record) *LookupRecord {
 	sha := hex.EncodeToString(r.SHA256)
-	out := &LookupRecord{SHA256: &sha, FiresAt: r.FiresAt, Findings: []LookupFinding{}, State: StatePending}
+	out := &LookupRecord{SHA256: &sha, FiresAt: r.FiresAt, DefaultFPR: r.DefaultFPR, OwnAssignedClass: r.AssignedClass, Findings: []LookupFinding{}, State: StatePending}
 	if r.FiresAt != nil {
 		own := *r.FiresAt
 		out.OwnFiresAt = &own

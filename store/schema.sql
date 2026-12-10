@@ -152,7 +152,7 @@ CREATE TABLE verdicts (
 	class      class,
 	-- scanners.id: a CHECK, not a key (see above). A new scanner widens it.
 	scanner_id smallint    NOT NULL CHECK (scanner_id BETWEEN 1 AND 9),
-	fires_at   smallint    CHECK (fires_at >= -1),
+	fires_at   integer     CHECK (fires_at BETWEEN -1 AND 65535),
 	ruleset    text        NOT NULL,
 	digest     bytea       CHECK (octet_length(digest) = 32),
 	summary    jsonb,
@@ -167,6 +167,32 @@ CREATE TABLE verdicts (
 -- ms (3.2 at worst) through the key, for an index 2% of the key's size.
 -- (The triage queues start from scans_flagged.)
 CREATE INDEX verdicts_flagged ON verdicts (scanner_id, class, sample_id) WHERE class <> 'benign';
+
+-- Derived default classes for feeds and reviews. The expression is also in class.go.
+CREATE INDEX verdicts_default_flagged ON verdicts (((CASE
+	WHEN fires_at IS NULL OR summary->>'by' IN ('floor', 'llm', 'drift_heuristic', 'drift_llm', 'package_context', 'uplink') THEN class
+	WHEN fires_at < 0 THEN 'benign'
+	WHEN jsonb_typeof(summary->'default_fpr') = 'number'
+	THEN CASE
+		WHEN fires_at <= (summary->>'default_fpr')::numeric THEN 'hostile'::class
+		WHEN fires_at <= least(65535, greatest(500, 100 * (summary->>'default_fpr')::numeric)) THEN 'suspicious'::class
+		ELSE 'benign'::class END
+	WHEN fires_at <= 25 THEN 'hostile'
+	WHEN fires_at <= 3000 THEN 'suspicious'
+	ELSE 'benign'
+END)), sample_id)
+	WHERE scanner_id = 1 AND (CASE
+	WHEN fires_at IS NULL OR summary->>'by' IN ('floor', 'llm', 'drift_heuristic', 'drift_llm', 'package_context', 'uplink') THEN class
+	WHEN fires_at < 0 THEN 'benign'
+	WHEN jsonb_typeof(summary->'default_fpr') = 'number'
+	THEN CASE
+		WHEN fires_at <= (summary->>'default_fpr')::numeric THEN 'hostile'::class
+		WHEN fires_at <= least(65535, greatest(500, 100 * (summary->>'default_fpr')::numeric)) THEN 'suspicious'::class
+		ELSE 'benign'::class END
+	WHEN fires_at <= 25 THEN 'hostile'
+	WHEN fires_at <= 3000 THEN 'suspicious'
+	ELSE 'benign'
+END) <> 'benign';
 
 -- What a file says it is: the analyzer's identity block (a version resource,
 -- a bundle manifest, a code signature) as the last scan that read the file

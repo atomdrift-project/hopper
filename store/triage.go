@@ -224,6 +224,21 @@ func windowed(window time.Duration, where, order string) triageQueue {
 	}
 }
 
+// defaultHostileWindow selects default-policy hostile calls even when
+// the originating request was benign under its active override. Other queues
+// keep their original scan/floor/LLM admission population.
+func defaultHostileWindow(window time.Duration, where string) triageQueue {
+	return func(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
+		return st.sampleIDs(ctx, `SELECT s.id FROM verdicts a
+      JOIN scans sc ON sc.sample_id = a.sample_id
+      JOIN samples s ON s.id = a.sample_id
+      WHERE a.scanner_id = 1 AND `+defaultClassSQL("a", "")+` = 'hostile'
+      AND `+defaultClassSQL("a", "")+` <> 'benign'
+      AND sc.scanned_at > now() - $4::interval AND `+triageShared+` AND `+triageServable+` AND `+where+newest+` LIMIT $3`,
+			queue, excluded, n, window)
+	}
+}
+
 // sampleIDs runs a queue's selection.
 func (st *Store) sampleIDs(ctx context.Context, query string, args ...any) ([]int64, error) {
 	rows, err := st.pool.Query(ctx, query, args...)
@@ -253,7 +268,7 @@ const hostileReviewPark = `NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id
 
 // hostileReview is the review queues' membership over files created in the
 // window ($4).
-var hostileReview = triageSettled + ` AND a.class = 'hostile' AND s.label <> 'bad'
+var hostileReview = triageSettled + ` AND s.label <> 'bad'
 		AND coalesce(s.file_type, '') <> 'registry'
 		AND s.created_at > now() - $4::interval
 		AND ` + hostileReviewPark + `
@@ -289,22 +304,22 @@ var triageQueues = map[string]triageQueue{
 	// in the last three days, outside any archive; one report retires a file
 	// for good. The describe queue's fallout band asks for the explanation
 	// first (describe.go); this is the backstop.
-	"fallout": windowed(falloutWindow, triageSettled+` AND a.class = 'hostile' AND coalesce(s.file_type, '') <> 'registry'
+	"fallout": defaultHostileWindow(falloutWindow, triageSettled+` AND coalesce(s.file_type, '') <> 'registry'
 		AND s.created_at > now() - $4::interval
 		AND CASE WHEN EXISTS (SELECT 1 FROM verdicts lv WHERE lv.sample_id = s.id AND lv.scanner_id = 4
 		                      AND coalesce(lv.summary->>'reason', '') <> '')
 		         THEN NOT named(s.sha256, s.name_id, s.version)
 		         ELSE sc.scanned_at <= now() - interval '`+falloutDescribeHeadStart+`' END
 		AND `+hostileReviewPark+`
-		AND NOT EXISTS (SELECT 1 FROM contents c WHERE c.child_ids @> ARRAY[s.id])`, newest),
+		AND NOT EXISTS (SELECT 1 FROM contents c WHERE c.child_ids @> ARRAY[s.id])`),
 
 	// review-72h and review-30d: prism's /review list -- atomscan calls it
 	// hostile and it is not labelled bad -- split at reviewWindow by creation.
 	// Outside any archive; a report from either, or from fallout, retires a
 	// file for good.
-	"review-72h": windowed(reviewWindow, hostileReview, newest),
-	"review-30d": windowed(reviewFreshness, hostileReview+
-		fmt.Sprintf(` AND s.created_at <= now() - interval '%d hours'`, int(reviewWindow.Hours())), newest),
+	"review-72h": defaultHostileWindow(reviewWindow, hostileReview),
+	"review-30d": defaultHostileWindow(reviewFreshness, hostileReview+
+		fmt.Sprintf(` AND s.created_at <= now() - interval '%d hours'`, int(reviewWindow.Hours()))),
 
 	"fp-trait":      fpTrait,
 	"version-drift": versionDrift,
@@ -546,7 +561,7 @@ func review(ctx context.Context, st *Store, queue string, n int, excluded [][]by
 		LEFT JOIN verdicts f ON f.sample_id = s.id AND f.scanner_id = 2
 		LEFT JOIN verdicts m ON m.sample_id = s.id AND m.scanner_id = 3
 		WHERE s.label = 'unknown' AND a.outcome = 'ok' AND `+triageSettled+` AND `+triageShared+`
-		ORDER BY CASE a.class WHEN 'hostile' THEN 0 WHEN 'suspicious' THEN 1 ELSE 2 END,
+		ORDER BY CASE `+defaultClassSQL("a", "")+` WHEN 'hostile' THEN 0 WHEN 'suspicious' THEN 1 ELSE 2 END,
 		         `+floorHostile+` DESC, `+floorSuspicious+` DESC, `+num("m.summary->'prob'")+` DESC,
 		         s.created_at DESC, s.id DESC
 		LIMIT $3`,

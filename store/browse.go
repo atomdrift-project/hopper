@@ -194,13 +194,13 @@ func (st *Store) Opinions(ctx context.Context, ids []int64) (map[int64]map[strin
 			id      int64
 			scanner int16
 			o       Opinion
-			fires   *int16
+			fires   *int
 			summary []byte
 		)
 		if err := rows.Scan(&id, &scanner, &o.FormedAt, &o.Outcome, &o.Class, &fires, &o.Ruleset, &summary); err != nil {
 			return nil, fmt.Errorf("store: opinions: %w", err)
 		}
-		o.FormedAt, o.FiresAt, o.Summary = o.FormedAt.UTC(), widen(fires), json.RawMessage(summary)
+		o.FormedAt, o.FiresAt, o.Summary = o.FormedAt.UTC(), fires, json.RawMessage(summary)
 		if out[id] == nil {
 			out[id] = map[string]Opinion{}
 		}
@@ -333,14 +333,14 @@ func (st *Store) Parents(ctx context.Context, sha256 []byte, limit int) ([]Paren
 	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Parent, error) {
 		var (
 			p                  Parent
-			fires              *int16
+			fires              *int
 			scanned            *time.Time
 			path, source, feed *string
 			mtime, seen        *time.Time
 		)
 		err := row.Scan(&p.ID, &p.SHA256, &p.Name, &p.Version, &p.Type, &p.Path, &p.Class, &fires, &scanned,
 			&p.Filename, &path, &source, &feed, &mtime, &seen)
-		p.FiresAt = widen(fires)
+		p.FiresAt = fires
 		if scanned != nil {
 			p.ScannedAt = scanned.UTC()
 		}
@@ -440,7 +440,9 @@ type FeedQuery struct {
 	ClaimSigner string
 	Label       string
 	Names       []string
-	// Classes are the classes to keep: atomscan's, or the one a review
+	// FPR is an exact caller override. Nil uses each verdict's recorded default.
+	FPR *uint16
+	// Classes are the classes to keep: atomscan's at that budget, or one a review
 	// settled (Served), which takes precedence. Empty keeps every file
 	// atomscan reached a class on.
 	Classes []string
@@ -539,7 +541,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (FeedRow, error) {
 		var (
 			r                    FeedRow
-			fires                *int16
+			fires                *int
 			scanned              *time.Time
 			sum, llm             []byte
 			path, source, feed   *string
@@ -561,7 +563,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 		r.Facets = facetsOf(r.Name, r.Type, feeds, sighted)
 		r.Filename, r.RegistryTitle, r.RegistryDescription = fname, title, desc
 		r.Path, r.Source, r.Feed = deref(path), deref(source), deref(feed)
-		r.CreatedAt, r.FiresAt, r.MLProb = r.CreatedAt.UTC(), widen(fires), mlProb
+		r.CreatedAt, r.FiresAt, r.MLProb = r.CreatedAt.UTC(), fires, mlProb
 		if downloads != nil {
 			r.RegistryDownloads = int64(*downloads)
 		}
@@ -642,7 +644,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
 	}
-	// The verdict drives the walk, not the scan: verdicts_flagged holds each
+	// The verdict drives the walk, not the scan: verdicts_default_flagged holds each
 	// class's ids in order, so a class filter reads only its own rows, where
 	// walking scans probed every file in the window to find them. The joins
 	// are inner, so the order is the same.
@@ -659,9 +661,15 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 			where = append(where, "c.signer = "+bind(filter.ClaimSigner))
 		}
 	}
-	atom := bind(int16(atomscan))
+	// A literal lets a generic plan use the partial default-class index.
+	const atom = "1"
 	where = append(where, "v.scanner_id = "+atom)
-	class, ruledIn := classSQL(filter, bind)
+	var budget string
+	if filter.FPR != nil {
+		budget = bind(int(*filter.FPR))
+	}
+	effective := defaultClassSQL("v", budget)
+	class, ruledIn := classSQL(filter, bind, effective)
 	where = append(where, "s.file_type IS DISTINCT FROM 'registry'")
 	// Each facet joins its own range of sample_facets' key. The id is spelled
 	// out, not bound, for the same reason as the label below: a generic plan
@@ -753,7 +761,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 	query = `WITH page AS MATERIALIZED (` + page + `)
 		SELECT s.id, s.sha256, n.name, s.version, s.file_type, s.label::text, s.label_source, s.created_at, coalesce(s.url, ''), s.cited,
 			coalesce(s.provenance->'artifact'->>'filename', ''), l.path, l.source, l.feed,
-			coalesce(v.class::text, ''), v.fires_at, v.summary,
+			coalesce(` + effective + `::text, ''), v.fires_at, v.summary,
 			CASE WHEN jsonb_typeof(ml.summary->'prob') = 'number' THEN (ml.summary->>'prob')::float8 END,
 			llm.class::text, llm.summary, sc.scanned_at,
 			coalesce(s.provenance->'registry'->'record'->>'title', ''),
@@ -783,13 +791,18 @@ var reviewClass = map[string]string{"good": "benign", "bad": "hostile"}
 // empty, those a review moved onto one from elsewhere. The two are disjoint,
 // so a feed is their union. Labels are spelled out, as in feedSQL, so
 // samples_label can serve ruledIn.
-func classSQL(filter *FeedQuery, bind func(any) string) (class, ruledIn string) {
+func classSQL(filter *FeedQuery, bind func(any) string, effective string) (class, ruledIn string) {
 	if len(filter.Classes) == 0 {
 		return "v.class IS NOT NULL", ""
 	}
-	// The enum, not its text, so verdicts_flagged can serve a class.
+	// The enum, not its text, so the expression index can serve this.
 	classes := bind(filter.Classes) + "::class[]"
-	class = "v.class = ANY (" + classes + ")"
+	class = effective + " = ANY (" + classes + ")"
+	if filter.FPR == nil && !slices.Contains(filter.Classes, "benign") {
+		// Spell out the partial predicate: the generic planner cannot infer
+		// it from a parameterized class array.
+		class += " AND " + effective + " <> 'benign'"
+	}
 	var in []string
 	for _, label := range []string{"good", "bad"} {
 		switch {
@@ -806,7 +819,7 @@ func classSQL(filter *FeedQuery, bind func(any) string) (class, ruledIn string) 
 		return class, "" // no review can move a file onto a class from elsewhere
 	}
 	return class, "s.label IN (" + strings.Join(in, ", ") + ") AND " + reviewedBy("s") +
-		" AND v.class <> ALL (" + classes + ")"
+		" AND " + effective + " <> ALL (" + classes + ")"
 }
 
 func deref(p *string) string {
@@ -822,12 +835,4 @@ func utc(t *time.Time) *time.Time {
 	}
 	u := t.UTC()
 	return &u
-}
-
-func widen(p *int16) *int {
-	if p == nil {
-		return nil
-	}
-	v := int(*p)
-	return &v
 }

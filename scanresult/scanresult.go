@@ -58,11 +58,13 @@ type Stamp struct {
 	// Feed the rule feed they came from, when the scanner's install says.
 	// Kept as sent: a value hopper cannot read is ignored, never a reason to
 	// refuse the result.
-	RulesetAt string `json:"ruleset_at"`
-	Feed      string `json:"feed"`
-	Worker    string `json:"worker"`
-	Level     int    `json:"level"`
-	MS        int64  `json:"ms"`
+	RulesetAt  string  `json:"ruleset_at"`
+	Feed       string  `json:"feed"`
+	Worker     string  `json:"worker"`
+	Level      int     `json:"level"`
+	DefaultFPR *uint16 `json:"default_fpr"`
+	MaxFPR     *uint16 `json:"max_fpr"` // accepted for wire compatibility; ceiling is fixed at 65535
+	MS         int64   `json:"ms"`
 }
 
 // Ref is something a scanned artifact points at: a package or a URL.
@@ -396,7 +398,7 @@ var (
 // opinion checks that a verdict or juror object is a JSON object small enough
 // to be stored inline, that it carries a class exactly when its outcome is
 // ok, which it reports, and that its fires_at, if any, is a level the
-// verdicts table can hold: an integer from -1 to 32767.
+// verdicts table can hold: an integer from -1 to 65535.
 func opinion(obj json.RawMessage) (ok bool, err error) {
 	if len(obj) > MaxSummary {
 		return false, fmt.Errorf("%d bytes, limit %d", len(obj), MaxSummary)
@@ -421,8 +423,8 @@ func opinion(obj json.RawMessage) (ok bool, err error) {
 	case !ok && o.Class != "":
 		return false, fmt.Errorf("class %q on outcome %q", o.Class, o.Outcome)
 	case o.FiresAt != nil && string(o.FiresAt) != "null":
-		if n, err := strconv.ParseInt(string(o.FiresAt), 10, 16); err != nil || n < -1 {
-			return false, fmt.Errorf("fires_at %.20s, want an integer from -1 to 32767", o.FiresAt)
+		if n, err := strconv.ParseInt(string(o.FiresAt), 10, 32); err != nil || n < -1 || n > 65535 {
+			return false, fmt.Errorf("fires_at %.20s, want an integer from -1 to 65535", o.FiresAt)
 		}
 		return ok, nil
 	default:

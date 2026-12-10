@@ -157,7 +157,7 @@ func (st *Store) FillVerdicts(ctx context.Context, verdicts []Verdict) (int64, e
 	tag, err := st.pool.Exec(ctx, `INSERT INTO verdicts
 			(sample_id, formed_at, outcome, class, scanner_id, fires_at, ruleset, digest, summary, detail)
 		SELECT u.sample_id, u.at, coalesce((u.opinion->>'outcome')::outcome, 'ok'), (u.opinion->>'class')::class, $1,
-		       (u.opinion->>'fires_at')::smallint, u.ruleset, u.digest, u.opinion - 'outcome' - 'class' - 'fires_at', u.detail
+		       (u.opinion->>'fires_at')::integer, u.ruleset, u.digest, u.opinion - 'outcome' - 'class' - 'fires_at', u.detail
 		FROM unnest($2::bigint[], $3::jsonb[], $4::text[], $5::timestamptz[], $6::bytea[], $7::bytea[])
 		    AS u (sample_id, opinion, ruleset, at, digest, detail)
 		WHERE EXISTS (SELECT 1 FROM samples s WHERE s.id = u.sample_id)

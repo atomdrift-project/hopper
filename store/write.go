@@ -172,8 +172,9 @@ func (st *Store) write(ctx context.Context, files []scanresult.File) (Stats, err
 		st.refile(ctx, w.ids[:1])
 	}
 	if w.moved {
-		st.notify(ctx, "verdict", w.ids[:1])
+		w.policyChanges = append(w.policyChanges, w.ids[0])
 	}
+	st.notify(ctx, "verdict", w.policyChanges)
 	return w.stats, nil
 }
 
@@ -200,7 +201,8 @@ type writer struct {
 	stats   Stats
 	// moved is set when the artifact's atomscan verdict replaced one of
 	// another class or level.
-	moved bool
+	moved         bool
+	policyChanges []int64 // changes that can affect even a member's independent lookup
 }
 
 // conclusion is the outcome of a verdict, its class, and its error text when
@@ -395,6 +397,9 @@ func (w *writer) sameAs(i int, s *storedOpinion) bool {
 	if f.Scan.Level != 0 && f.Scan.Level != impliedLevel {
 		line["level"] = float64(f.Scan.Level)
 	}
+	if f.Scan.DefaultFPR != nil {
+		line["default_fpr"] = float64(*f.Scan.DefaultFPR)
+	}
 	var stored map[string]any
 	if s.summary != nil && json.Unmarshal(s.summary, &stored) != nil {
 		return false
@@ -586,7 +591,7 @@ func (w *writer) verdicts(ctx context.Context) error {
 	// atomscan's and the other scanners' rows first, then the jurors': every
 	// writer takes them in that order, each part in key order, so two cannot
 	// deadlock.
-	n, err := w.upsert(ctx, &r.lead, reformed, func(id int64, old []byte, rose bool, class *string, moved bool) {
+	n, err := w.upsert(ctx, &r.lead, reformed, func(id int64, old []byte, rose bool, class *string, moved, policyMoved bool) {
 		if report := w.files[r.file[id]].Report; report != nil && !bytes.Equal(old, report) {
 			w.stats.Reports++
 			w.stats.ReportsUnchanged--
@@ -600,6 +605,9 @@ func (w *writer) verdicts(ctx context.Context) error {
 		// return has changed. A member's own lookups are rare, and an
 		// archive it now makes worse is rescanned (rose) and announced then.
 		w.moved = w.moved || (moved && id == w.ids[0])
+		if policyMoved {
+			w.policyChanges = append(w.policyChanges, id)
+		}
 	})
 	if err != nil {
 		return fmt.Errorf("verdicts: %w", err)
@@ -727,9 +735,10 @@ func (w *writer) fileRows(i int, r *verdictRows) error {
 		level = 0
 	}
 	extra, err := json.Marshal(struct {
-		Engine string `json:"eng,omitempty"`
-		Level  int    `json:"level,omitempty"`
-	}{f.Scan.Engine, level})
+		Engine     string  `json:"eng,omitempty"`
+		Level      int     `json:"level,omitempty"`
+		DefaultFPR *uint16 `json:"default_fpr,omitempty"`
+	}{f.Scan.Engine, level, f.Scan.DefaultFPR})
 	if err != nil {
 		return err
 	}
@@ -818,7 +827,7 @@ func (w *writer) reformed(ctx context.Context, r *verdictRows) ([]int64, error) 
 			LEFT JOIN verdicts v ON v.sample_id = u.sample_id AND v.scanner_id = u.scanner_id
 			WHERE v.sample_id IS NULL OR (v.outcome, v.class, v.fires_at, v.summary) IS DISTINCT FROM
 			      (coalesce((u.opinion->>'outcome')::outcome, 'ok'), (u.opinion->>'class')::class,
-			       (u.opinion->>'fires_at')::smallint, u.opinion - 'outcome' - 'class' - 'fires_at')
+			       (u.opinion->>'fires_at')::integer, u.opinion - 'outcome' - 'class' - 'fires_at')
 			UNION ALL
 			SELECT g.sample_id FROM unnest($4::bigint[], $5::smallint[]) AS g(sample_id, scanner_id)
 			JOIN verdicts v ON v.sample_id = g.sample_id AND v.scanner_id = g.scanner_id) x
@@ -915,7 +924,7 @@ func (o *opinionRows) add(id int64, scanner int16, opinion, ruleset, extra strin
 // columns, beside the stored row (v). Its parameters are upsert's:
 // $1–$7 and $11 the rows, $8 lasting, $9 atomscan, $10 reformed.
 const upsertRows = `FROM (SELECT u.sample_id, u.scanner_id, coalesce((u.opinion->>'outcome')::outcome, 'ok') AS outcome,
-	             (u.opinion->>'class')::class AS class, (u.opinion->>'fires_at')::smallint AS fires_at,
+	             (u.opinion->>'class')::class AS class, (u.opinion->>'fires_at')::integer AS fires_at,
 	             u.ruleset, u.at, u.digest, u.detail,
 	             (u.opinion - 'outcome' - 'class' - 'fires_at') || u.extra AS summary
 	      FROM unnest($1::bigint[], $2::smallint[], $3::jsonb[], $4::text[], $5::timestamptz[], $6::bytea[], $7::jsonb[], $11::bytea[])
@@ -965,7 +974,7 @@ const refreshWindow = 720 * time.Hour
 // row written, and whether it replaced a row of another class or level.
 // upsert returns how many rows it wrote.
 func (w *writer) upsert(ctx context.Context, o *opinionRows, reformed []int64,
-	written func(id int64, oldDigest []byte, rose bool, class *string, moved bool),
+	written func(id int64, oldDigest []byte, rose bool, class *string, moved, policyMoved bool),
 ) (int64, error) {
 	if len(o.ids) == 0 {
 		return 0, nil
@@ -988,22 +997,26 @@ func (w *writer) upsert(ctx context.Context, o *opinionRows, reformed []int64,
 		           AND (verdicts.ruleset <> EXCLUDED.ruleset OR verdicts.formed_at < EXCLUDED.formed_at - `+refreshAge+`))
 		       OR (EXCLUDED.scanner_id = $9 AND EXCLUDED.sample_id = ANY($10)))
 		RETURNING sample_id, scanner_id, old.digest, coalesce(class > old.class, false), class::text,
-			old.sample_id IS NOT NULL AND (old.class, old.fires_at) IS DISTINCT FROM (class, fires_at)`,
+			old.sample_id IS NOT NULL AND (old.class, old.fires_at) IS DISTINCT FROM (class, fires_at),
+			old.sample_id IS NOT NULL AND
+			  (old.summary->'default_fpr', old.summary->'by')
+			  IS DISTINCT FROM (verdicts.summary->'default_fpr', verdicts.summary->'by')`,
 		o.ids, o.scanners, o.opinions, o.rulesets, o.times, o.digests, o.extras, lasting, atomscan, reformed, o.details)
 	if err != nil {
 		return 0, err
 	}
 	var (
-		id      int64
-		scanner int16
-		old     []byte
-		rose    bool
-		class   *string
-		moved   bool
+		id          int64
+		scanner     int16
+		old         []byte
+		rose        bool
+		class       *string
+		moved       bool
+		policyMoved bool
 	)
-	tag, err := pgx.ForEachRow(rows, []any{&id, &scanner, &old, &rose, &class, &moved}, func() error {
+	tag, err := pgx.ForEachRow(rows, []any{&id, &scanner, &old, &rose, &class, &moved, &policyMoved}, func() error {
 		if written != nil && scanner == atomscan {
-			written(id, old, rose, class, moved)
+			written(id, old, rose, class, moved, policyMoved)
 		}
 		return nil
 	})
