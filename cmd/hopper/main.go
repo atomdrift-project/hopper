@@ -1653,6 +1653,11 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	// Whether this process outlives the walk. Set before loadAll, which keys
 	// its background tasks off it.
 	api.serving = *apiAddr != ""
+	// A server passes archive labels on in the background, off the path of the
+	// results it is receiving.
+	if api.serving && api.results != nil {
+		go api.results.DeferCascades()(ctx)
+	}
 
 	// Nested-archive extraction spools intermediate containers to disk before
 	// descending. The default temp location is often a tmpfs (RAM) under

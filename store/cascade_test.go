@@ -1,7 +1,9 @@
 package store
 
 import (
+	"context"
 	"encoding/hex"
+	"slices"
 	"testing"
 	"time"
 )
@@ -163,4 +165,52 @@ func TestCascade(t *testing.T) {
 			t.Errorf("beside %+v, %v, plain %s, cited %s; want only cited good", beside, err, got["plain"], got["cited"])
 		}
 	})
+}
+
+// A server defers the cascade: the write that calls for it returns at once and
+// the contents follow.
+func TestDeferCascades(t *testing.T) {
+	st := open(t)
+	r := archive()
+	// Its one member benign, so a good label reaches it.
+	r.files[1]["verdict"] = map[string]any{"outcome": "ok", "class": "benign", "fires_at": -1}
+	delete(r.files[1], "floor")
+	r.write(t.Context(), t, st)
+	run := st.DeferCascades()
+	if ok, err := st.SetLabel(t.Context(), digestOf("package bytes"), Relabel{Label: "good", Source: "triage"}); err != nil || !ok {
+		t.Fatalf("set label: %v, %v", ok, err)
+	}
+	good := func() (n int) {
+		if err := st.pool.QueryRow(t.Context(), `SELECT count(*) FROM samples WHERE label_source LIKE 'cascade:%'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := good(); n != 0 {
+		t.Fatalf("%d files labelled before the cascade ran", n)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { run(ctx); close(done) }()
+	for deadline := time.Now().Add(10 * time.Second); good() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the deferred cascade labelled nothing")
+		}
+	}
+	cancel()
+	<-done
+}
+
+// A path nested under a hostile file's is inside it, at any depth; one that
+// only starts with the same letters is not.
+func TestTainted(t *testing.T) {
+	inside := map[int64]listing{
+		1: {ids: []int64{2, 3, 4, 5, 6}, paths: []string{"a", "a!!b", "x!!a!!b", "ab", "a!!b!!c"}},
+		3: {ids: []int64{7}, paths: []string{"d"}},
+	}
+	got := tainted(inside, []int64{2})
+	slices.Sort(got)
+	if want := []int64{2, 3, 6, 7}; !slices.Equal(got, want) {
+		t.Errorf("tainted %v, want %v", got, want)
+	}
 }

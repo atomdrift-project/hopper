@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -39,32 +41,98 @@ const (
 	hostileWeight   = 10 // what a hostile finding counts for against a suspicious one
 )
 
-// holdings is the SQL for the ids of everything inside the sample $1.
-const holdings = `WITH RECURSIVE held(id) AS (
-		SELECT u.id FROM contents c, unnest(c.child_ids) AS u(id) WHERE c.parent_id = $1
-		UNION
-		SELECT u.id FROM held h JOIN contents c ON c.parent_id = h.id, unnest(c.child_ids) AS u(id)
-	) `
+// listing is a container's contents: each file in it and the path it has there.
+type listing struct {
+	ids   []int64
+	paths []string
+}
 
-// taintedSQL is the ids of the files inside the sample $1 that no good label
-// may reach: those the scanner $2 rates hostile, and everything inside them,
-// whether that is listed under the file itself or, by its path, beside it.
-var taintedSQL = holdings + `, hostile(id) AS (
-		SELECT h.id FROM held h JOIN verdicts v ON v.sample_id = h.id AND v.scanner_id = $2
-		WHERE ` + defaultClassSQL("v", "") + ` = 'hostile'
-	), listed(id) AS (
-		SELECT i.id FROM (SELECT $1::bigint AS id UNION SELECT id FROM held) p
-		JOIN contents c ON c.parent_id = p.id
-		CROSS JOIN LATERAL (SELECT u.path FROM unnest(c.child_ids, c.paths) AS u(id, path)
-			WHERE u.id IN (SELECT id FROM hostile)) o
-		CROSS JOIN LATERAL (SELECT u.id FROM unnest(c.child_ids, c.paths) AS u(id, path)
-			WHERE starts_with(u.path, o.path || '!!')) i
-	), tainted(id) AS (
-		SELECT id FROM hostile UNION SELECT id FROM listed
-		UNION
-		SELECT u.id FROM tainted t JOIN contents c ON c.parent_id = t.id, unnest(c.child_ids) AS u(id)
+// listed reads the contents of id and of every container inside it. held is each
+// file found, once. Everything the cascade asks about the files is asked of
+// these ids, so the planner knows how few they are: asked of a recursive query
+// instead, it expects hundreds of thousands.
+func listed(ctx context.Context, tx pgx.Tx, id int64) (inside map[int64]listing, held []int64, err error) {
+	rows, err := tx.Query(ctx, `WITH RECURSIVE held(id) AS (
+			SELECT $1::bigint
+			UNION
+			SELECT u.id FROM held h JOIN contents c ON c.parent_id = h.id, unnest(c.child_ids) AS u(id)
+		)
+		SELECT c.parent_id, c.child_ids, c.paths FROM held h JOIN contents c ON c.parent_id = h.id`, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	inside = map[int64]listing{}
+	seen := map[int64]bool{id: true}
+	var (
+		parent int64
+		l      listing
 	)
-	SELECT coalesce(array_agg(id), '{}') FROM tainted`
+	if _, err := pgx.ForEachRow(rows, []any{&parent, &l.ids, &l.paths}, func() error {
+		inside[parent] = l
+		for _, child := range l.ids {
+			if !seen[child] {
+				seen[child] = true
+				held = append(held, child)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+	return inside, held, nil
+}
+
+// tainted returns the files that no good label may reach: the hostile ones,
+// and everything inside them, whether that is listed under the file itself or,
+// by its path, beside it. It reads each listed path once or twice, however
+// many of the files are hostile.
+func tainted(inside map[int64]listing, hostile []int64) []int64 {
+	if len(hostile) == 0 {
+		return []int64{}
+	}
+	bad := map[int64]bool{}
+	for _, id := range hostile {
+		bad[id] = true
+	}
+	var beside []int64
+	for _, l := range inside {
+		paths := map[string]bool{}
+		for i, id := range l.ids {
+			if bad[id] {
+				paths[l.paths[i]] = true
+			}
+		}
+		if len(paths) == 0 {
+			continue
+		}
+		for i, path := range l.paths {
+			for at := strings.Index(path, "!!"); at >= 0; {
+				if paths[path[:at]] {
+					beside = append(beside, l.ids[i])
+					break
+				}
+				next := strings.Index(path[at+2:], "!!")
+				if next < 0 {
+					break
+				}
+				at += 2 + next
+			}
+		}
+	}
+	queue := append(slices.Clone(hostile), beside...)
+	for _, id := range beside {
+		bad[id] = true
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, child := range inside[queue[i]].ids {
+			if !bad[child] {
+				bad[child] = true
+				queue = append(queue, child)
+			}
+		}
+	}
+	return slices.Collect(maps.Keys(bad))
+}
 
 // inherit is a file whose label the cascade changes.
 type inherit struct {
@@ -105,13 +173,35 @@ func (st *Store) Cascade(ctx context.Context, id int64, dryRun bool) (Cascaded, 
 			return err
 		}
 		mark := cascadePrefix + hex.EncodeToString(sha)
+		inside, held, err := listed(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		// Only these can change, whatever the archive says. Mostly there are
+		// none, and then nothing more is asked.
+		rows, err := tx.Query(ctx, `SELECT id FROM samples WHERE id = ANY($1)
+			AND (label_source = $2 OR label IN ('unknown', 'sighted'))`, held, mark)
+		if err != nil {
+			return err
+		}
+		open, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		if err != nil || len(open) == 0 {
+			return err
+		}
 		// The files that may take the label.
-		var implicated, tainted []int64
+		var implicated, barred []int64
 		switch label {
 		case "good":
-			err = tx.QueryRow(ctx, taintedSQL, id, atomscan).Scan(&tainted)
+			rows, err = tx.Query(ctx, `SELECT v.sample_id FROM verdicts v
+				WHERE v.sample_id = ANY($1) AND v.scanner_id = $2 AND `+defaultClassSQL("v", "")+` = 'hostile'`, held, atomscan)
+			if err != nil {
+				return err
+			}
+			var hostile []int64
+			hostile, err = pgx.CollectRows(rows, pgx.RowTo[int64])
+			barred = tainted(inside, hostile)
 		case "bad":
-			implicated, err = st.implicated(ctx, tx, id)
+			implicated, err = st.implicated(ctx, tx, id, inside, held)
 		default: // any other label only takes back what was inherited
 		}
 		if err != nil {
@@ -123,16 +213,16 @@ func (st *Store) Cascade(ctx context.Context, id int64, dryRun bool) (Cascaded, 
 		if dryRun {
 			lock = ""
 		}
-		rows, err := tx.Query(ctx, holdings+`SELECT s.id, s.sha256, s.label::text AS "from",
+		rows, err = tx.Query(ctx, `SELECT s.id, s.sha256, s.label::text AS "from",
 			coalesce(s.label_source, '') AS fromsource, w.to_label AS "to"
-			FROM held JOIN samples s ON s.id = held.id
+			FROM samples s
 			CROSS JOIN LATERAL (SELECT CASE
 				WHEN $2 = 'good' AND NOT s.id = ANY($5) THEN $2
 				WHEN $2 = 'bad' AND s.id = ANY($4) THEN $2
 				ELSE 'unknown' END AS to_label) w
-			WHERE s.id <> $1 AND (s.label_source = $3 OR (w.to_label <> 'unknown' AND s.label IN ('unknown', 'sighted')))
+			WHERE s.id = ANY($1) AND (s.label_source = $3 OR (w.to_label <> 'unknown' AND s.label IN ('unknown', 'sighted')))
 			  AND (s.label::text <> w.to_label)
-			ORDER BY s.sha256`+lock, id, label, mark, implicated, tainted)
+			ORDER BY s.sha256`+lock, open, label, mark, implicated, barred)
 		if err != nil {
 			return err
 		}
@@ -268,7 +358,7 @@ func (st *Store) qualifies(ctx context.Context, c *candidate) bool {
 
 // implicated returns the files inside the bad archive id that its malice is
 // laid on: up to cascadeBadLimit, most responsible first.
-func (st *Store) implicated(ctx context.Context, tx pgx.Tx, id int64) ([]int64, error) {
+func (st *Store) implicated(ctx context.Context, tx pgx.Tx, id int64, inside map[int64]listing, held []int64) ([]int64, error) {
 	var packed []byte
 	err := tx.QueryRow(ctx, `SELECT detail FROM verdicts WHERE sample_id = $1 AND scanner_id = $2`, id, atomscan).Scan(&packed)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -281,23 +371,22 @@ func (st *Store) implicated(ctx context.Context, tx pgx.Tx, id int64) ([]int64, 
 			cited = append(cited, sha)
 		}
 	}
-	// A path segment starting "##" or "embedded:" is a layer the scanner
-	// recovered from inside a file, not a file the archive lists.
+	hidden := map[int64]bool{}
+	for _, l := range inside {
+		for i, path := range l.paths {
+			if layerPath.MatchString(path) {
+				hidden[l.ids[i]] = true
+			}
+		}
+	}
 	class := defaultClassSQL("v", "")
-	rows, err := tx.Query(ctx, `WITH RECURSIVE held(id, path) AS (
-			SELECT u.id, u.path FROM contents c, unnest(c.child_ids, c.paths) AS u(id, path) WHERE c.parent_id = $1
-			UNION
-			SELECT u.id, u.path FROM held h JOIN contents c ON c.parent_id = h.id, unnest(c.child_ids, c.paths) AS u(id, path)
-		), found AS (
-			SELECT id, bool_or(path ~ '(^|!!)(##|embedded:)[^!]*$') AS hidden FROM held WHERE id <> $1 GROUP BY id
-		)
-		SELECT s.id, s.sha256, f.hidden,
+	rows, err := tx.Query(ctx, `SELECT s.id, s.sha256,
 			CASE `+class+` WHEN 'hostile' THEN 0 WHEN 'suspicious' THEN 1 ELSE 2 END, nullif(v.fires_at, -1), v.detail,
 			EXISTS (SELECT 1 FROM claims k WHERE k.sample_id = s.id AND (k.name <> '' OR k.signer <> ''))
-		FROM found f JOIN samples s ON s.id = f.id
+		FROM samples s
 		LEFT JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2
-		WHERE (`+class+` = 'hostile' OR s.sha256 = ANY($3))
-		  AND NOT EXISTS (SELECT 1 FROM claims k WHERE k.sample_id = s.id AND k.ident->>'trust' = 'platform')`, id, atomscan, cited)
+		WHERE s.id = ANY($1) AND (`+class+` = 'hostile' OR s.sha256 = ANY($3))
+		  AND NOT EXISTS (SELECT 1 FROM claims k WHERE k.sample_id = s.id AND k.ident->>'trust' = 'platform')`, held, atomscan, cited)
 	if err != nil {
 		return nil, err
 	}
@@ -309,14 +398,14 @@ func (st *Store) implicated(ctx context.Context, tx pgx.Tx, id int64) ([]int64, 
 			sha     []byte
 			firesAt *int
 		)
-		if err := rows.Scan(&c.id, &sha, &c.hidden, &c.rank, &firesAt, &c.report, &c.named); err != nil {
+		if err := rows.Scan(&c.id, &sha, &c.rank, &firesAt, &c.report, &c.named); err != nil {
 			return nil, err
 		}
 		c.sha, c.firesAt = hex.EncodeToString(sha), math.MaxInt
 		if firesAt != nil {
 			c.firesAt = *firesAt
 		}
-		c.rests = rests[c.sha]
+		c.rests, c.hidden = rests[c.sha], hidden[c.id]
 		if st.qualifies(ctx, &c) {
 			found = append(found, c)
 		}
@@ -334,6 +423,10 @@ func (st *Store) implicated(ctx context.Context, tx pgx.Tx, id int64) ([]int64, 
 	}
 	return ids, nil
 }
+
+// layerPath matches the path of a layer the scanner recovered from inside a
+// file ("##" or "embedded:" in its last segment), not a file the archive lists.
+var layerPath = regexp.MustCompile(`(^|!!)(##|embedded:)[^!]*$`)
 
 // cascadeFinding is what the cascade reads of a report's finding.
 type cascadeFinding struct {
@@ -365,14 +458,57 @@ func (st *Store) findings(ctx context.Context, id int64, packed []byte) []cascad
 	return report.Traits
 }
 
-// cascade is Cascade for archives whose label or contents a commit has just
-// changed. The commit stands whatever happens here, so a failure is logged;
-// CascadeAll repairs it.
+// A cascade over a large archive reads tens of thousands of rows, too slow to
+// make a result write wait for: the write holds one of the server's ingestion
+// slots until it returns.
+const (
+	cascadeBacklog = 100_000
+	cascadeTimeout = 5 * time.Minute
+)
+
+// DeferCascades has the cascades that writes call for run one at a time in the
+// returned function, which the caller starts and which returns when ctx ends.
+// Without it a write runs them itself before returning, as a command that
+// exits afterwards must. Call it before the store is in use. A cascade lost to
+// a restart or a full backlog is made good by CascadeAll.
+func (st *Store) DeferCascades() (run func(context.Context)) {
+	pending := make(chan int64, cascadeBacklog)
+	st.pending = pending
+	return func(ctx context.Context) {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case id := <-pending:
+				one, cancel := context.WithTimeout(ctx, cascadeTimeout)
+				st.cascadeNow(one, id)
+				cancel()
+			}
+		}
+	}
+}
+
+// cascade brings up to date the contents of archives whose label or listing a
+// commit has just changed, now or in the background (DeferCascades).
 func (st *Store) cascade(ctx context.Context, ids ...int64) {
 	for _, id := range ids {
-		if _, err := st.Cascade(ctx, id, false); err != nil {
-			slog.WarnContext(ctx, "store: label not passed to archive contents", "sample_id", id, "error", err)
+		if st.pending == nil {
+			st.cascadeNow(ctx, id)
+			continue
 		}
+		select {
+		case st.pending <- id:
+		default:
+			slog.WarnContext(ctx, "store: cascade backlog full; run cascade-backfill", "sample_id", id)
+		}
+	}
+}
+
+// cascadeNow is Cascade after a commit, which stands whatever happens here, so
+// a failure is only logged.
+func (st *Store) cascadeNow(ctx context.Context, id int64) {
+	if _, err := st.Cascade(ctx, id, false); err != nil {
+		slog.WarnContext(ctx, "store: label not passed to archive contents", "sample_id", id, "error", err)
 	}
 }
 

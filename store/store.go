@@ -148,6 +148,9 @@ type Store struct {
 	// changed is told of the files whose served answer a commit changed
 	// (OnChange); nil tells no one.
 	changed func(context.Context, []Change)
+	// pending, when set, holds the archives whose contents await a cascade
+	// (DeferCascades).
+	pending chan int64
 	// noted holds each ruleset this process has recorded (noteRuleset).
 	noted sync.Map
 }
