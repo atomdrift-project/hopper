@@ -128,6 +128,7 @@ var reviewedGood = `(c.label = 'good' AND ` + reviewedBy("c") + `)`
 // most 1 KB and stored inline, and recordColumns leave the report out, so
 // serving a record never reads one.
 type summary struct {
+	Cutoff     *uint16   `json:"cutoff"`
 	DefaultFPR *uint16   `json:"default_fpr"`
 	By         string    `json:"by"`
 	Engine     string    `json:"eng"`
@@ -265,7 +266,11 @@ func (st *Store) record(ctx context.Context, query string, args ...any) (*Record
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return nil, fmt.Errorf("store: sample %d: verdict summary: %w", r.ID, err)
 	}
-	r.DefaultFPR = s.DefaultFPR
+	if s.Cutoff != nil {
+		r.DefaultFPR = s.Cutoff
+	} else {
+		r.DefaultFPR = s.DefaultFPR
+	}
 	if r.FiresAt == nil || assignsClass(s.By) {
 		r.AssignedClass = r.Class
 	}

@@ -871,12 +871,12 @@ func TestWriteModelFiringMarker(t *testing.T) {
 	st := open(t)
 	r := archive()
 	r.header = strings.Replace(r.header, `"level":25`, `"cutoff":3000`, 1)
-	r.files[0]["ml"] = map[string]any{"class": "benign", "fires_at": 65535}
+	r.files[0]["ml"] = map[string]any{"class": "benign", "fires_at": 32767}
 	r.write(t.Context(), t, st)
 	for _, tc := range []struct {
 		name     string
 		measured int
-	}{{"package bytes", 65535}, {"script bytes", -1}} {
+	}{{"package bytes", 32767}, {"script bytes", -1}} {
 		sum := sha256.Sum256([]byte(tc.name))
 		rec, err := st.BySHA256(t.Context(), sum[:])
 		if err != nil {

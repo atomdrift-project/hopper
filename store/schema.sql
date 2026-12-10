@@ -152,7 +152,7 @@ CREATE TABLE verdicts (
 	class      class,
 	-- scanners.id: a CHECK, not a key (see above). A new scanner widens it.
 	scanner_id smallint    NOT NULL CHECK (scanner_id BETWEEN 1 AND 9),
-	fires_at   integer     CHECK (fires_at BETWEEN -1 AND 65535),
+	fires_at   smallint    CHECK (fires_at >= -1),
 	ruleset    text        NOT NULL,
 	digest     bytea       CHECK (octet_length(digest) = 32),
 	summary    jsonb,
@@ -172,10 +172,10 @@ CREATE INDEX verdicts_flagged ON verdicts (scanner_id, class, sample_id) WHERE c
 CREATE INDEX verdicts_default_flagged ON verdicts (((CASE
 	WHEN fires_at IS NULL OR summary->>'by' IN ('floor', 'llm', 'drift_heuristic', 'drift_llm', 'package_context', 'uplink') THEN class
 	WHEN fires_at < 0 THEN 'benign'
-	WHEN jsonb_typeof(summary->'default_fpr') = 'number'
+	WHEN jsonb_typeof(summary->'cutoff') = 'number'
 	THEN CASE
-		WHEN fires_at <= (summary->>'default_fpr')::numeric THEN 'hostile'::class
-		WHEN fires_at <= least(65535, greatest(500, 100 * (summary->>'default_fpr')::numeric)) THEN 'suspicious'::class
+		WHEN fires_at <= (summary->>'cutoff')::numeric THEN 'hostile'::class
+		WHEN fires_at <= least(32767, greatest(500, 100 * (summary->>'cutoff')::numeric)) THEN 'suspicious'::class
 		ELSE 'benign'::class END
 	WHEN fires_at <= 25 THEN 'hostile'
 	WHEN fires_at <= 3000 THEN 'suspicious'
@@ -184,10 +184,10 @@ END)), sample_id)
 	WHERE scanner_id = 1 AND (CASE
 	WHEN fires_at IS NULL OR summary->>'by' IN ('floor', 'llm', 'drift_heuristic', 'drift_llm', 'package_context', 'uplink') THEN class
 	WHEN fires_at < 0 THEN 'benign'
-	WHEN jsonb_typeof(summary->'default_fpr') = 'number'
+	WHEN jsonb_typeof(summary->'cutoff') = 'number'
 	THEN CASE
-		WHEN fires_at <= (summary->>'default_fpr')::numeric THEN 'hostile'::class
-		WHEN fires_at <= least(65535, greatest(500, 100 * (summary->>'default_fpr')::numeric)) THEN 'suspicious'::class
+		WHEN fires_at <= (summary->>'cutoff')::numeric THEN 'hostile'::class
+		WHEN fires_at <= least(32767, greatest(500, 100 * (summary->>'cutoff')::numeric)) THEN 'suspicious'::class
 		ELSE 'benign'::class END
 	WHEN fires_at <= 25 THEN 'hostile'
 	WHEN fires_at <= 3000 THEN 'suspicious'

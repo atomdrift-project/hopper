@@ -17,10 +17,10 @@ func assignsClass(juror string) bool {
 const defaultClassExpr = `(CASE
 	WHEN fires_at IS NULL OR summary->>'by' IN ('floor', 'llm', 'drift_heuristic', 'drift_llm', 'package_context', 'uplink') THEN class
 	WHEN fires_at < 0 THEN 'benign'
-	WHEN jsonb_typeof(summary->'default_fpr') = 'number'
+	WHEN jsonb_typeof(summary->'cutoff') = 'number'
 	THEN CASE
-		WHEN fires_at <= (summary->>'default_fpr')::numeric THEN 'hostile'::class
-		WHEN fires_at <= least(65535, greatest(500, 100 * (summary->>'default_fpr')::numeric)) THEN 'suspicious'::class
+		WHEN fires_at <= (summary->>'cutoff')::numeric THEN 'hostile'::class
+		WHEN fires_at <= least(32767, greatest(500, 100 * (summary->>'cutoff')::numeric)) THEN 'suspicious'::class
 		ELSE 'benign'::class END
 	WHEN fires_at <= 25 THEN 'hostile'
 	WHEN fires_at <= 3000 THEN 'suspicious'
@@ -32,7 +32,7 @@ func defaultClassSQL(alias string, fpr string) string {
 	if fpr != "" {
 		// An explicit exact budget, including zero, overrides the recommendation,
 		// but not the calibrated extent of the suspicious band.
-		expr = strings.ReplaceAll(expr, "(summary->>'default_fpr')::numeric", fpr+"::integer")
+		expr = strings.ReplaceAll(expr, "(summary->>'cutoff')::numeric", fpr+"::integer")
 		expr = strings.Replace(expr, "fires_at <= 25", "fires_at <= "+fpr+"::integer", 1)
 	}
 	if alias != "" {

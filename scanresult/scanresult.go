@@ -64,7 +64,7 @@ type Stamp struct {
 	Level      int     `json:"level"`
 	Cutoff     *uint16 `json:"cutoff"`
 	DefaultFPR *uint16 `json:"default_fpr"` // accepted for wire compatibility with older v8 uploads
-	MaxFPR     *uint16 `json:"max_fpr"`     // accepted for wire compatibility; ceiling is fixed at 65535
+	MaxFPR     *uint16 `json:"max_fpr"`     // accepted for wire compatibility; ceiling is fixed at 32767
 	MS         int64   `json:"ms"`
 }
 
@@ -408,7 +408,7 @@ var (
 // opinion checks that a verdict or juror object is a JSON object small enough
 // to be stored inline, that it carries a class exactly when its outcome is
 // ok, which it reports, and that its fires_at, if any, is a level the
-// verdicts table can hold: an integer from -1 to 65535.
+// verdicts table can hold: an integer from -1 to 32767.
 func opinion(obj json.RawMessage) (ok bool, err error) {
 	if len(obj) > MaxSummary {
 		return false, fmt.Errorf("%d bytes, limit %d", len(obj), MaxSummary)
@@ -433,8 +433,8 @@ func opinion(obj json.RawMessage) (ok bool, err error) {
 	case !ok && o.Class != "":
 		return false, fmt.Errorf("class %q on outcome %q", o.Class, o.Outcome)
 	case o.FiresAt != nil && string(o.FiresAt) != "null":
-		if n, err := strconv.ParseInt(string(o.FiresAt), 10, 32); err != nil || n < -1 || n > 65535 {
-			return false, fmt.Errorf("fires_at %.20s, want an integer from -1 to 65535", o.FiresAt)
+		if n, err := strconv.ParseInt(string(o.FiresAt), 10, 16); err != nil || n < -1 {
+			return false, fmt.Errorf("fires_at %.20s, want an integer from -1 to 32767", o.FiresAt)
 		}
 		return ok, nil
 	default:

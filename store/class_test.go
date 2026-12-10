@@ -20,13 +20,13 @@ func TestFeedDefaultFPRAndOverride(t *testing.T) {
 	}{
 		{"legacy cutoff", "suspicious", new(25), `{"level": 0}`, ""},
 		{"legacy suspicious", "hostile", new(26), `{"level": 3000}`, ""},
-		{"calibrated default", "benign", new(1000), `{"default_fpr": 3000}`, ""},
-		{"calibrated zero", "hostile", new(1), `{"default_fpr": 0}`, ""},
-		{"over model ceiling", "suspicious", new(501), `{"default_fpr": 0}`, ""},
-		{"wide marker", "benign", new(65535), `{"default_fpr": 3000}`, ""},
-		{"policy-assigned", "suspicious", new(1), `{"by":"floor","default_fpr":3000}`, ""},
-		{"unmeasured", "hostile", nil, `{"default_fpr": 0}`, ""},
-		{"reviewed", "benign", new(65535), `{"default_fpr": 3000}`, "good"},
+		{"calibrated default", "benign", new(1000), `{"cutoff": 3000}`, ""},
+		{"calibrated zero", "hostile", new(1), `{"cutoff": 0}`, ""},
+		{"over model ceiling", "suspicious", new(501), `{"cutoff": 0}`, ""},
+		{"wide marker", "benign", new(32767), `{"cutoff": 3000}`, ""},
+		{"policy-assigned", "suspicious", new(1), `{"by":"floor","cutoff":3000}`, ""},
+		{"unmeasured", "hostile", nil, `{"cutoff": 0}`, ""},
+		{"reviewed", "benign", new(32767), `{"cutoff": 3000}`, "good"},
 	} {
 		put(ctx, t, st, &fixture{bytes: c.name, fileType: "npm", scanned: time.Hour, atomscan: c.reported, label: c.label, labelSource: map[bool]string{true: "triage"}[c.label != ""]})
 		if _, err := st.pool.Exec(ctx, `UPDATE verdicts v SET fires_at = $2, summary = $3::jsonb
@@ -45,7 +45,7 @@ func TestFeedDefaultFPRAndOverride(t *testing.T) {
 		{nil, "benign", []string{"reviewed", "over model ceiling"}},
 		{new(uint16(0)), "hostile", []string{"unmeasured"}},
 		{new(uint16(0)), "suspicious", []string{"policy-assigned", "calibrated zero", "legacy suspicious", "legacy cutoff"}},
-		{new(uint16(65535)), "hostile", []string{"unmeasured", "wide marker", "over model ceiling", "calibrated zero", "calibrated default", "legacy suspicious", "legacy cutoff"}},
+		{new(uint16(32767)), "hostile", []string{"unmeasured", "wide marker", "over model ceiling", "calibrated zero", "calibrated default", "legacy suspicious", "legacy cutoff"}},
 	} {
 		rows, err := st.Feed(ctx, &FeedQuery{FPR: tc.fpr, Classes: []string{tc.class}, Limit: 20})
 		if err != nil {
@@ -58,7 +58,7 @@ func TestFeedDefaultFPRAndOverride(t *testing.T) {
 			if row.Reviewed == "" && row.Class != tc.class {
 				t.Errorf("%s: displayed %q in %q feed", name, row.Class, tc.class)
 			}
-			if name == "wide marker" && (row.FiresAt == nil || *row.FiresAt != 65535) {
+			if name == "wide marker" && (row.FiresAt == nil || *row.FiresAt != 32767) {
 				t.Errorf("marker did not round trip: %v", row.FiresAt)
 			}
 		}
@@ -79,7 +79,7 @@ func TestDefaultFPRReviewIgnoresActiveFlaggedBit(t *testing.T) {
 		put(ctx, t, st, &fixture{bytes: name, path: "pool/" + name, fileType: "npm", scanned: time.Hour, created: 2 * time.Hour, atomscan: class})
 		if _, err := st.pool.Exec(ctx, `UPDATE verdicts v SET fires_at = 1000, summary = $2::jsonb
       FROM samples s WHERE s.id = v.sample_id AND s.sha256 = $1`,
-			digestOf(name), fmt.Sprintf(`{"default_fpr":%d}`, fpr)); err != nil {
+			digestOf(name), fmt.Sprintf(`{"cutoff":%d}`, fpr)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -101,7 +101,7 @@ func TestDefaultFPRRaiseUsesIndependentMemberDecision(t *testing.T) {
 	for i, name := range []string{"relaxed", "promoted"} {
 		if _, err := st.pool.Exec(ctx, `UPDATE verdicts v SET fires_at = 1000, summary = $2::jsonb
       FROM samples s WHERE s.id = v.sample_id AND s.sha256 = $1`,
-			digestOf(name), fmt.Sprintf(`{"default_fpr":%d}`, 3000*i)); err != nil {
+			digestOf(name), fmt.Sprintf(`{"cutoff":%d}`, 3000*i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -127,7 +127,7 @@ func TestUpgradeBuildsDefaultFPRIndexOverExistingVerdicts(t *testing.T) {
 	}
 	judge(ctx, t, st, "legacy", "suspicious", 25, nil, nil)
 	judge(ctx, t, st, "calibrated", "benign", 1000, nil, nil)
-	if _, err := st.pool.Exec(ctx, `UPDATE verdicts v SET summary = '{"default_fpr":3000}'
+	if _, err := st.pool.Exec(ctx, `UPDATE verdicts v SET summary = '{"cutoff":3000}'
     FROM samples s WHERE s.id = v.sample_id AND s.sha256 = $1`, digestOf("calibrated")); err != nil {
 		t.Fatal(err)
 	}

@@ -121,7 +121,7 @@ func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
 }
 
 // raiseHostile is the conviction gate for detections, not for ledger claims.
-var raiseHostile = `(CASE WHEN v.summary ? 'default_fpr'
+var raiseHostile = `(CASE WHEN v.summary ? 'cutoff'
   THEN ` + defaultClassSQL("v", "") + ` ELSE v.class END) = 'hostile'`
 
 // raisingRefs returns the references of file id that resolve to something

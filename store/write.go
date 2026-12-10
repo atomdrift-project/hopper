@@ -398,7 +398,7 @@ func (w *writer) sameAs(i int, s *storedOpinion) bool {
 		line["level"] = float64(f.Scan.Level)
 	}
 	if cutoff := f.Scan.PolicyCutoff(); cutoff != nil {
-		line["default_fpr"] = float64(*cutoff)
+		line["cutoff"] = float64(*cutoff)
 	}
 	var stored map[string]any
 	if s.summary != nil && json.Unmarshal(s.summary, &stored) != nil {
@@ -735,9 +735,9 @@ func (w *writer) fileRows(i int, r *verdictRows) error {
 		level = 0
 	}
 	extra, err := json.Marshal(struct {
-		Engine     string  `json:"eng,omitempty"`
-		Level      int     `json:"level,omitempty"`
-		DefaultFPR *uint16 `json:"default_fpr,omitempty"`
+		Engine string  `json:"eng,omitempty"`
+		Level  int     `json:"level,omitempty"`
+		Cutoff *uint16 `json:"cutoff,omitempty"`
 	}{f.Scan.Engine, level, f.Scan.PolicyCutoff()})
 	if err != nil {
 		return err
@@ -827,7 +827,7 @@ func (w *writer) reformed(ctx context.Context, r *verdictRows) ([]int64, error) 
 			LEFT JOIN verdicts v ON v.sample_id = u.sample_id AND v.scanner_id = u.scanner_id
 			WHERE v.sample_id IS NULL OR (v.outcome, v.class, v.fires_at, v.summary) IS DISTINCT FROM
 			      (coalesce((u.opinion->>'outcome')::outcome, 'ok'), (u.opinion->>'class')::class,
-			       (u.opinion->>'fires_at')::integer, u.opinion - 'outcome' - 'class' - 'fires_at')
+			       (u.opinion->>'fires_at')::smallint, u.opinion - 'outcome' - 'class' - 'fires_at')
 			UNION ALL
 			SELECT g.sample_id FROM unnest($4::bigint[], $5::smallint[]) AS g(sample_id, scanner_id)
 			JOIN verdicts v ON v.sample_id = g.sample_id AND v.scanner_id = g.scanner_id) x
@@ -924,7 +924,7 @@ func (o *opinionRows) add(id int64, scanner int16, opinion, ruleset, extra strin
 // columns, beside the stored row (v). Its parameters are upsert's:
 // $1–$7 and $11 the rows, $8 lasting, $9 atomscan, $10 reformed.
 const upsertRows = `FROM (SELECT u.sample_id, u.scanner_id, coalesce((u.opinion->>'outcome')::outcome, 'ok') AS outcome,
-	             (u.opinion->>'class')::class AS class, (u.opinion->>'fires_at')::integer AS fires_at,
+	             (u.opinion->>'class')::class AS class, (u.opinion->>'fires_at')::smallint AS fires_at,
 	             u.ruleset, u.at, u.digest, u.detail,
 	             (u.opinion - 'outcome' - 'class' - 'fires_at') || u.extra AS summary
 	      FROM unnest($1::bigint[], $2::smallint[], $3::jsonb[], $4::text[], $5::timestamptz[], $6::bytea[], $7::jsonb[], $11::bytea[])
@@ -999,8 +999,8 @@ func (w *writer) upsert(ctx context.Context, o *opinionRows, reformed []int64,
 		RETURNING sample_id, scanner_id, old.digest, coalesce(class > old.class, false), class::text,
 			old.sample_id IS NOT NULL AND (old.class, old.fires_at) IS DISTINCT FROM (class, fires_at),
 			old.sample_id IS NOT NULL AND
-			  (old.summary->'default_fpr', old.summary->'by')
-			  IS DISTINCT FROM (verdicts.summary->'default_fpr', verdicts.summary->'by')`,
+			  (old.summary->'cutoff', old.summary->'by')
+			  IS DISTINCT FROM (verdicts.summary->'cutoff', verdicts.summary->'by')`,
 		o.ids, o.scanners, o.opinions, o.rulesets, o.times, o.digests, o.extras, lasting, atomscan, reformed, o.details)
 	if err != nil {
 		return 0, err
