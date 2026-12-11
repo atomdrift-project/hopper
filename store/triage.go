@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -118,19 +120,24 @@ func TriageQueueNames() []string {
 }
 
 // Triage returns up to n files from the named queue, in its order, leaving
-// out the files whose digests are in excluded.
-func (st *Store) Triage(ctx context.Context, queue string, n int, excluded [][]byte) ([]Candidate, error) {
+// out the files whose digests are in excluded. A non-empty types holds the
+// queue to files of those file types; empty means every type.
+func (st *Store) Triage(ctx context.Context, queue string, n int, excluded [][]byte, types []string) ([]Candidate, error) {
+	// NULL arrays would exclude everything and match nothing.
 	if excluded == nil {
-		excluded = [][]byte{} // a NULL array would exclude everything
+		excluded = [][]byte{}
+	}
+	if types == nil {
+		types = []string{}
 	}
 	if recent, ok := gauntletQueues[queue]; ok {
-		return st.gauntlet(ctx, n, recent, excluded)
+		return st.gauntlet(ctx, n, recent, excluded, types)
 	}
 	selectIDs, ok := triageQueues[queue]
 	if !ok {
 		return nil, fmt.Errorf("store: triage: no queue %q", queue)
 	}
-	ids, err := selectIDs(ctx, st, queue, n, excluded, perRouteK)
+	ids, err := selectIDs(ctx, st, triageSel{queue: queue, excluded: excluded, types: types, n: n, k: perRouteK})
 	if err != nil {
 		return nil, fmt.Errorf("store: triage %s: %w", queue, err)
 	}
@@ -144,7 +151,7 @@ func (st *Store) Triage(ctx context.Context, queue string, n int, excluded [][]b
 func (st *Store) TriageDepth(ctx context.Context, queue string) (depth int64, capped bool, err error) {
 	var n int
 	if recent, ok := gauntletQueues[queue]; ok {
-		picks, err := st.gauntlet(ctx, TriageDepthCap, recent, [][]byte{})
+		picks, err := st.gauntlet(ctx, TriageDepthCap, recent, [][]byte{}, []string{})
 		if err != nil {
 			return 0, false, err
 		}
@@ -154,7 +161,7 @@ func (st *Store) TriageDepth(ctx context.Context, queue string) (depth int64, ca
 		if !ok {
 			return 0, false, fmt.Errorf("store: triage depth: no queue %q", queue)
 		}
-		ids, err := selectIDs(ctx, st, queue, TriageDepthCap, [][]byte{}, TriageDepthCap)
+		ids, err := selectIDs(ctx, st, triageSel{queue: queue, excluded: [][]byte{}, types: []string{}, n: TriageDepthCap, k: TriageDepthCap})
 		if err != nil {
 			return 0, false, fmt.Errorf("store: triage depth %s: %w", queue, err)
 		}
@@ -163,9 +170,40 @@ func (st *Store) TriageDepth(ctx context.Context, queue string) (depth int64, ca
 	return int64(n), n >= TriageDepthCap, nil
 }
 
-// triageQueue selects a queue's files: up to n sample ids in its order, k
-// files per file type for the queues that bound one.
-type triageQueue func(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, k int) ([]int64, error)
+// triageQueue selects a queue's files: up to sel.n sample ids in its order,
+// sel.k files per file type for the queues that bound one.
+type triageQueue func(ctx context.Context, st *Store, sel triageSel) ([]int64, error)
+
+// triageSel is what one selection is asked for: the queue's name ($1), the
+// digests to leave out ($2), the page size ($3), the file types to hold it to
+// (typesParam; empty for every type) and the per-type bound.
+type triageSel struct {
+	queue    string
+	excluded [][]byte
+	types    []string
+	n, k     int
+}
+
+// ids runs a queue's selection: extra are its parameters from $4 on.
+func (sel triageSel) ids(ctx context.Context, st *Store, query string, extra ...any) ([]int64, error) {
+	query, args := bindTypes(query, append([]any{sel.queue, sel.excluded, sel.n}, extra...), sel.types)
+	return st.sampleIDs(ctx, query, args...)
+}
+
+// typesParam stands in triageShared for the file types a selection is held
+// to. Each queue numbers its own parameters, and triageShared is spliced into
+// them before any query knows how many it has, so bindTypes numbers this one
+// last, when the query runs.
+const typesParam = "@types"
+
+// bindTypes binds types as the parameter after args, wherever query names
+// typesParam.
+func bindTypes(query string, args []any, types []string) (string, []any) {
+	if types == nil {
+		types = []string{}
+	}
+	return strings.ReplaceAll(query, typesParam, "$"+strconv.Itoa(len(args)+1)), append(args, types)
+}
 
 // num reads a JSON number from a verdict summary, 0 when it is absent or not
 // a number, so a malformed summary narrows a queue instead of failing it.
@@ -180,13 +218,14 @@ var (
 
 // SQL every sample queue shares, over s (samples), sc (scans) and a
 // (atomscan's verdict). $1 is the queue's name, $2 the excluded digests, $3
-// the page size.
+// the page size; typesParam the file types (see bindTypes).
 const (
-	// triageShared: the labels triage works, the caller's exclusions, and the
-	// cooldown a report imposes: a file is parked while its report is newer
-	// than its last scan or younger than 72 hours.
+	// triageShared: the labels triage works, the caller's exclusions and file
+	// types, and the cooldown a report imposes: a file is parked while its
+	// report is newer than its last scan or younger than 72 hours.
 	triageShared = `s.label IN ('bad', 'good', 'unknown', 'sighted')
 		AND s.sha256 <> ALL ($2::bytea[])
+		AND (cardinality(` + typesParam + `::text[]) = 0 OR coalesce(s.file_type, '') = ANY (` + typesParam + `::text[]))
 		AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id AND r.report_type = $1
 		                AND (r.created_at > sc.scanned_at OR r.created_at > now() - interval '72 hours'))`
 	// triageServable: judged, and on disk to be fetched.
@@ -218,9 +257,9 @@ const (
 // windowed is a queue that is its flagged scans in a window, a predicate and
 // an order.
 func windowed(window time.Duration, where, order string) triageQueue {
-	return func(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
-		return st.sampleIDs(ctx, `SELECT s.id`+triageRecent+` AND `+triageShared+` AND `+triageServable+` AND `+where+order+` LIMIT $3`,
-			queue, excluded, n, window)
+	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+		return sel.ids(ctx, st, `SELECT s.id`+triageRecent+` AND `+triageShared+` AND `+triageServable+` AND `+where+order+` LIMIT $3`,
+			window)
 	}
 }
 
@@ -228,14 +267,14 @@ func windowed(window time.Duration, where, order string) triageQueue {
 // the originating request was benign under its active override. Other queues
 // keep their original scan/floor/LLM admission population.
 func defaultHostileWindow(window time.Duration, where string) triageQueue {
-	return func(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
-		return st.sampleIDs(ctx, `SELECT s.id FROM verdicts a
+	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+		return sel.ids(ctx, st, `SELECT s.id FROM verdicts a
       JOIN scans sc ON sc.sample_id = a.sample_id
       JOIN samples s ON s.id = a.sample_id
       WHERE a.scanner_id = 1 AND `+defaultClassSQL("a", "")+` = 'hostile'
       AND `+defaultClassSQL("a", "")+` <> 'benign'
       AND sc.scanned_at > now() - $4::interval AND `+triageShared+` AND `+triageServable+` AND `+where+newest+` LIMIT $3`,
-			queue, excluded, n, window)
+			window)
 	}
 }
 
@@ -349,8 +388,8 @@ var triageQueues = map[string]triageQueue{
 // first. Reviewed means a report from any queue or a cyclotron ruling; a
 // missing-file report only parks the file for 72 hours. No time window: the
 // facet bounds the walk, and a file waits until someone judges it.
-func confusshion(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
-	return st.sampleIDs(ctx, `SELECT s.id
+func confusshion(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+	return sel.ids(ctx, st, `SELECT s.id
 		FROM facets k
 		JOIN sample_facets x ON x.facet_id = k.id
 		JOIN samples s ON s.id = x.sample_id
@@ -361,14 +400,14 @@ func confusshion(ctx context.Context, st *Store, queue string, n int, excluded [
 		  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
 		                  AND (r.report_type <> 'missing' OR r.created_at > now() - interval '72 hours'))
 		ORDER BY x.sample_id DESC LIMIT $3`,
-		queue, excluded, n, sourceFacet+"confusshion", confusshionMinBytes)
+		sourceFacet+"confusshion", confusshionMinBytes)
 }
 
 // fpTrait: every file in the batch fires the same trait, the one on the most
 // good files among the newest scanned in the last day, so one bad rule is
 // one edit rather than N separate fixes.
-func fpTrait(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
-	return st.sampleIDs(ctx, `WITH win AS MATERIALIZED (
+func fpTrait(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+	return sel.ids(ctx, st, `WITH win AS MATERIALIZED (
 			SELECT s.id, s.created_at, a.summary->'top' AS top`+triageRecent+`
 			  AND `+triageShared+` AND `+triageServable+` AND s.label = 'good' AND `+triageSettled+`
 			  AND `+floorHostile+` + `+floorSuspicious+` >= 1
@@ -382,15 +421,15 @@ func fpTrait(ctx context.Context, st *Store, queue string, n int, excluded [][]b
 		SELECT win.id FROM win, worst
 		WHERE win.top @> jsonb_build_array(jsonb_build_object('id', worst.trait))
 		ORDER BY win.created_at DESC, win.id DESC LIMIT $3`,
-		queue, excluded, n, fpTraitWindowTime, fpTraitWindow)
+		fpTraitWindowTime, fpTraitWindow)
 }
 
 // versionDrift: this release fires, an earlier release of the same package
 // did not and is labelled good. Compromise or an over-firing rule; the clean
 // sibling gives the judge a diff. Files created in the last week: a scan
 // follows creation, so they are among the week's flagged scans.
-func versionDrift(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
-	return st.sampleIDs(ctx, `WITH cand AS MATERIALIZED (
+func versionDrift(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+	return sel.ids(ctx, st, `WITH cand AS MATERIALIZED (
 			SELECT s.id, s.name_id, s.created_at`+triageRecent+`
 			  AND `+triageShared+` AND `+triageServable+` AND s.label IN ('good', 'unknown') AND `+triageSettled+`
 			  AND `+floorHostile+` + `+floorSuspicious+` >= 1 AND s.name_id IS NOT NULL
@@ -405,7 +444,7 @@ func versionDrift(ctx context.Context, st *Store, queue string, n int, excluded 
 			  AND NOT EXISTS (SELECT 1 FROM verdicts pf WHERE pf.sample_id = p.id AND pf.scanner_id = 2 AND pf.class <> 'benign')
 			  AND p.created_at <= cand.created_at AND (p.created_at < cand.created_at OR p.id < cand.id))
 		ORDER BY cand.created_at DESC, cand.id DESC LIMIT $3`,
-		queue, excluded, n, createdWindow, driftCandidates)
+		createdWindow, driftCandidates)
 }
 
 // discord: the floor and the model disagree about the same bytes, either way
@@ -426,8 +465,8 @@ func versionDrift(ctx context.Context, st *Store, queue string, n int, excluded 
 // honour each other's reports: a highest ruling settles the label (and a bad
 // one hands the file to bad, which writes the trait), and a discord one
 // answers highest.
-func discord(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
-	return st.sampleIDs(ctx, `WITH c AS MATERIALIZED (
+func discord(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+	return sel.ids(ctx, st, `WITH c AS MATERIALIZED (
 			SELECT s.id, coalesce(s.file_type, '') AS route, coalesce(s.name_id, -s.id) AS pkg, s.created_at,
 			       CASE WHEN `+floorHostile+` >= 1 THEN `+floorHostile+` ELSE `+num("m.summary->'prob'")+` END AS strength
 			`+triageRecent+`
@@ -445,7 +484,7 @@ func discord(ctx context.Context, st *Store, queue string, n int, excluded [][]b
 			FROM p
 		)
 		SELECT id FROM r ORDER BY rank, strength DESC, created_at DESC, id DESC LIMIT $3`,
-		queue, excluded, n, discordWindow)
+		discordWindow)
 }
 
 // lowestBand is what keeps lowest finite: of a file type's bad files, only
@@ -486,8 +525,8 @@ func outlier(where, score string, window time.Duration, band bool, parkedBy stri
 		open += ` AND c.route IN (SELECT route FROM t WHERE p50 >= ` + scoredMedian + `)
 			AND c.score <= (SELECT cut FROM t WHERE t.route = c.route)`
 	}
-	return func(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, k int) ([]int64, error) {
-		return st.sampleIDs(ctx, `WITH c AS MATERIALIZED (
+	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+		return sel.ids(ctx, st, `WITH c AS MATERIALIZED (
 			SELECT s.id, coalesce(s.file_type, '') AS route, coalesce(s.name_id, -s.id) AS pkg,
 			       `+score+` AS score,
 			       (`+triageShared+`
@@ -508,7 +547,7 @@ func outlier(where, score string, window time.Duration, band bool, parkedBy stri
 			SELECT id, score, row_number() OVER (PARTITION BY route ORDER BY release, score, id DESC) AS rank FROM p
 		)
 		SELECT id FROM r WHERE rank <= $5 ORDER BY rank, score, id DESC LIMIT $3`,
-			queue, excluded, n, window, k, parkedBy)
+			window, sel.k, parkedBy)
 	}
 }
 
@@ -516,15 +555,14 @@ func outlier(where, score string, window time.Duration, band bool, parkedBy stri
 // than reported (no feed in its provenance) and nobody outside names it:
 // detection is the only evidence, so it may be wrong. Three days old at
 // least; one report retires it.
-func acquit(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
-	return st.sampleIDs(ctx, `SELECT s.id`+triageAll+`
+func acquit(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+	return sel.ids(ctx, st, `SELECT s.id`+triageAll+`
 		  AND s.label = 'bad' AND jsonb_typeof(s.provenance) = 'object' AND NOT s.provenance ? 'feed'
 		  AND `+triageShared+` AND `+triageServable+` AND s.label_source IS DISTINCT FROM 'conflict'
 		  AND `+floorHostile+` >= 1 AND `+floorHostile+` + `+floorSuspicious+` >= 2
 		  AND s.created_at < now() - interval '72 hours'
 		  AND NOT named(s.sha256, s.name_id, s.version)
-		  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id AND r.report_type = 'acquit')`+newest+` LIMIT $3`,
-		queue, excluded, n)
+		  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id AND r.report_type = 'acquit')`+newest+` LIMIT $3`)
 }
 
 // second: good files that a trusted feed, or two independent operators, say
@@ -533,11 +571,11 @@ func acquit(ctx context.Context, st *Store, queue string, n int, excluded [][]by
 // again. It starts from the files marked cited (samples_cited_good) and asks
 // the ledger itself who cites them, so a mark a withdrawn claim left behind
 // costs a row and changes nothing.
-func second(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
+func second(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 	const cites = `(SELECT g.source, g.operator, g.first_seen FROM sightings g WHERE g.subject = encode(s.sha256, 'hex')
 		UNION ALL SELECT g.source, g.operator, g.first_seen FROM names n JOIN sightings g ON g.subject = n.name
 		WHERE n.id = s.name_id AND covers(g.affected, s.version))`
-	return st.sampleIDs(ctx, `SELECT s.id`+triageAll+`
+	return sel.ids(ctx, st, `SELECT s.id`+triageAll+`
 		  AND s.label = 'good' AND s.cited AND `+triageShared+` AND `+triageServable+`
 		  AND NOT (`+floorHostile+` >= 1 OR `+floorHostile+` + `+floorSuspicious+` >= 2)
 		  AND sc.scanned_at < now() - interval '24 hours'
@@ -546,7 +584,7 @@ func second(ctx context.Context, st *Store, queue string, n int, excluded [][]by
 		  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id AND r.report_type = 'second'
 		                  AND r.created_at > coalesce((SELECT max(c.first_seen) FROM `+cites+` c WHERE c.source = ANY ($4)), '-infinity'))`+
 		newest+` LIMIT $3`,
-		queue, excluded, n, trustedSources)
+		trustedSources)
 }
 
 // review: unknown files someone put under review/. Nothing but this queue
@@ -555,8 +593,8 @@ func second(ctx context.Context, st *Store, queue string, n int, excluded [][]by
 // suspicious counts, then the model's probability, newest first among equals.
 // (cleave's own risk score is not stored.) Promoter files only files a month
 // old or more here, so the newest are about a month old.
-func review(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
-	return st.sampleIDs(ctx, `SELECT s.id
+func review(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+	return sel.ids(ctx, st, `SELECT s.id
 		FROM (SELECT DISTINCT sample_id FROM locations WHERE path LIKE 'review/%') l
 		JOIN samples s ON s.id = l.sample_id
 		JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = 1
@@ -567,8 +605,7 @@ func review(ctx context.Context, st *Store, queue string, n int, excluded [][]by
 		ORDER BY CASE `+defaultClassSQL("a", "")+` WHEN 'hostile' THEN 0 WHEN 'suspicious' THEN 1 ELSE 2 END,
 		         `+floorHostile+` DESC, `+floorSuspicious+` DESC, `+num("m.summary->'prob'")+` DESC,
 		         s.created_at DESC, s.id DESC
-		LIMIT $3`,
-		queue, excluded, n)
+		LIMIT $3`)
 }
 
 // sightedCandidate is what a file a claim names must be for the sighted
@@ -587,13 +624,13 @@ var sightedCandidate = `s.label IN ('good', 'unknown', 'sighted') AND ` + triage
 // weakest claim the ledger holds, and on 2026-11-28 it was the only claim on
 // 23,554 of the 37,883 digest-claimed files here, so newest-first served
 // almost nothing else. Any other claim on the same file lifts it.
-func sighted(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
+func sighted(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 	const files = ` JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = 1 LEFT JOIN scans sc ON sc.sample_id = s.id`
 	digest := `SELECT x.id, g.first_seen FROM sightings g
 			CROSS JOIN LATERAL (SELECT s.id FROM samples s` + files + `
 				WHERE s.sha256 = decode(g.subject, 'hex') AND ` + sightedCandidate + `) x
 			WHERE g.claim IN ('malicious', 'suspicious') AND NOT starts_with(g.subject, 'pkg:') AND g.subject ~ '^[0-9a-f]{64}$'`
-	return st.sampleIDs(ctx, `WITH digests AS (
+	return sel.ids(ctx, st, `WITH digests AS (
 			`+digest+` AND g.source <> $5
 			ORDER BY g.first_seen DESC LIMIT $3::int + $4::int
 		), sandbox AS (
@@ -618,7 +655,7 @@ func sighted(ctx context.Context, st *Store, queue string, n int, excluded [][]b
 		                  WHERE n.id = s.name_id AND sp.claim IN ('malicious', 'suspicious')
 		                    AND s.version = ANY (exact_versions(sp.affected)) AND sp.first_seen > now() - interval '24 hours')
 		ORDER BY l.sandboxed, l.first_seen DESC, s.created_at DESC, s.id DESC LIMIT $3`,
-		queue, excluded, n, sightedOverfetch, sandboxSource)
+		sightedOverfetch, sandboxSource)
 }
 
 // sandboxSource is the tria.ge sandbox's name in the sightings ledger.
@@ -627,8 +664,8 @@ const sandboxSource = "triage"
 // sightedPinnedFiles is sighted-pinned's membership, c: every file the queue
 // would hand out, with when its earliest exact-version claim of the last day
 // was seen. sightedPinned orders it and sightedPinnedWait measures it, so the
-// alert on the queue cannot drift from the queue. $1 and $2 are
-// triageShared's.
+// alert on the queue cannot drift from the queue. $1, $2 and typesParam
+// are triageShared's.
 var sightedPinnedFiles = `WITH m AS (
 			SELECT s.id, min(g.first_seen) AS sighted FROM sightings g
 			JOIN names n ON n.name = g.subject
@@ -648,14 +685,14 @@ var sightedPinnedFiles = `WITH m AS (
 // (exact_versions()),
 // a few of each package per round so one package's long list does not crowd
 // out the rest.
-func sightedPinned(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
-	return st.sampleIDs(ctx, sightedPinnedFiles+`, r AS (
+func sightedPinned(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+	return sel.ids(ctx, st, sightedPinnedFiles+`, r AS (
 			SELECT id, name_id, row_number() OVER (PARTITION BY name_id ORDER BY sighted, created_at, id) AS rank,
 			       min(sighted) OVER (PARTITION BY name_id) AS first
 			FROM c
 		)
 		SELECT id FROM r ORDER BY (rank - 1) / $4, first, name_id, rank LIMIT $3`,
-		queue, excluded, n, pinnedPerPackage)
+		pinnedPerPackage)
 }
 
 // sightedPinnedWait is how long the longest-waiting file sighted-pinned would
@@ -670,9 +707,10 @@ func sightedPinned(ctx context.Context, st *Store, queue string, n int, excluded
 // the scan queue hands out.
 func (st *Store) sightedPinnedWait(ctx context.Context) (time.Duration, error) {
 	var seconds *float64
-	if err := st.pool.QueryRow(ctx, sightedPinnedFiles+`
+	query, args := bindTypes(sightedPinnedFiles+`
 		SELECT extract(epoch FROM now() - min(greatest(sighted, created_at))) FROM c`,
-		"sighted-pinned", [][]byte{}).Scan(&seconds); err != nil {
+		[]any{"sighted-pinned", [][]byte{}}, nil)
+	if err := st.pool.QueryRow(ctx, query, args...).Scan(&seconds); err != nil {
 		return 0, fmt.Errorf("store: sighted-pinned wait: %w", err)
 	}
 	if seconds == nil {
@@ -694,12 +732,13 @@ func (st *Store) sightedPinnedWait(ctx context.Context) (time.Duration, error) {
 // drains the file from this queue too (see sightedCandidate).
 func (st *Store) sightedPinnedStall(ctx context.Context) (time.Duration, error) {
 	var seconds *float64
-	if err := st.pool.QueryRow(ctx, sightedPinnedFiles+`, done AS (
+	query, args := bindTypes(sightedPinnedFiles+`, done AS (
 			SELECT max(r.created_at) AS at FROM m
 			JOIN reports r ON r.sample_id = m.id AND r.report_type IN ('sighted', 'sighted-pinned')
 		)
 		SELECT extract(epoch FROM now() - greatest(min(greatest(c.sighted, c.created_at)), (SELECT at FROM done))) FROM c`,
-		"sighted-pinned", [][]byte{}).Scan(&seconds); err != nil {
+		[]any{"sighted-pinned", [][]byte{}}, nil)
+	if err := st.pool.QueryRow(ctx, query, args...).Scan(&seconds); err != nil {
 		return 0, fmt.Errorf("store: sighted-pinned stall: %w", err)
 	}
 	if seconds == nil {
@@ -723,7 +762,7 @@ var gauntletArms = []string{"ascan", "ascan-supporter", "ascan-zero-day"}
 // any of its arms' evidence keys; a withdrawn good file is left out.
 // The newest observations go first: they judge the rules now deployed, so a
 // backfill of old runs cannot bury what the latest runs found.
-func (st *Store) gauntlet(ctx context.Context, n int, recent bool, excluded [][]byte) ([]Candidate, error) {
+func (st *Store) gauntlet(ctx context.Context, n int, recent bool, excluded [][]byte, types []string) ([]Candidate, error) {
 	rows, err := st.pool.Query(ctx, `WITH ranked AS (
 			SELECT g.run_id, g.sha256, g.label, r.observed_at, r.metadata,
 			       row_number() OVER (PARTITION BY g.sha256 ORDER BY r.observed_at DESC, g.run_id DESC) AS rank
@@ -752,8 +791,9 @@ func (st *Store) gauntlet(ctx context.Context, n int, recent bool, excluded [][]
 		  AND NOT EXISTS (SELECT 1 FROM reports p WHERE p.sample_id = s.id AND p.report_type = 'gauntlet'
 		                  AND p.evidence_key = ANY (c.keys))
 		  AND s.sha256 <> ALL ($1::bytea[])
+		  AND (cardinality($6::text[]) = 0 OR coalesce(s.file_type, '') = ANY ($6::text[]))
 		  AND (c.observed_at::timestamptz > now() - $3::interval) = $4
-		ORDER BY c.observed_at DESC, c.sha256 LIMIT $2`, excluded, n, gauntletWindow, recent, gauntletArms)
+		ORDER BY c.observed_at DESC, c.sha256 LIMIT $2`, excluded, n, gauntletWindow, recent, gauntletArms, types)
 	if err != nil {
 		return nil, fmt.Errorf("store: triage gauntlet: %w", err)
 	}

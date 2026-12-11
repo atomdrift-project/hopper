@@ -74,8 +74,8 @@ func (st *Store) SetLeverage(ctx context.Context, source string, rows []Leverage
 // report from this queue or from highest (the same label question) retires a
 // file for good; a relabel drops it, since the label is no longer good; a
 // "missing" report parks it for 96 hours.
-func leverage(ctx context.Context, st *Store, queue string, n int, excluded [][]byte, _ int) ([]int64, error) {
-	return st.sampleIDs(ctx, `SELECT s.id FROM leverage_ranks k
+func leverage(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+	return sel.ids(ctx, st, `SELECT s.id FROM leverage_ranks k
 		JOIN samples s ON s.id = k.sample_id
 		JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = 1
 		LEFT JOIN scans sc ON sc.sample_id = s.id
@@ -83,6 +83,5 @@ func leverage(ctx context.Context, st *Store, queue string, n int, excluded [][]
 		  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
 		                  AND (r.report_type IN ($1, 'highest')
 		                    OR (r.report_type = 'missing' AND r.created_at > now() - interval '96 hours')))
-		ORDER BY k.rank, s.id LIMIT $3`,
-		queue, excluded, n)
+		ORDER BY k.rank, s.id LIMIT $3`)
 }

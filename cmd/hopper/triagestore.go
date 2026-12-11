@@ -26,15 +26,16 @@ func triageKnown(name string) bool {
 }
 
 // triageSelectStore returns up to limit files of the queue, as samples.
-// excluded holds validated hex digests.
-func (s *apiServer) triageSelectStore(ctx context.Context, name string, limit int, excluded []string) ([]*hopper.Sample, error) {
+// excluded holds validated hex digests; a non-empty types holds the queue to
+// those file types.
+func (s *apiServer) triageSelectStore(ctx context.Context, name string, limit int, excluded, types []string) ([]*hopper.Sample, error) {
 	digests := make([][]byte, 0, len(excluded))
 	for _, sha := range excluded {
 		if b, err := hex.DecodeString(sha); err == nil {
 			digests = append(digests, b)
 		}
 	}
-	candidates, err := s.results.Triage(ctx, name, limit, digests)
+	candidates, err := s.results.Triage(ctx, name, limit, digests, types)
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +80,7 @@ func (s *apiServer) triageDepthStore(ctx context.Context, name string) (map[stri
 		depth, capped, err := s.results.TriageDepth(ctx, name)
 		return map[string]any{"queue": name, "depth": depth, "capped": capped}, err
 	}
-	picks, err := s.results.Triage(ctx, name, store.TriageDepthCap, nil)
+	picks, err := s.results.Triage(ctx, name, store.TriageDepthCap, nil, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -63,7 +63,7 @@ func TestTriageScale(t *testing.T) {
 	t.Logf("generated %d flagged scans in %v", n, time.Since(start).Round(time.Second))
 	for _, q := range TriageQueueNames() {
 		start := time.Now()
-		got, err := st.Triage(ctx, q, 64, nil)
+		got, err := st.Triage(ctx, q, 64, nil, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}

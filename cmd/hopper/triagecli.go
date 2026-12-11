@@ -28,8 +28,13 @@ func cmdTriage(ctx context.Context) error {
 	count := f.Int("count", 40, "maximum files per queue")
 	baseURL := f.String("url", "http://127.0.0.1:8081", "hopper API base URL")
 	out := f.String("out", "/var/tmp/hopper-triage", "output root directory, cleared first")
+	types := f.String("types", "", "comma-separated file types to fetch, e.g. pe,elf (default: every type)")
 	parseFlags(f, os.Args[2:])
 	base := strings.TrimRight(*baseURL, "/")
+	fileTypes, err := parseTriageTypes(*types)
+	if err != nil {
+		return err
+	}
 
 	// Reuse connections across the serial run for throughput, and bound each
 	// attempt with its own context deadline rather than a single client Timeout:
@@ -47,8 +52,7 @@ func cmdTriage(ctx context.Context) error {
 	// run's files in place.
 	selected := make([][]hopper.Sample, len(triageFetchQueues))
 	for i, queue := range triageFetchQueues {
-		var err error
-		if selected[i], err = selectTriage(ctx, client, base, queue, *count); err != nil {
+		if selected[i], err = selectTriage(ctx, client, base, queue, *count, fileTypes); err != nil {
 			return fmt.Errorf("%s: %w", queue, err)
 		}
 	}
@@ -94,11 +98,30 @@ func cmdTriage(ctx context.Context) error {
 	return nil
 }
 
-// selectTriage reads the head of one queue.
-func selectTriage(ctx context.Context, client *http.Client, base, queue string, limit int) ([]hopper.Sample, error) {
+// parseTriageTypes reads -types: comma-separated file types, lowercased, nil
+// for none. An empty entry is refused rather than skipped, as a stray comma
+// is more likely a typo than a request.
+func parseTriageTypes(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	types := strings.Split(strings.ToLower(raw), ",")
+	for i, t := range types {
+		if types[i] = strings.TrimSpace(t); !validFileType(types[i]) {
+			return nil, fmt.Errorf("-types: %q is not a file type", t)
+		}
+	}
+	return types, nil
+}
+
+// selectTriage reads the head of one queue, held to types when there are any.
+func selectTriage(ctx context.Context, client *http.Client, base, queue string, limit int, types []string) ([]hopper.Sample, error) {
 	ctx, cancel := context.WithTimeout(ctx, triageAttemptTimeout)
 	defer cancel()
 	u := base + "/v1/triage/" + url.PathEscape(queue) + "?limit=" + strconv.Itoa(limit)
+	if len(types) > 0 {
+		u += "&file_type=" + url.QueryEscape(strings.Join(types, ","))
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
 	if err != nil {
 		return nil, err

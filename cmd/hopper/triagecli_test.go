@@ -48,3 +48,38 @@ func TestCmdTriage(t *testing.T) {
 		t.Errorf("the last run's file is gone: %v", err)
 	}
 }
+
+// -types reaches every queue's select as file_type, and a malformed list is
+// refused before anything is fetched or cleared.
+func TestCmdTriageTypes(t *testing.T) {
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Query().Get("file_type"))
+		_, _ = fmt.Fprint(w, `{"samples":[]}`) //nolint:errcheck // test server
+	}))
+	defer srv.Close()
+	out := filepath.Join(t.TempDir(), "out")
+	withArgs([]string{"hopper", "triage", "-url", srv.URL, "-out", out, "-types", "PE, elf"}, func() {
+		if err := cmdTriage(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if len(asked) != len(triageFetchQueues) {
+		t.Fatalf("%d selects, want %d", len(asked), len(triageFetchQueues))
+	}
+	for _, got := range asked {
+		if got != "pe,elf" {
+			t.Errorf("file_type %q, want pe,elf", got)
+		}
+	}
+
+	asked = nil
+	withArgs([]string{"hopper", "triage", "-url", srv.URL, "-out", out, "-types", "pe,,elf"}, func() {
+		if err := cmdTriage(t.Context()); err == nil {
+			t.Error("no error from an empty type")
+		}
+	})
+	if len(asked) != 0 {
+		t.Errorf("%d selects after a malformed -types, want none", len(asked))
+	}
+}

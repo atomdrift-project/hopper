@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/atomdrift-project/hopper/store"
@@ -107,5 +109,32 @@ func TestTriageAdmissionBoundsSelectAndDepth(t *testing.T) {
 	code := selectStatus(api, "popular")
 	if code != http.StatusOK || len(api.triageSem) != 0 {
 		t.Fatalf("select after release: status %d, slots held %d", code, len(api.triageSem))
+	}
+}
+
+func TestTriageTypes(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want []string
+		ok   bool
+	}{
+		{"", nil, true},
+		{"pe", []string{"pe"}, true},
+		{" PE , elf,pe ", []string{"elf", "pe"}, true},
+		{"go_module,c++,x-y.z", []string{"c++", "go_module", "x-y.z"}, true},
+		{"pe,", nil, false},
+		{"pe,,elf", nil, false},
+		{"p'e", nil, false},
+		{strings.Repeat("a,", triageMaxTypes) + "a", nil, false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/v1/triage/bad?file_type="+url.QueryEscape(tc.raw), http.NoBody)
+		rec := httptest.NewRecorder()
+		got, ok := triageTypes(rec, r)
+		if ok != tc.ok || !slices.Equal(got, tc.want) {
+			t.Errorf("%q: %q, %v; want %q, %v", tc.raw, got, ok, tc.want, tc.ok)
+		}
+		if !ok && rec.Code != http.StatusBadRequest {
+			t.Errorf("%q: status %d, want 400", tc.raw, rec.Code)
+		}
 	}
 }

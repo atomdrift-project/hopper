@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -53,6 +54,11 @@ const triageMaxLimit = 500
 // triageDefaultLimit is what a select returns when the caller names no limit.
 const triageDefaultLimit = 16
 
+// triageMaxTypes bounds the file types one select may name. A worker that
+// specializes asks for a handful; the bound keeps the array the query
+// matches against small.
+const triageMaxTypes = 32
+
 // triageQueue resolves the {queue} path value against the registry, answering
 // the request and reporting false when it is unknown or the DB is not up.
 func (s *apiServer) triageQueue(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -72,7 +78,11 @@ func (s *apiServer) triageQueue(w http.ResponseWriter, r *http.Request) (string,
 }
 
 // handleTriageSelect returns the head of one queue, up to limit rows.
-// GET /v1/triage/{queue}?limit=N.
+// GET /v1/triage/{queue}?limit=N&exclude=SHA,...&file_type=T,...
+//
+// file_type holds the queue to files of those types, matched exactly against
+// the stored file_type, before the limit applies: the head returned is the
+// head of the filtered queue, not the unfiltered head thinned out.
 //
 // The samples are hopper.Sample values marshalled as-is. That makes the wire
 // format the struct's Go field names, which is safe precisely because this is an
@@ -101,6 +111,10 @@ func (s *apiServer) handleTriageSelect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	types, ok := triageTypes(w, r)
+	if !ok {
+		return
+	}
 	if !s.admitTriage(w, r) {
 		return
 	}
@@ -108,15 +122,15 @@ func (s *apiServer) handleTriageSelect(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), apiQueryTimeout)
 	defer cancel()
 
-	samples, err := s.triageSelectStore(ctx, queue, limit, excluded)
+	samples, err := s.triageSelectStore(ctx, queue, limit, excluded, types)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "triage: select failed",
-			"queue", queue, "limit", limit, "error", err, "remote", r.RemoteAddr)
+			"queue", queue, "limit", limit, "types", types, "error", err, "remote", r.RemoteAddr)
 		v1Error(w, http.StatusInternalServerError, "server_error", "Server error.")
 		return
 	}
 	slog.InfoContext(r.Context(), "triage select",
-		"queue", queue, "limit", limit, "returned", len(samples), "remote", r.RemoteAddr)
+		"queue", queue, "limit", limit, "types", types, "returned", len(samples), "remote", r.RemoteAddr)
 
 	writeTriageJSON(w, map[string]any{
 		"queue":              queue,
@@ -167,6 +181,47 @@ func triageLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
 		return 0, false
 	}
 	return min(n, triageMaxLimit), true
+}
+
+// triageTypes parses ?file_type=, a comma-separated list of file types, nil
+// when absent. Types are stored lowercase, so the list is lowercased; an empty
+// entry or an over-long list is a client bug worth reporting, since silently
+// dropping it would widen the selection to types the caller did not ask for.
+func triageTypes(w http.ResponseWriter, r *http.Request) ([]string, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get("file_type"))
+	if raw == "" {
+		return nil, true
+	}
+	types := strings.Split(strings.ToLower(raw), ",")
+	if len(types) > triageMaxTypes {
+		v1Error(w, http.StatusBadRequest, "invalid_file_type",
+			"At most "+strconv.Itoa(triageMaxTypes)+" file types per request.", "max", triageMaxTypes)
+		return nil, false
+	}
+	for i, t := range types {
+		types[i] = strings.TrimSpace(t)
+		if !validFileType(types[i]) {
+			v1Error(w, http.StatusBadRequest, "invalid_file_type",
+				"file_type must hold comma-separated file types of letters, digits, '_', '-', '.' or '+'.")
+			return nil, false
+		}
+	}
+	slices.Sort(types)
+	return slices.Compact(types), true
+}
+
+// validFileType reports whether t could be a stored file type: a short token
+// of lowercase letters, digits and the punctuation type names use.
+func validFileType(t string) bool {
+	if t == "" || len(t) > 64 {
+		return false
+	}
+	for _, c := range t {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && !strings.ContainsRune("_-.+", c) {
+			return false
+		}
+	}
+	return true
 }
 
 // writeTriageJSON encodes a response body, logging rather than failing on a
