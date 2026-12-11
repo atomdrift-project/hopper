@@ -322,7 +322,8 @@ func TestFeedClaims(t *testing.T) {
 	st := open(t)
 	ctx := t.Context()
 	r := archive()
-	r.files[1]["ident"] = json.RawMessage(`{"name":{"value":"installer"},"signer":{"organization":"Evil Corp"}}`)
+	r.files[1]["ident"] = json.RawMessage(`{"name":{"value":"installer"},"signer":{"organization":"Evil Corp"},
+		"organization":{"value":"Evil Corp"},"project":{"value":"Installer"}}`)
 	r.write(ctx, t, st)
 	rows, err := st.Feed(ctx, &FeedQuery{ClaimSigner: "Evil Corp", Limit: 10})
 	if err != nil {
@@ -330,6 +331,16 @@ func TestFeedClaims(t *testing.T) {
 	}
 	if len(rows) != 1 || !bytes.Equal(rows[0].SHA256, digestOf("script bytes")) {
 		t.Fatalf("feed by signer %+v, want the member that claims it", rows)
+	}
+	if rows[0].Organization != "" || rows[0].Project != "" {
+		t.Errorf("identity unasked = %q, %q; want none", rows[0].Organization, rows[0].Project)
+	}
+	rows, err = st.Feed(ctx, &FeedQuery{ClaimSigner: "Evil Corp", Limit: 10, Identity: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Organization != "Evil Corp" || rows[0].Project != "Installer" {
+		t.Errorf("identity = %+v; want Evil Corp, Installer", rows)
 	}
 	s, err := st.Sample(ctx, digestOf("script bytes"))
 	if err != nil {

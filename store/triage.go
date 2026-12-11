@@ -273,26 +273,59 @@ const (
 	stale  = ` ORDER BY sc.scanned_at, s.id`
 )
 
+// fenced is the FROM of a queue that picks its files in two steps. pick, a
+// query of sample ids, chooses the candidates, testing only rows it joins by
+// key; the outer query joins what triageRecent does and runs the tests that
+// probe other tables (held, parked, popular, archived) once per candidate.
+// In one query the planner misjudges those probes (it guesses EXISTS
+// (locations) true for 7% of scanned files, where nearly all are held) and
+// starts from the table a probe reads: on 2026-12-10 popular-tail walked 14M
+// popular releases (14s) and review-30d hashed 22M locations (24s). An
+// ARRAY() subquery is planned and run on its own, and `= ANY` of it leaves
+// the outer query nothing to start from but the candidates.
+func fenced(pick string) string {
+	return ` FROM samples s
+		JOIN scans sc ON sc.sample_id = s.id
+		JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = 1
+		LEFT JOIN verdicts f ON f.sample_id = s.id AND f.scanner_id = 2
+		LEFT JOIN verdicts m ON m.sample_id = s.id AND m.scanner_id = 3
+		WHERE s.id = ANY (ARRAY(` + pick + `))`
+}
+
 // windowed is a queue that is its flagged scans in a window, a predicate and
-// an order.
+// an order. where tests only the rows triageRecent joins: it picks the
+// candidates (see fenced).
 func windowed(window time.Duration, where, order string) triageQueue {
 	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
-		return sel.ids(ctx, st, `SELECT s.id`+triageRecent+` AND `+triageShared+` AND `+triageServable+` AND `+where+order+` LIMIT $3`,
+		return sel.ids(ctx, st, `SELECT s.id`+fenced(`SELECT s.id`+triageRecent+` AND `+where)+`
+			AND `+triageShared+` AND `+triageServable+order+` LIMIT $3`,
 			window)
+	}
+}
+
+// popularOnly holds q to releases of a package in popular_packages, as the
+// popular filter does, so the test runs once per candidate in triageShared.
+func popularOnly(q triageQueue) triageQueue {
+	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+		sel.filter.Popular = true
+		return q(ctx, st, sel)
 	}
 }
 
 // defaultHostileWindow selects default-policy hostile calls even when
 // the originating request was benign under its active override. Other queues
-// keep their original scan/floor/LLM admission population.
-func defaultHostileWindow(window time.Duration, where string) triageQueue {
+// keep their original scan/floor/LLM admission population. where tests the
+// rows the pick joins (s, sc, a); probes is the rest of the queue's test,
+// run once per candidate (see fenced).
+func defaultHostileWindow(window time.Duration, where, probes string) triageQueue {
 	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
-		return sel.ids(ctx, st, `SELECT s.id FROM verdicts a
-      JOIN scans sc ON sc.sample_id = a.sample_id
-      JOIN samples s ON s.id = a.sample_id
-      WHERE a.scanner_id = 1 AND `+defaultClassSQL("a", "")+` = 'hostile'
-      AND `+defaultClassSQL("a", "")+` <> 'benign'
-      AND sc.scanned_at > now() - $4::interval AND `+triageShared+` AND `+triageServable+` AND `+where+newest+` LIMIT $3`,
+		return sel.ids(ctx, st, `SELECT s.id`+fenced(`SELECT s.id FROM verdicts a
+				JOIN scans sc ON sc.sample_id = a.sample_id
+				JOIN samples s ON s.id = a.sample_id
+				WHERE a.scanner_id = 1 AND `+defaultClassSQL("a", "")+` = 'hostile'
+				  AND `+defaultClassSQL("a", "")+` <> 'benign'
+				  AND sc.scanned_at > now() - $4::interval AND `+where)+`
+			AND `+triageShared+` AND `+triageServable+` AND `+probes+newest+` LIMIT $3`,
 			window)
 	}
 }
@@ -312,7 +345,7 @@ var (
 		floorSuspicious + ` >= 2`
 	popularOrder = ` ORDER BY (SELECT p.rank FROM names n JOIN popular_packages p ON p.purl_base = n.name WHERE n.id = s.name_id),
 		` + floorHostile + ` DESC, ` + floorSuspicious + ` DESC, s.id DESC`
-	popular = `s.label_source IS DISTINCT FROM 'conflict' AND ` + floorHostile + ` >= 1 AND ` + popularPackage
+	popular = `s.label_source IS DISTINCT FROM 'conflict' AND ` + floorHostile + ` >= 1` // popularOnly adds the package test
 )
 
 // hostileReviewPark retires a file fallout, review-72h, review-30d or
@@ -323,13 +356,18 @@ var (
 const hostileReviewPark = `NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
 		                AND r.report_type IN ('review-72h', 'review-30d', 'fallout', 'highest'))`
 
-// hostileReview is the review queues' membership over files created in the
-// window ($4).
-var hostileReview = triageSettled + ` AND s.label <> 'bad'
-		AND coalesce(s.file_type, '') <> 'registry'
-		AND s.created_at > now() - $4::interval
-		AND ` + hostileReviewPark + `
+// hostileFresh is who fallout and the review queues pick from: settled files
+// created in the window ($4), registry entries aside.
+var hostileFresh = triageSettled + ` AND coalesce(s.file_type, '') <> 'registry'
+		AND s.created_at > now() - $4::interval`
+
+// hostileReviewOpen is what fallout and the review queues ask of each
+// candidate: no report has retired it, and it is in no archive.
+const hostileReviewOpen = hostileReviewPark + `
 		AND NOT EXISTS (SELECT 1 FROM contents c WHERE c.child_ids @> ARRAY[s.id])`
+
+// hostileReview is the review queues' pick: hostileFresh, not labelled bad.
+var hostileReview = hostileFresh + ` AND s.label <> 'bad'`
 
 // triageQueues holds every queue but the gauntlet pair: files a published gauntlet run
 // saw atomscan misjudge, read by Store.gauntlet, which carries the
@@ -352,31 +390,29 @@ var triageQueues = map[string]triageQueue{
 	// files scanned one to 21 days ago. Ordered by the package's rank, then
 	// by the strength of the floor's evidence (cleave's risk score, which
 	// legacy ordered by, is not stored).
-	"popular": windowed(popularWindow, popular, popularOrder),
-	"popular-tail": windowed(popularTailWindow, popular+` AND sc.scanned_at <= now() - interval '24 hours'`,
-		popularOrder),
+	"popular": popularOnly(windowed(popularWindow, popular, popularOrder)),
+	"popular-tail": popularOnly(windowed(popularTailWindow, popular+` AND sc.scanned_at <= now() - interval '24 hours'`,
+		popularOrder)),
 
 	// fallout: atomscan calls it hostile (the class prism's Fallout log reads)
 	// and either no LLM explained it or nobody outside cited it. Files created
 	// in the last three days, outside any archive; one report retires a file
 	// for good. The describe queue's fallout band asks for the explanation
 	// first (describe.go); this is the backstop.
-	"fallout": defaultHostileWindow(falloutWindow, triageSettled+` AND coalesce(s.file_type, '') <> 'registry'
-		AND s.created_at > now() - $4::interval
-		AND CASE WHEN EXISTS (SELECT 1 FROM verdicts lv WHERE lv.sample_id = s.id AND lv.scanner_id = 4
+	"fallout": defaultHostileWindow(falloutWindow, hostileFresh,
+		`CASE WHEN EXISTS (SELECT 1 FROM verdicts lv WHERE lv.sample_id = s.id AND lv.scanner_id = 4
 		                      AND coalesce(lv.summary->>'reason', '') <> '')
 		         THEN NOT named(s.sha256, s.name_id, s.version)
 		         ELSE sc.scanned_at <= now() - interval '`+falloutDescribeHeadStart+`' END
-		AND `+hostileReviewPark+`
-		AND NOT EXISTS (SELECT 1 FROM contents c WHERE c.child_ids @> ARRAY[s.id])`),
+		AND `+hostileReviewOpen),
 
 	// review-72h and review-30d: prism's /review list -- atomscan calls it
 	// hostile and it is not labelled bad -- split at reviewWindow by creation.
 	// Outside any archive; a report from either, or from fallout, retires a
 	// file for good.
-	"review-72h": defaultHostileWindow(reviewWindow, hostileReview),
+	"review-72h": defaultHostileWindow(reviewWindow, hostileReview, hostileReviewOpen),
 	"review-30d": defaultHostileWindow(reviewFreshness, hostileReview+
-		fmt.Sprintf(` AND s.created_at <= now() - interval '%d hours'`, int(reviewWindow.Hours()))),
+		fmt.Sprintf(` AND s.created_at <= now() - interval '%d hours'`, int(reviewWindow.Hours())), hostileReviewOpen),
 
 	"fp-trait":      fpTrait,
 	"version-drift": versionDrift,
@@ -538,10 +574,9 @@ const (
 // band holds a queue to the files below lowestBand's cut for their file type;
 // a report of type parkedBy, when set, retires a file as the queue's own does.
 func outlier(where, score string, window time.Duration, band bool, parkedBy string) triageQueue {
-	open := `c.open`
-	if band {
-		open += ` AND c.route IN (SELECT route FROM t WHERE p50 >= ` + scoredMedian + `)
-			AND c.score <= (SELECT cut FROM t WHERE t.route = c.route)`
+	from := `c`
+	if band { // joined: a cut looked up per file was half of lowest's time
+		from += ` JOIN t ON t.route = c.route AND t.p50 >= ` + scoredMedian + ` AND c.score <= t.cut`
 	}
 	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 		return sel.ids(ctx, st, `WITH c AS MATERIALIZED (
@@ -559,8 +594,8 @@ func outlier(where, score string, window time.Duration, band bool, parkedBy stri
 			       least(`+bandCeiling+`, percentile_cont(`+bandPercentile+`) WITHIN GROUP (ORDER BY score)) AS cut
 			FROM c WHERE score IS NOT NULL AND score >= 0 GROUP BY route
 		), p AS (
-			SELECT id, route, score, row_number() OVER (PARTITION BY pkg ORDER BY score, id DESC) AS release
-			FROM c WHERE score IS NOT NULL AND score >= 0 AND `+open+`
+			SELECT c.id, c.route, c.score, row_number() OVER (PARTITION BY c.pkg ORDER BY c.score, c.id DESC) AS release
+			FROM `+from+` WHERE c.score IS NOT NULL AND c.score >= 0 AND c.open
 		), r AS (
 			SELECT id, score, row_number() OVER (PARTITION BY route ORDER BY release, score, id DESC) AS rank FROM p
 		)

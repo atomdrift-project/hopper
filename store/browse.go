@@ -461,6 +461,11 @@ type FeedQuery struct {
 	// or under one. A URL whose host cannot be read still counts, so the
 	// caller can decide.
 	Traceable bool
+	// Identity fills each row's Organization and Project. It costs a claims
+	// probe a row, about 0.6 ms on a page of old, scattered files that the
+	// cache does not hold (galadriel, 2026-12-10), so only a caller that
+	// shows them asks.
+	Identity bool
 }
 
 // FeedRow is one file of a feed.
@@ -492,7 +497,13 @@ type FeedRow struct {
 	// RegistryDownloads come from the registry record in the provenance.
 	RegistryTitle       string
 	RegistryDescription string
-	Top                 []Finding // atomscan's strongest findings
+	// Organization and Project are who the file says made it and what it
+	// says it is, from cleave's identity claim (a PE's version resource, a
+	// Go binary's module path); empty when it named neither, or when the
+	// query did not ask (FeedQuery.Identity).
+	Organization string
+	Project      string
+	Top          []Finding // atomscan's strongest findings
 	// Facets are what it is filed under, as facetsOf names them: what the
 	// feed's eco: and source: filters match.
 	Facets            []string
@@ -554,7 +565,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 		)
 		err := row.Scan(&r.ID, &r.SHA256, &name, &r.Version, &fileType, &r.Label, &labelBy, &r.CreatedAt, &r.URL, &r.Cited,
 			&fname, &path, &source, &feed, &r.Class, &fires, &sum, &mlProb, &ucls, &llm, &scanned,
-			&title, &desc, &downloads, &feeds, &sighted)
+			&title, &desc, &downloads, &r.Organization, &r.Project, &feeds, &sighted)
 		if err != nil {
 			return r, err
 		}
@@ -758,6 +769,11 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 			UNION ALL (` + match(ruledIn) + ` LIMIT ` + edge + `)) u
 			ORDER BY id DESC LIMIT ` + bind(limit) + ` OFFSET ` + bind(offset)
 	}
+	ident, claims := `'', ''`, ""
+	if filter.Identity {
+		ident = `coalesce(c.ident->'organization'->>'value', ''), coalesce(c.ident->'project'->>'value', '')`
+		claims = `LEFT JOIN claims c ON c.sample_id = s.id`
+	}
 	query = `WITH page AS MATERIALIZED (` + page + `)
 		SELECT s.id, s.sha256, n.name, s.version, s.file_type, s.label::text, s.label_source, s.created_at, coalesce(s.url, ''), s.cited,
 			coalesce(s.provenance->'artifact'->>'filename', ''), l.path, l.source, l.feed,
@@ -768,6 +784,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 			coalesce(left(s.provenance->'registry'->'record'->>'description', 300), ''),
 			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'downloads_total') = 'number'
 				THEN (s.provenance->'registry'->'record'->>'downloads_total')::float8 END,
+			` + ident + `,
 			` + facetInputs + `
 		FROM page p
 		JOIN samples s ON s.id = p.id
@@ -776,6 +793,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 		LEFT JOIN names n ON n.id = s.name_id
 		LEFT JOIN verdicts ml ON ml.sample_id = s.id AND ml.scanner_id = 3
 		LEFT JOIN verdicts llm ON llm.sample_id = s.id AND llm.scanner_id = 4
+		` + claims + `
 		` + newestLocation + `
 		ORDER BY p.id DESC`
 	return query, args

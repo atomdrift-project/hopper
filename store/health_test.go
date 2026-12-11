@@ -55,6 +55,21 @@ func TestHealth(t *testing.T) {
 	if h.OldestUnacquired.IsZero() || h.Unfinished != 1 || h.Popular != 1 {
 		t.Errorf("unacquired since %v, unfinished %d, popular %d", h.OldestUnacquired, h.Unfinished, h.Popular)
 	}
+	// A digest claim is owed a try only when hopper holds the bytes it names.
+	held, unheld := hexOf(digestOf("package bytes")), hexOf(digestOf("bytes nobody has"))
+	if _, err := st.AddSightings(ctx, []Sighting{
+		{Source: "osv", Subject: held, Claim: "malicious", Basis: "reviewed"},
+		{Source: "osv", Subject: unheld, Claim: "malicious", Basis: "reviewed"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.pool.Exec(ctx, `UPDATE sightings SET first_seen = now() - CASE subject WHEN $1 THEN interval '2 days' ELSE interval '3 days' END
+		WHERE subject IN ($1, $2)`, held, unheld); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := st.Health(ctx, before, time.Now()); err != nil || time.Since(h.OldestUnacquired).Round(time.Hour) != 48*time.Hour {
+		t.Errorf("unacquired since %v, %v; want the held digest's claim two days ago, not the unheld one's three", h.OldestUnacquired, err)
+	}
 
 	w, err := st.Work(ctx, 5)
 	if err != nil {

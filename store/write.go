@@ -177,6 +177,14 @@ func (st *Store) write(ctx context.Context, files []scanresult.File) (Stats, err
 		}
 	}
 	st.notify(ctx, "verdict", w.reclassed)
+	// A member or dependency a sighting already names is marked cited as it
+	// first appears, as an arrival is (see [Store.Ingest]): before, one
+	// first seen in a scan stayed unmarked (408 such files on 2026-12-10).
+	// The result is stored either way, and Recite repairs a mark missed here.
+	if err := st.cite(ctx, w.fresh); err != nil {
+		slog.ErrorContext(ctx, "store: write: files a sighting names left unmarked; Recite repairs them",
+			"artifact", hex.EncodeToString(files[0].SHA256), "files", len(w.fresh), "error", err)
+	}
 	return w.stats, nil
 }
 
@@ -192,6 +200,7 @@ type writer struct {
 	rose    map[int64]string // sample id to the class it rose to
 	files   []scanresult.File
 	ids     []int64      // sample id of files[i]
+	fresh   []int64      // ids of the files this write first recorded
 	own     []bool       // files[i] holds an opinion only a scan of the file itself gives
 	stored  [][]int16    // the jurors files[i] has rows for, as samples read them
 	scanned []bool       // files[i] has been scanned on its own: it has a scans row
@@ -246,15 +255,19 @@ func (w *writer) samples(ctx context.Context) error {
 	for i := range w.files {
 		shas[i], sizes[i], types[i] = w.files[i].SHA256, w.files[i].Size, w.files[i].Type
 	}
-	tag, err := w.tx.Exec(ctx, `INSERT INTO samples (sha256, size_bytes, file_type)
+	rows, err := w.tx.Query(ctx, `INSERT INTO samples (sha256, size_bytes, file_type)
 		SELECT u.sha, nullif(u.size, 0), nullif(u.type, '')
 		FROM unnest($1::bytea[], $2::bigint[], $3::text[]) AS u(sha, size, type)
 		ORDER BY u.sha
-		ON CONFLICT (sha256) DO NOTHING`, shas, sizes, types)
+		ON CONFLICT (sha256) DO NOTHING
+		RETURNING id`, shas, sizes, types)
 	if err != nil {
 		return fmt.Errorf("samples: %w", err)
 	}
-	w.stats.NewSamples = tag.RowsAffected()
+	if w.fresh, err = pgx.CollectRows(rows, pgx.RowTo[int64]); err != nil {
+		return fmt.Errorf("samples: %w", err)
+	}
+	w.stats.NewSamples = int64(len(w.fresh))
 
 	n := len(w.files)
 	w.ids, w.own, w.stored, w.scanned = make([]int64, n), make([]bool, n), make([][]int16, n), make([]bool, n)

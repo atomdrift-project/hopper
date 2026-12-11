@@ -180,3 +180,18 @@ func TestNewestCandidates(t *testing.T) {
 		t.Errorf("newest after leases %v, want f2 f1 f0 f3", got)
 	}
 }
+
+// A file a sighting already names is marked cited when it first appears as
+// a member of a scanned archive, as it is when it first arrives on its own.
+func TestCiteMemberFirstSeenInScan(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	script := digestOf("script bytes")
+	sight(ctx, t, st, "feed", hexOf(script), "")
+	ingest(ctx, t, st, QueueNew, Arrival{SHA256: digestOf("package bytes"), Size: 4000, Path: "incoming/pkg.tgz"})
+	archive().write(ctx, t, st)
+	var cited bool
+	if err := st.pool.QueryRow(ctx, `SELECT cited FROM samples WHERE sha256 = $1`, script).Scan(&cited); err != nil || !cited {
+		t.Errorf("member named by a sighting: cited %v, %v; want marked as the scan first records it", cited, err)
+	}
+}

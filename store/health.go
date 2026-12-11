@@ -56,15 +56,21 @@ func (st *Store) Health(ctx context.Context, since, unfinishedBefore time.Time) 
 	var h Health
 	var arrived, scanned, unacquired *time.Time
 	// A digest claim counts only when hopper holds the bytes it names:
-	// citing what nobody has is not work an acquirer can do.
+	// citing what nobody has is not work an acquirer can do. Package and
+	// digest claims are asked apart, each the first in sightings_review_queue
+	// order: one min() over both probed every unacquired digest (1.2s on
+	// 2026-12-10, against 69ms).
 	err := st.pool.QueryRow(ctx, `SELECT
 			(SELECT s.created_at FROM samples s
 			 WHERE EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = s.id) ORDER BY s.id DESC LIMIT 1),
 			(SELECT max(scanned_at) FROM scans),
-			(SELECT min(g.first_seen) FROM sightings g WHERE `+liveUnacquired+`
-			   AND (starts_with(g.subject, 'pkg:') OR EXISTS (SELECT 1 FROM samples s
-			     JOIN locations l ON l.sample_id = s.id
-			     WHERE s.sha256 = CASE WHEN g.subject ~ '^[0-9a-f]{64}$' THEN decode(g.subject, 'hex') END))),
+			least(
+			  (SELECT g.first_seen FROM sightings g WHERE `+liveUnacquired+` AND starts_with(g.subject, 'pkg:')
+			   ORDER BY starts_with(g.subject, 'pkg:'), g.first_seen LIMIT 1),
+			  (SELECT g.first_seen FROM sightings g WHERE `+liveUnacquired+` AND NOT starts_with(g.subject, 'pkg:')
+			     AND EXISTS (SELECT 1 FROM samples s JOIN locations l ON l.sample_id = s.id
+			       WHERE s.sha256 = CASE WHEN g.subject ~ '^[0-9a-f]{64}$' THEN decode(g.subject, 'hex') END)
+			   ORDER BY starts_with(g.subject, 'pkg:'), g.first_seen LIMIT 1)),
 			(SELECT count(*) FROM sighting_acquisitions
 			 WHERE finished_at IS NULL AND last_attempt IS NOT NULL AND last_attempt < $1),
 			(SELECT count(*) FROM popular_packages)`,
