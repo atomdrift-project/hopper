@@ -38,6 +38,8 @@ type Health struct {
 	// it had files to hand out (see sightedPinnedStall). Unlike SightedWait it
 	// stays near zero on a deep queue that is draining.
 	SightedStall time.Duration
+	// Appeals measures the appeal queue (see AppealHealth).
+	Appeals AppealHealth
 	// Unfinished counts acquisitions claimed before the time asked for that
 	// never recorded how they ended.
 	Unfinished int64
@@ -90,6 +92,9 @@ func (st *Store) Health(ctx context.Context, since, unfinishedBefore time.Time) 
 		return nil, err
 	}
 	if h.SightedStall, err = st.sightedPinnedStall(ctx); err != nil {
+		return nil, err
+	}
+	if h.Appeals, err = st.AppealHealth(ctx); err != nil {
 		return nil, err
 	}
 	// One pass over the queue for its depths and its arrivals.

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -27,6 +30,11 @@ func TestHandleAppeal(t *testing.T) {
 		"oid too long":   {body(flagged, strings.Repeat("o", 65)), "invalid_oid"},
 		"oid with space": {body(flagged, "org a"), "invalid_oid"},
 		"oid with slash": {body(flagged, "org/a"), "invalid_oid"},
+		"short token":    {`{"sha256":"` + flagged + `","oid":"o","token":"0123"}`, "invalid_token"},
+		"upper token":    {`{"sha256":"` + flagged + `","oid":"o","token":"0123456789ABCDEF"}`, "invalid_token"},
+		"bad ip":         {`{"sha256":"` + flagged + `","oid":"o","ip":"203.0.113"}`, "invalid_ip"},
+		"zoned ip":       {`{"sha256":"` + flagged + `","oid":"o","ip":"fe80::1%eth0"}`, "invalid_ip"},
+		"token and ip":   {`{"sha256":"` + flagged + `","oid":"o","token":"0123456789abcdef","ip":"203.0.113.9"}`, "invalid_ip"},
 	} {
 		rec := postJSON(t, api.handleAppeal, "/v1/triage/appeals", tc.body)
 		if rec.Code != 400 || !strings.Contains(rec.Body.String(), `"code":"`+tc.code+`"`) {
@@ -61,4 +69,57 @@ func TestHandleAppeal(t *testing.T) {
 	}
 	status(flagged, "org-a", "upheld")
 	status(flagged, "org-b", "queued")
+}
+
+// The appeal log shows who appealed, from what the appeal carried: a mapped
+// IPv4 address is stored as IPv4, and limit bounds the page.
+func TestHandleAppealLog(t *testing.T) {
+	api, st, _ := verdictAPI(t)
+	ctx := t.Context()
+	a, b := hexSum([]byte("appealed by a visitor")), hexSum([]byte("appealed by a customer"))
+	for _, sha := range []string{a, b} {
+		if _, err := st.Ingest(ctx, []store.Arrival{{SHA256: digestOf(sha), Size: 10, Path: "bad/" + sha, Label: "bad"}}, store.QueueNew); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, body := range []string{
+		`{"sha256":"` + a + `","oid":"atomdrift","ip":"::ffff:203.0.113.9"}`,
+		`{"sha256":"` + b + `","oid":"org-a","token":"0123456789abcdef"}`,
+	} {
+		if rec := postJSON(t, api.handleAppeal, "/v1/triage/appeals", body); rec.Code != 200 {
+			t.Fatalf("appeal %s: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+	list := func(query string) (int, []store.AppealRecord) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		api.handleAppealLog(rec, httptest.NewRequest(http.MethodGet, "/v1/triage/appeals"+query, http.NoBody))
+		var body struct{ Appeals []store.AppealRecord }
+		if rec.Code == 200 {
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rec.Code, body.Appeals
+	}
+	code, got := list("?limit=50")
+	if code != 200 || len(got) != 2 {
+		t.Fatalf("appeal log: %d, %d appeals; want 200 and 2", code, len(got))
+	}
+	seen := map[string]store.AppealRecord{}
+	for _, r := range got {
+		seen[r.SHA256] = r
+	}
+	if r := seen[a]; r.OID != "atomdrift" || r.IP != "203.0.113.9" || r.Token != "" || r.State != store.AppealStranded {
+		t.Errorf("visitor's appeal = %+v; want atomdrift from 203.0.113.9, stranded (never scanned)", r)
+	}
+	if r := seen[b]; r.OID != "org-a" || r.Token != "0123456789abcdef" || r.IP != "" || r.Label != "bad" {
+		t.Errorf("customer's appeal = %+v; want org-a's token, label bad", r)
+	}
+	if code, got := list("?limit=1"); code != 200 || len(got) != 1 {
+		t.Errorf("limit=1: %d, %d appeals", code, len(got))
+	}
+	if code, _ := list("?limit=0"); code != 400 {
+		t.Errorf("limit=0: %d, want 400", code)
+	}
 }

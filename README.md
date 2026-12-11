@@ -280,15 +280,18 @@ not parsed from report prose, and cannot accidentally acknowledge newer work.
 
 A customer appeals a verdict through beamline (`POST /v1/appeal`), which a
 postdoc scan worker forwards with its hopper token to
-`POST /v1/triage/appeals`, body `{"sha256", "oid"}` (`oid` is 1-64 characters
-of `[A-Za-z0-9._:-]`). The answer is `{"status"}`, decided in one statement:
+`POST /v1/triage/appeals`, body `{"sha256", "oid", "token"?, "ip"?}` (`oid`
+is 1-64 characters of `[A-Za-z0-9._:-]`). `token` is the customer token's
+fingerprint as beamline computes it (16 lowercase hex digits); `ip` is the
+address of a visitor to our own site, who has no token; at most one is set.
+The answer is `{"status"}`, decided in one statement:
 
 | status | meaning | writes |
 | --- | --- | --- |
 | `unanalyzed` | hopper holds no such file | nothing |
 | `cleared` | the file is labelled `good` | nothing |
 | `upheld` | this organisation's appeal was reviewed (an `appeal` report is newer than it) and the label stands | nothing |
-| `queued` | the appeal is open | an `appeals` row, once per organisation and file |
+| `queued` | the appeal is open | an `appeals` row, once per organisation and file, with its first appellant and the label and atomscan class appealed |
 
 Each organisation gets one review per file: a repeat appeal never reopens it.
 Like the other triage writes, a read-only replica relays or refuses it.
@@ -303,3 +306,13 @@ the other queues' report cooldown does not apply: an organisation appealing
 after another's review is served at once. A `missing` report parks a file for
 72 hours. `Store.Upgrade` creates the `appeals` table on an older primary, and
 replicas pick it up like any new table.
+
+`GET /v1/triage/appeals?limit=N` (a read, served by replicas too) lists the
+newest appeals for cyclotron's `/appeals` page: who made each, the label and
+class appealed and as they stand now, `flipped` when the file has since been
+labelled `good` or atomscan now classes it lower, and `state`: `waiting` (the
+queue will hand it out), `stranded` (it will not: see `hopper.appeals.stranded`),
+`answered` (with the review's time, provider and opening text) or `settled`
+(labelled `good` without a review). The appellant never reaches the review
+prompt. Token fingerprints and visitors' addresses are kept for good, behind
+the API token.

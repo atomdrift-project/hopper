@@ -493,13 +493,22 @@ CREATE UNIQUE INDEX reports_gauntlet_evidence ON reports (sample_id, evidence_ke
 	WHERE report_type = 'gauntlet' AND evidence_key <> '';
 
 -- A customer organisation's appeal of the verdict on a file, relayed by
--- beamline: one row per organisation and file, kept from its first appeal. An
+-- beamline: one row per organisation and file, kept from its first appeal
+-- with its first appellant. An
 -- appeal is open until a report of type 'appeal' on the file is newer than it;
 -- the appeal queue serves the files with one open. See store/appeal.go.
 CREATE TABLE appeals (
 	sample_id  bigint NOT NULL REFERENCES samples (id) ON DELETE CASCADE,
 	oid        text   NOT NULL,
 	created_at timestamptz NOT NULL DEFAULT now(),
+	-- Who opened it: a customer token's fingerprint, or a visitor to our own
+	-- site's address; neither for our own tools.
+	token      text   NOT NULL DEFAULT '' CHECK (token ~ '^([0-9a-f]{16})?$'),
+	ip         inet,
+	-- What they appealed: the label and atomscan class as they then stood.
+	label      label  NOT NULL,
+	class      class,
+	CHECK (token = '' OR ip IS NULL),
 	PRIMARY KEY (sample_id, oid)
 );
 

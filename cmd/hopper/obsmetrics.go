@@ -69,6 +69,7 @@ type instruments struct {
 	unattemptedAge                                metric.Int64Observable
 	sightedInvestigationLag                       metric.Int64Observable
 	sightedStall                                  metric.Int64Observable
+	appealWait, appealOpen, appealStranded        metric.Int64Observable
 	retiredNoOutcome                              metric.Int64Observable
 	sightedPickupLag                              metric.Int64Observable
 	analyzed                                      metric.Int64Observable
@@ -133,6 +134,30 @@ func recordLoadShed(ctx context.Context, pool string) {
 	})
 	if loadShedCount != nil {
 		loadShedCount.Add(ctx, 1, metric.WithAttributes(attribute.String("pool", pool)))
+	}
+}
+
+// appealCount counts appeals answered, by status. A spike in "queued" is a
+// burst of new review work, or someone flooding it; the rest are callers told
+// there was nothing to review.
+var (
+	appealOnce  sync.Once
+	appealCount metric.Int64Counter
+)
+
+// recordAppeal counts one appeal answered with status, lazily created like
+// recordLoadShed and as silent when it cannot be.
+func recordAppeal(ctx context.Context, status string) {
+	appealOnce.Do(func() {
+		if c, err := otel.Meter(meterName).Int64Counter(
+			"hopper.appeals.total",
+			metric.WithDescription("False-positive appeals answered, by status (queued, upheld, cleared, unanalyzed)."),
+		); err == nil {
+			appealCount = c
+		}
+	})
+	if appealCount != nil {
+		appealCount.Add(ctx, 1, metric.WithAttributes(attribute.String("status", status)))
 	}
 }
 
@@ -485,6 +510,15 @@ func (wd *webDashboard) registerMetrics(meter metric.Meter) error {
 		sightedStall: gauge("hopper.sightings.investigation_stall",
 			"Seconds sighted-pinned has completed no review while it had eligible files; zero when it has none."+
 				" Unlike investigation_wait it stays low on a deep queue that is draining.", "s"),
+		// Appeals run ahead of every other queue and are worked to empty, so
+		// any real wait is nothing serving them, and a stranded appeal is a
+		// customer told "queued" whose file the queue will never hand out.
+		appealWait: gauge("hopper.appeals.wait",
+			"How long the oldest open false-positive appeal the appeal queue would hand out has waited; zero when none.", "s"),
+		appealOpen: gauge("hopper.appeals.open", "Files the appeal queue would hand out.", "{file}"),
+		appealStranded: gauge("hopper.appeals.stranded",
+			"Files with an open appeal, not labelled good, that the appeal queue will not hand out"+
+				" (bytes gone or reported missing, unjudged, or held by a marker or conflict).", "{file}"),
 		// The counterpart to unattempted_age, and the price of making a claimed
 		// target terminal. A target claimed for recovery and never reporting an
 		// outcome is work the system has permanently given up on and will not
@@ -801,6 +835,9 @@ func (wd *webDashboard) observeStore(ctx context.Context, observer metric.Observ
 	observer.ObserveInt64(in.unattemptedAge, int64(unacquired.Seconds()))
 	observer.ObserveInt64(in.sightedInvestigationLag, int64(h.SightedWait.Seconds()))
 	observer.ObserveInt64(in.sightedStall, int64(h.SightedStall.Seconds()))
+	observer.ObserveInt64(in.appealWait, int64(h.Appeals.Wait.Seconds()))
+	observer.ObserveInt64(in.appealOpen, h.Appeals.Open)
+	observer.ObserveInt64(in.appealStranded, h.Appeals.Stranded)
 	observer.ObserveInt64(in.retiredNoOutcome, h.Unfinished)
 	// Absent until the flows span flowMinSpan, as after a restart: a rate
 	// over the first seconds is a burst, and zero is a false "nothing scans".

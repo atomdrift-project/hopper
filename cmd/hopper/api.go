@@ -802,6 +802,9 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 	// nothing: a file whose drain has not applied is handed out again, which
 	// the consumer's cooldown absorbs.
 	handle("GET /v1/triage/{queue}", s.handleTriageSelect)
+	// Not the appeal queue (GET /v1/triage/appeal selects from that): the
+	// appeals themselves, for the operators who answer them.
+	handle("GET /v1/triage/appeals", s.handleAppealLog)
 	handle("GET /v1/triage/{queue}/depth", s.handleTriageDepth)
 	// The ledger: a GET reads it by subject (a replica refuses every POST, and
 	// this is a read), a POST appends. Both lookups are read-after-write pairs

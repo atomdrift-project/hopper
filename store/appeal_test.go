@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -10,8 +11,8 @@ import (
 // appealAt files oid's appeal of the file bytes as made ago.
 func appealAt(ctx context.Context, t *testing.T, st *Store, bytes, oid string, ago time.Duration) {
 	t.Helper()
-	if _, err := st.pool.Exec(ctx, `INSERT INTO appeals (sample_id, oid, created_at)
-		SELECT id, $2, $3 FROM samples WHERE sha256 = $1`, digestOf(bytes), oid, time.Now().Add(-ago)); err != nil {
+	if _, err := st.pool.Exec(ctx, `INSERT INTO appeals (sample_id, oid, created_at, label)
+		SELECT id, $2, $3, label FROM samples WHERE sha256 = $1`, digestOf(bytes), oid, time.Now().Add(-ago)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -33,7 +34,7 @@ func TestAppeal(t *testing.T) {
 	}
 	appeal := func(bytes, oid, want string) {
 		t.Helper()
-		got, err := st.Appeal(ctx, digestOf(bytes), oid)
+		got, err := st.Appeal(ctx, digestOf(bytes), Appellant{OID: oid})
 		if err != nil || got != want {
 			t.Errorf("appeal of %q by %s = %q, %v; want %q", bytes, oid, got, err, want)
 		}
@@ -147,6 +148,12 @@ func TestTriageAppeal(t *testing.T) {
 	if depth, capped, err := st.TriageDepth(ctx, "appeal"); err != nil || depth != int64(len(want)) || capped {
 		t.Errorf("depth = %d (capped %v), %v; want %d", depth, capped, err, len(want))
 	}
+	// The metrics read the same membership: the oldest open appeal it hands
+	// out is reopened's second, and went missing's is stranded.
+	h, err := st.AppealHealth(ctx)
+	if err != nil || h.Open != int64(len(want)) || h.Stranded != 1 || h.Wait.Round(time.Hour) != 50*time.Hour {
+		t.Errorf("AppealHealth = %+v, %v; want %d open, 1 stranded, a 50h wait", h, err, len(want))
+	}
 
 	// The review drains the file; with a::overfires on one open file the
 	// trait no longer outranks the organisations waiting.
@@ -154,6 +161,102 @@ func TestTriageAppeal(t *testing.T) {
 	want = []string{"shared two", "crowded", "patient", "reopened", "ruled dual-use", "lone", "reopened today"}
 	if got := queued(ctx, t, st, "appeal", names...); !slices.Equal(got, want) {
 		t.Errorf("after a review, appeal = %q, want %q", got, want)
+	}
+}
+
+// AppealLog shows each appeal with who made it, the verdict they appealed,
+// the verdict now, and what became of it: waiting in the queue, stranded out
+// of it, answered by a review, or settled by a good label without one.
+func TestAppealLog(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	fired := func(bytes string) *fixture {
+		return with(base(bytes, "bad"), func(f *fixture) { f.atomscan, f.top = "hostile", `[{"id":"a::x","crit":5}]` })
+	}
+	world(ctx, t, st, fired("waiting"), fired("visited"), fired("upheld"), fired("overturned"),
+		fired("settled"), fired("stranded"), fired("rescored"))
+	visitor := netip.MustParseAddr("2001:db8::7")
+	for _, a := range []struct {
+		bytes string
+		who   Appellant
+	}{
+		{"waiting", Appellant{OID: "org-a", Token: "0123456789abcdef"}},
+		{"visited", Appellant{OID: "atomdrift", IP: visitor}},
+		{"upheld", Appellant{OID: "org-a", Token: "0123456789abcdef"}},
+		{"overturned", Appellant{OID: "org-b", Token: "fedcba9876543210"}},
+		{"settled", Appellant{OID: "atomdrift"}},
+		{"stranded", Appellant{OID: "org-a", Token: "0123456789abcdef"}},
+		{"rescored", Appellant{OID: "org-a", Token: "0123456789abcdef"}},
+	} {
+		if status, err := st.Appeal(ctx, digestOf(a.bytes), a.who); err != nil || status != AppealQueued {
+			t.Fatalf("appeal of %s = %q, %v", a.bytes, status, err)
+		}
+	}
+	// Each made an hour apart, so the log's order is known: newest first.
+	for i, bytes := range []string{"rescored", "stranded", "settled", "overturned", "upheld", "visited", "waiting"} {
+		if _, err := st.pool.Exec(ctx, `UPDATE appeals SET created_at = now() - $2 * interval '1 hour'
+			WHERE sample_id = (SELECT id FROM samples WHERE sha256 = $1)`, digestOf(bytes), 10+i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	answer := func(bytes, content string) {
+		t.Helper()
+		if _, err := st.pool.Exec(ctx, `INSERT INTO reports (sample_id, report_type, content, provider, created_at)
+			SELECT id, 'appeal', $2, 'codex:gpt-6.1-sol@high', now() - interval '2 hours' FROM samples WHERE sha256 = $1`,
+			digestOf(bytes), content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	answer("upheld", "judgement=bad: the loader really does fetch a second stage")
+	answer("overturned", "judgement=good: a build script, not a dropper")
+	for _, q := range []string{
+		`UPDATE samples SET label = 'good', label_source = 'cyclotron:appeal' WHERE sha256 = sha256('overturned')`,
+		`UPDATE samples SET label = 'good', label_source = 'manual' WHERE sha256 = sha256('settled')`,
+		`UPDATE verdicts SET class = 'benign' WHERE scanner_id = 1 AND sample_id = (SELECT id FROM samples WHERE sha256 = sha256('rescored'))`,
+	} {
+		if _, err := st.pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report(ctx, t, st, "stranded", "missing", hour)
+
+	got, err := st.AppealLog(ctx, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type row struct {
+		sha, oid, token, ip, label, class, labelNow, classNow, source, state, provider, report string
+		flipped, answered                                                                      bool
+	}
+	var rows []row
+	for _, a := range got {
+		rows = append(rows, row{
+			a.SHA256, a.OID, a.Token, a.IP, a.Label, a.Class, a.LabelNow, a.ClassNow, a.LabelSource,
+			a.State, a.Provider, a.Report, a.Flipped, a.AnsweredAt != nil,
+		})
+	}
+	shaOf := func(bytes string) string { return hexOf(digestOf(bytes)) }
+	const tok, other = "0123456789abcdef", "fedcba9876543210"
+	want := []row{
+		{shaOf("rescored"), "org-a", tok, "", "bad", "hostile", "bad", "benign", "", AppealWaiting, "", "", true, false},
+		{shaOf("stranded"), "org-a", tok, "", "bad", "hostile", "bad", "hostile", "", AppealStranded, "", "", false, false},
+		{shaOf("settled"), "atomdrift", "", "", "bad", "hostile", "good", "hostile", "manual", AppealSettled, "", "", true, false},
+		{
+			shaOf("overturned"), "org-b", other, "", "bad", "hostile", "good", "hostile", "cyclotron:appeal", AppealAnswered,
+			"codex:gpt-6.1-sol@high", "judgement=good: a build script, not a dropper", true, true,
+		},
+		{
+			shaOf("upheld"), "org-a", tok, "", "bad", "hostile", "bad", "hostile", "", AppealAnswered,
+			"codex:gpt-6.1-sol@high", "judgement=bad: the loader really does fetch a second stage", false, true,
+		},
+		{shaOf("visited"), "atomdrift", "", "2001:db8::7", "bad", "hostile", "bad", "hostile", "", AppealWaiting, "", "", false, false},
+		{shaOf("waiting"), "org-a", tok, "", "bad", "hostile", "bad", "hostile", "", AppealWaiting, "", "", false, false},
+	}
+	if !slices.Equal(rows, want) {
+		t.Errorf("AppealLog =\n%+v\nwant\n%+v", rows, want)
+	}
+	if got, err := st.AppealLog(ctx, 2); err != nil || len(got) != 2 || got[0].SHA256 != shaOf("rescored") {
+		t.Errorf("AppealLog(2) = %d rows, %v; want the newest two", len(got), err)
 	}
 }
 
