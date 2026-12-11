@@ -1726,7 +1726,9 @@ type walkPass struct {
 // — only files modified at or after cutoff are considered. When reconcile is
 // true the pass also stages the paths it saw and runs reconcileStore;
 // otherwise it is a pure ingest pass that never touches the staging table.
-func (p *walkPass) run(ctx context.Context, cutoff time.Time, reconcile bool) {
+// It reports whether the catalog was reconciled: a pass that asked to but was
+// cut short must not be stamped done, or the next reconcile waits a day.
+func (p *walkPass) run(ctx context.Context, cutoff time.Time, reconcile bool) (reconciled bool) {
 	// Only a reconcile pass touches walk_staging: it records a fresh
 	// present-set that reconcileStore compares with the catalog to find
 	// moved/missing files. Ingest passes skip staging entirely, so they
@@ -1803,13 +1805,14 @@ func (p *walkPass) run(ctx context.Context, cutoff time.Time, reconcile bool) {
 				started = stream.started
 			}
 		}
-		reconcileStore(ctx, p.results, started, p.dirs, p.markMissing)
+		reconciled = reconcileStore(ctx, p.results, started, p.dirs, p.markMissing)
 	case stageOK && ctx.Err() == nil:
 		slog.Warn("skipping authoritative reconcile after incomplete walk")
 	default:
 	}
 
 	logLoadSummary(p.start, p.experimentTag, p.dirs, p.progress)
+	return reconciled
 }
 
 func loadAll( //nolint:nolintlint,revive // many params reflect the many subsystems coordinated here.
@@ -1952,8 +1955,7 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 		} else {
 			slog.Info("startup walk: incremental (reconcile still current)", "since", cutoff)
 		}
-		pass.run(ctx, cutoff, reconcile)
-		if reconcile {
+		if pass.run(ctx, cutoff, reconcile) {
 			recordReconcileDone(ctx, stamps, initialStart)
 		}
 	}
@@ -1984,8 +1986,9 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 					progress.walkDone.Store(false)
 					slog.Info("starting full reconcile walk")
 					recordReconcileAttempt(ctx, stamps, reconStart)
-					pass.run(ctx, time.Time{}, true)
-					recordReconcileDone(ctx, stamps, reconStart)
+					if pass.run(ctx, time.Time{}, true) {
+						recordReconcileDone(ctx, stamps, reconStart)
+					}
 				case <-ctx.Done():
 					return
 				}
@@ -2010,12 +2013,13 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 // reconcileStore settles the catalog against a reconcile walk: the paths the
 // walk saw are learned, labels follow pools, and paths the walk did not see and
 // that are gone from disk are retired, within the same breakers. started is
-// when the walk began listing: what the catalog recorded since is newer.
-func reconcileStore(ctx context.Context, st *store.Store, started time.Time, dirs []struct{ dir, label string }, markMissing bool) {
+// when the walk began listing: what the catalog recorded since is newer. It
+// reports whether the catalog was settled.
+func reconcileStore(ctx context.Context, st *store.Store, started time.Time, dirs []struct{ dir, label string }, markMissing bool) bool {
 	dataRoot := filepath.Dir(dirs[0].dir)
 	if err := validateRequiredMounts(dataRoot, requiredReconcileMounts); err != nil {
 		slog.Error("reconcile skipped: sample storage is not authoritative", "error", err)
-		return
+		return false
 	}
 	onDisk := func(path string) bool {
 		_, err := os.Stat(sampleDiskPath(dataRoot, filepath.FromSlash(path)))
@@ -2024,12 +2028,13 @@ func reconcileStore(ctx context.Context, st *store.Store, started time.Time, dir
 	got, err := st.Reconcile(ctx, started, onDisk, markMissing)
 	if err != nil {
 		slog.Error("reconcile pools failed", "error", err)
-		return
+		return false
 	}
 	if got != (store.Reconciled{}) {
 		slog.Info("reconciled pools", "learned", got.Learned, "relabeled", got.Relabeled,
 			"retired", got.Retired, "unlisted", got.Unlisted)
 	}
+	return true
 }
 
 // walkStager batches every standalone file seen this walk into the store's

@@ -72,6 +72,28 @@ type Holder struct {
 // whose bytes no archive reader can produce.
 const extractable = `position('##' in m.path) = 0`
 
+// holdersWith and holdersFrom, around a select list, find the archives on
+// disk that list member $1 at an extractable path, as p (the archive) and m
+// (the member's entry).
+//
+// The GIN probe of contents is fenced off on its own. The planner guesses
+// thousands of archives list any one id (contents' rarest common member's
+// share, as statistics cannot see one id) where the truth is one or two, so
+// joined to anything it prefers walking contents or samples in id order,
+// expecting an early match, to the index: 9.7s a lookup on 2026-12-10, where
+// the fenced probe takes 0.1ms. The cap bounds a member listed by hundreds of
+// thousands of archives (the empty file is in 212k): the first 1024 holders
+// stand for all of them.
+const (
+	holdersWith = `WITH h AS MATERIALIZED (
+		SELECT parent_id, child_ids, paths FROM contents WHERE child_ids @> ARRAY[$1::bigint] LIMIT 1024)`
+	holdersFrom = `FROM h
+		JOIN samples p ON p.id = h.parent_id
+		CROSS JOIN LATERAL unnest(h.child_ids, h.paths) AS m(child_id, path)
+		WHERE p.id = ANY (ARRAY(SELECT parent_id FROM h)) AND m.child_id = $1 AND ` + extractable + `
+		  AND EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = p.id)`
+)
+
 // Source returns where the file with this digest can be read. A file known
 // but nowhere to be read has neither paths nor a holder. ErrNotFound means
 // the file is not known at all.
@@ -91,14 +113,9 @@ func (st *Store) Source(ctx context.Context, sha256 []byte) (*Source, error) {
 		return &src, nil
 	}
 	var h Holder
-	err = st.pool.QueryRow(ctx, `SELECT encode(p.sha256, 'hex'), coalesce(p.file_type, ''), m.path,
+	err = st.pool.QueryRow(ctx, holdersWith+` SELECT encode(p.sha256, 'hex'), coalesce(p.file_type, ''), m.path,
 			array(SELECT l.path FROM locations l WHERE l.sample_id = p.id ORDER BY l.seen_at DESC, l.path)
-		FROM contents c
-		JOIN samples p ON p.id = c.parent_id
-		CROSS JOIN LATERAL unnest(c.child_ids, c.paths) AS m(child_id, path)
-		WHERE c.child_ids @> ARRAY[$1::bigint] AND m.child_id = $1 AND `+extractable+`
-		  AND EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = p.id)
-		ORDER BY p.id LIMIT 1`, id).Scan(&h.SHA256, &h.FileType, &h.Member, &h.Paths)
+		`+holdersFrom+` ORDER BY p.id LIMIT 1`, id).Scan(&h.SHA256, &h.FileType, &h.Member, &h.Paths)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 	case err != nil:

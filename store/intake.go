@@ -23,24 +23,57 @@ import (
 // (a `##` member: a payload decoded or carved out of its holder) is listed
 // but cannot be extracted, so only a path of its own holds it; see
 // [extractable].
-func (st *Store) Held(ctx context.Context, shas [][]byte) ([][]byte, error) {
+//
+// Each file without a path is probed for a holder on its own, in one batch:
+// probed together from one statement, the archive lookup cannot be fenced
+// off from the planner's guess (see [holdersWith]) and became a scan of all
+// of contents for every such file.
+func (st *Store) Held(ctx context.Context, shas [][]byte) (held [][]byte, err error) {
 	if len(shas) == 0 {
 		return nil, nil
 	}
-	rows, err := st.pool.Query(ctx, `SELECT s.sha256 FROM samples s
-		WHERE s.sha256 = ANY($1)
-		  AND (EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = s.id)
-		    OR EXISTS (SELECT 1 FROM contents c
-		      CROSS JOIN LATERAL unnest(c.child_ids, c.paths) AS m(child_id, path)
-		      WHERE c.child_ids @> ARRAY[s.id] AND m.child_id = s.id AND `+extractable+`
-		        AND EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = c.parent_id)))`,
-		shas)
+	rows, err := st.pool.Query(ctx, `SELECT s.id, s.sha256,
+			EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = s.id)
+		FROM samples s WHERE s.sha256 = ANY($1)`, shas)
 	if err != nil {
 		return nil, fmt.Errorf("store: held: %w", err)
 	}
-	held, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	var (
+		members [][]byte
+		probes  pgx.Batch
+		id      int64
+		sha     []byte
+		placed  bool
+	)
+	_, err = pgx.ForEachRow(rows, []any{&id, &sha, &placed}, func() error {
+		if placed {
+			held = append(held, sha)
+			return nil
+		}
+		members = append(members, sha)
+		probes.Queue(holdersWith+` SELECT EXISTS (SELECT 1 `+holdersFrom+`)`, id)
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("store: held: %w", err)
+	}
+	if len(members) == 0 {
+		return held, nil
+	}
+	results := st.pool.SendBatch(ctx, &probes)
+	defer func() {
+		if cerr := results.Close(); err == nil && cerr != nil {
+			err = fmt.Errorf("store: held: %w", cerr)
+		}
+	}()
+	for _, sha := range members {
+		var ok bool
+		if err := results.QueryRow().Scan(&ok); err != nil {
+			return nil, fmt.Errorf("store: held: holder: %w", err)
+		}
+		if ok {
+			held = append(held, sha)
+		}
 	}
 	return held, nil
 }

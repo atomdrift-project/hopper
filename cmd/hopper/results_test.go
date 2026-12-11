@@ -618,7 +618,9 @@ func TestWalkReconcilesStore(t *testing.T) {
 		results: st, progress: &loadProgress{}, source: "walk", nworkers: 2, markMissing: true,
 		dirs: []struct{ dir, label string }{{filepath.Join(root, "good"), "good"}, {filepath.Join(root, "bad"), "bad"}},
 	}
-	pass.run(ctx, time.Time{}, true)
+	if !pass.run(ctx, time.Time{}, true) {
+		t.Fatal("a complete reconcile walk reported it did not reconcile")
+	}
 	for sha, want := range map[string]string{hexSum(a): "good good/a.bin", hexSum(b): "bad bad/b.bin"} {
 		l, err := st.LabelOf(ctx, digestOf(sha))
 		if err != nil || len(l.Paths) != 1 || l.Label+" "+l.Paths[0] != want {
@@ -632,13 +634,23 @@ func TestWalkReconcilesStore(t *testing.T) {
 	if err := os.Remove(filepath.Join(root, "bad", "b.bin")); err != nil {
 		t.Fatal(err)
 	}
-	pass.run(ctx, time.Time{}, true)
+	if !pass.run(ctx, time.Time{}, true) {
+		t.Fatal("a complete reconcile walk reported it did not reconcile")
+	}
 	if l, err := st.LabelOf(ctx, digestOf(hexSum(a))); err != nil || l.Label != "bad" || l.LabelSource != "" ||
 		!slices.Equal(l.Paths, []string{"bad/a.bin"}) {
 		t.Errorf("moved file: %+v, %v; want bad, no longer a conflict, at bad/a.bin alone", l, err)
 	}
 	if l, err := st.LabelOf(ctx, digestOf(hexSum(b))); err != nil || len(l.Paths) != 0 {
 		t.Errorf("deleted file: %+v, %v; want no path", l, err)
+	}
+	if pass.run(ctx, time.Time{}, false) {
+		t.Error("an ingest walk reported reconciling")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if pass.run(cancelled, time.Time{}, true) {
+		t.Error("a cancelled reconcile walk reported reconciling; its stamp would hold off the next for a day")
 	}
 }
 
