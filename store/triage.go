@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -346,8 +347,17 @@ var (
 		floorSuspicious + ` >= 2`
 	popularOrder = ` ORDER BY (SELECT p.rank FROM names n JOIN popular_packages p ON p.purl_base = n.name WHERE n.id = s.name_id),
 		` + floorHostile + ` DESC, ` + floorSuspicious + ` DESC, s.id DESC`
-	popular = `s.label_source IS DISTINCT FROM 'conflict' AND ` + floorHostile + ` >= 1` // popularOnly adds the package test
+	// popular: the floor convicts the release, or atomscan's own verdict does.
+	// popularOnly adds the package test.
+	popular = `s.label_source IS DISTINCT FROM 'conflict' AND (` + floorHostile + ` >= 1 OR ` + hostileSQL("a") + `)`
 )
+
+// popularPark retires a file whose hostile call has already been answered,
+// by these queues or the hostile reviews. It applies to what the floor does
+// not convict: a dependency, or a release only atomscan calls hostile, where
+// there may be no rule to fix and so nothing else to take it out.
+const popularPark = `NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
+		                AND r.report_type IN ('popular', 'popular-tail', 'review-72h', 'review-30d', 'fallout', 'highest'))`
 
 // hostileReviewPark retires a file fallout, review-72h, review-30d or
 // highest has judged from the first three: each asks whether a hostile call
@@ -387,13 +397,12 @@ var triageQueues = map[string]triageQueue{
 
 	"discord": discord,
 
-	// popular: a popular package the floor convicts; the tail is the same
-	// files scanned one to 21 days ago. Ordered by the package's rank, then
-	// by the strength of the floor's evidence (cleave's risk score, which
-	// legacy ordered by, is not stored).
-	"popular": popularOnly(windowed(popularWindow, popular, popularOrder)),
-	"popular-tail": popularOnly(windowed(popularTailWindow, popular+` AND sc.scanned_at <= now() - interval '24 hours'`,
-		popularOrder)),
+	// popular: hostile releases of popular packages and the hostile files they
+	// depend on; the tail is the releases alone, scanned one to 21 days ago.
+	// Ordered by the package's rank, then by the strength of the floor's
+	// evidence.
+	"popular":      popularHead,
+	"popular-tail": popularOnly(popularTail),
 
 	// fallout: atomscan calls it hostile (the class prism's Fallout log reads)
 	// and either no LLM explained it or nobody outside cited it. Files created
@@ -440,6 +449,110 @@ var triageQueues = map[string]triageQueue{
 	// appeal: files a customer says atomscan wrongly flagged, with the
 	// appeal still open (store/appeal.go).
 	"appeal": appeal,
+}
+
+// popularHead: releases of popular packages scanned in the last day that are
+// hostile themselves, and the hostile files those releases depend on or fetch
+// (see [Store.popularDependencies]). A dependency is served in place of the
+// release it raises, since that is where the finding is. Ordered by the best
+// rank of the popular package concerned, then by the floor's evidence. The
+// popular filter applies to what is served, so it leaves the dependencies out.
+func popularHead(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+	deps, ranks, err := st.popularDependencies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// A dependency's label is read here, not from the cache, so clearing one
+	// takes it out at once.
+	return sel.ids(ctx, st, `WITH direct AS MATERIALIZED (
+			SELECT s.id, s.name_id, `+floorHostile+` < 1 AS parkable`+triageRecent+` AND `+popular+`
+		), found AS (
+			SELECT d.id, p.rank, d.parkable
+			FROM direct d
+			JOIN names n ON n.id = d.name_id
+			JOIN popular_packages p ON p.purl_base = n.name
+			UNION ALL
+			SELECT t.id, d.rank, true
+			FROM unnest($5::bigint[], $6::int[]) AS d (id, rank)
+			JOIN samples t ON t.id = d.id AND t.label <> 'good'
+		), c AS MATERIALIZED (
+			SELECT id, min(rank) AS rank, bool_and(parkable) AS parkable FROM found GROUP BY id
+		)
+		SELECT s.id FROM c
+		JOIN samples s ON s.id = c.id
+		JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = 1
+		LEFT JOIN scans sc ON sc.sample_id = s.id
+		LEFT JOIN verdicts f ON f.sample_id = s.id AND f.scanner_id = 2
+		WHERE s.label_source IS DISTINCT FROM 'conflict' AND (NOT c.parkable OR `+popularPark+`)
+		  AND `+triageShared+` AND `+triageServable+`
+		ORDER BY c.rank, `+floorHostile+` DESC, `+floorSuspicious+` DESC, s.id DESC
+		LIMIT $3`,
+		popularWindow, deps, ranks)
+}
+
+// popularDependenciesTTL is how long one resolution of the popular packages'
+// dependencies is reused. It takes seconds -- every reference of a day's
+// popular releases is probed -- and several workers poll the queue.
+const popularDependenciesTTL = 10 * time.Minute
+
+// popularDependencyCache is the last resolution. Its lock is held while
+// resolving, so that concurrent callers share one.
+type popularDependencyCache struct {
+	at    time.Time
+	ids   []int64
+	ranks []int32
+	mu    sync.Mutex
+}
+
+// popularDependencies returns the hostile files that popular releases scanned
+// in the last day depend on or fetch, resolved as [Store.Raise] does, each
+// with the best rank of a package that does.
+//
+// A release can be benign on its own and still inherit, so the references
+// start from every scan in the window, not only the flagged ones.
+func (st *Store) popularDependencies(ctx context.Context) (ids []int64, ranks []int32, err error) {
+	c := &st.popularDeps
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.at.IsZero() && time.Since(c.at) < popularDependenciesTTL {
+		return c.ids, c.ranks, nil
+	}
+	rows, err := st.pool.Query(ctx, `WITH declared AS MATERIALIZED (
+			SELECT r.name_id, r.version, r.kind, r.fetched, min(p.rank) AS rank
+			FROM scans sc
+			JOIN samples s ON s.id = sc.sample_id
+			JOIN names n ON n.id = s.name_id
+			JOIN popular_packages p ON p.purl_base = n.name
+			JOIN refs r ON r.sample_id = s.id
+			WHERE sc.scanned_at > now() - $1::interval
+			GROUP BY 1, 2, 3, 4
+		)
+		SELECT x.id, min(r.rank) FROM declared r
+		CROSS JOIN LATERAL (`+hostileTargets("1")+`) x
+		GROUP BY x.id`, popularWindow)
+	if err != nil {
+		return nil, nil, fmt.Errorf("popular dependencies: %w", err)
+	}
+	var id int64
+	var rank int32
+	ids, ranks = []int64{}, []int32{}
+	if _, err := pgx.ForEachRow(rows, []any{&id, &rank}, func() error {
+		ids, ranks = append(ids, id), append(ranks, rank)
+		return nil
+	}); err != nil {
+		return nil, nil, fmt.Errorf("popular dependencies: %w", err)
+	}
+	c.ids, c.ranks, c.at = ids, ranks, time.Now()
+	return ids, ranks, nil
+}
+
+// popularTail is popular's releases past their first day.
+func popularTail(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+	return sel.ids(ctx, st, `SELECT s.id`+fenced(`SELECT s.id`+triageRecent+` AND `+popular+`
+			AND sc.scanned_at <= now() - interval '24 hours'`)+`
+		AND `+triageShared+` AND `+triageServable+` AND (`+floorHostile+` >= 1 OR `+popularPark+`)`+popularOrder+`
+		LIMIT $3`,
+		popularTailWindow)
 }
 
 // confusshion: files confuSSHion delivered that nobody has reviewed, newest

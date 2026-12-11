@@ -325,6 +325,48 @@ func TestTriagePopular(t *testing.T) {
 	}
 }
 
+func TestTriagePopularModelAndDependencies(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	release := func(bytes, pkg, atomscan string, floor []int) *fixture {
+		return with(base(bytes, "unknown"), func(f *fixture) {
+			f.pkg, f.version, f.atomscan, f.floor = pkg, "1", atomscan, floor
+		})
+	}
+	names := world(ctx, t, st,
+		release("model hostile", "pkg:npm/a", "hostile", []int{0, 0}),
+		release("benign app", "pkg:npm/b", "benign", nil),
+		release("old app", "pkg:npm/c", "benign", nil),
+		release("bad dependency", "pkg:npm/dep", "hostile", nil),
+		release("cleared dependency", "pkg:npm/cleared", "hostile", nil),
+		release("benign dependency", "pkg:npm/fine", "benign", nil),
+		release("stale app's dependency", "pkg:npm/stale", "hostile", nil),
+		release("already reviewed", "pkg:npm/d", "hostile", nil),
+	)
+	for _, q := range []string{
+		`INSERT INTO popular_packages (purl_base, ecosystem, rank, source) VALUES
+			('pkg:npm/a', 'npm', 2, 't'), ('pkg:npm/b', 'npm', 1, 't'), ('pkg:npm/c', 'npm', 3, 't'), ('pkg:npm/d', 'npm', 4, 't')`,
+		`UPDATE samples SET label = 'good' WHERE name_id = (SELECT id FROM names WHERE name = 'pkg:npm/cleared')`,
+		`INSERT INTO refs (sample_id, name_id, version, kind)
+			SELECT s.id, t.id, '1', 'dependency' FROM samples s JOIN names n ON n.id = s.name_id
+			JOIN names t ON (n.name = 'pkg:npm/b' AND t.name IN ('pkg:npm/dep', 'pkg:npm/cleared', 'pkg:npm/fine'))
+			             OR (n.name = 'pkg:npm/c' AND t.name = 'pkg:npm/stale')`,
+		`UPDATE scans SET scanned_at = now() - interval '3 days'
+			WHERE sample_id IN (SELECT s.id FROM samples s JOIN names n ON n.id = s.name_id WHERE n.name = 'pkg:npm/c')`,
+		`INSERT INTO reports (sample_id, report_type, content, created_at)
+			SELECT s.id, 'fallout', 'judged', now() - interval '30 days'
+			FROM samples s JOIN names n ON n.id = s.name_id WHERE n.name = 'pkg:npm/d'`,
+	} {
+		if _, err := st.pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The dependency takes the rank of the package that raises it.
+	if got, want := queued(ctx, t, st, "popular", names...), []string{"bad dependency", "model hostile"}; !slices.Equal(got, want) {
+		t.Errorf("popular %q, want %q", got, want)
+	}
+}
+
 func TestTriageFPTrait(t *testing.T) {
 	st := open(t)
 	ctx := t.Context()

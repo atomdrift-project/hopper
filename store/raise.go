@@ -121,8 +121,32 @@ func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
 }
 
 // raiseHostile is the conviction gate for detections, not for ledger claims.
-var raiseHostile = `(CASE WHEN v.summary ? 'cutoff'
-  THEN ` + defaultClassSQL("v", "") + ` ELSE v.class END) = 'hostile'`
+var raiseHostile = hostileSQL("v")
+
+// hostileSQL says whether the atomscan verdict row alias is hostile.
+func hostileSQL(alias string) string {
+	return `(CASE WHEN ` + alias + `.summary ? 'cutoff'
+  THEN ` + defaultClassSQL(alias, "") + ` ELSE ` + alias + `.class END) = 'hostile'`
+}
+
+// hostileTargets selects the hostile files that the reference r resolves to,
+// by the rule on [Store.Raise]. scanner is atomscan's id, as the query spells it.
+func hostileTargets(scanner string) string {
+	verdict := ` JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = ` + scanner + ` AND ` + raiseHostile
+	return `SELECT s.id, s.sha256, v.fires_at
+					FROM samples s` + verdict + `
+					WHERE r.kind <> 'url_fetch' AND s.name_id = r.name_id AND s.version = r.version AND s.label <> 'good'
+					UNION ALL
+					SELECT s.id, s.sha256, v.fires_at
+					FROM (SELECT id, sha256, label FROM samples
+					      WHERE r.kind = 'url_fetch' AND name_id = r.name_id AND version = r.version
+					      ORDER BY id DESC LIMIT 1) s` + verdict + `
+					WHERE s.label <> 'good'
+					UNION ALL
+					SELECT s.id, s.sha256, v.fires_at
+					FROM samples s` + verdict + `
+					WHERE r.kind = 'url_fetch' AND s.sha256 = r.fetched AND s.label <> 'good'`
+}
 
 // raisingRefs returns the references of file id that resolve to something
 // hostile, and whether it holds more references than were examined.
@@ -138,22 +162,7 @@ func (st *Store) raisingRefs(ctx context.Context, id int64) (by []Raiser, trunca
 			      ORDER BY name_id, version, kind LIMIT $3) r
 			CROSS JOIN LATERAL (
 				SELECT x.sha256, x.fires_at FROM (
-					SELECT s.id, s.sha256, v.fires_at
-					FROM samples s
-					JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2 AND `+raiseHostile+`
-					WHERE r.kind <> 'url_fetch' AND s.name_id = r.name_id AND s.version = r.version AND s.label <> 'good'
-					UNION ALL
-					SELECT s.id, s.sha256, v.fires_at
-					FROM (SELECT id, sha256, label FROM samples
-					      WHERE r.kind = 'url_fetch' AND name_id = r.name_id AND version = r.version
-					      ORDER BY id DESC LIMIT 1) s
-					JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2 AND `+raiseHostile+`
-					WHERE s.label <> 'good'
-					UNION ALL
-					SELECT s.id, s.sha256, v.fires_at
-					FROM samples s
-					JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2 AND `+raiseHostile+`
-					WHERE r.kind = 'url_fetch' AND s.sha256 = r.fetched AND s.label <> 'good'
+					`+hostileTargets("$2")+`
 				) x WHERE x.id <> $1 LIMIT 1) h
 			ORDER BY r.name_id, r.version, r.kind
 			LIMIT $4) hit

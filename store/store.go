@@ -156,6 +156,8 @@ type Store struct {
 	pending chan int64
 	// noted holds each ruleset this process has recorded (noteRuleset).
 	noted sync.Map
+	// popularDeps is what the popular queue last resolved.
+	popularDeps popularDependencyCache
 }
 
 // New returns a Store that uses pool. The caller owns the pool.
