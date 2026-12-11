@@ -59,6 +59,11 @@ type LookupRecord struct {
 	// newer.
 	TraitsAt   *string `json:"traits_at"`
 	AnalyzedAt *string `json:"analyzed_at"`
+	// IngestedAt is when hopper first received the bytes, RFC 3339: how long
+	// the corpus has known them. A client sizes how long it keeps an answer
+	// by it — a sample first seen minutes ago may yet be found out — and a
+	// record not about bytes hopper holds leaves it out.
+	IngestedAt *string `json:"ingested_at,omitempty"`
 	Reason     *string `json:"reason"`
 	// Reviewed is the review that settled these bytes, absent when none did.
 	Reviewed *LookupReview   `json:"reviewed,omitempty"`
@@ -192,6 +197,10 @@ func RecordOfStore(r *store.Record) *LookupRecord {
 	if !r.RulesetAt.IsZero() {
 		at := r.RulesetAt.UTC().Format(time.RFC3339)
 		out.TraitsAt = &at
+	}
+	if !r.IngestedAt.IsZero() {
+		at := r.IngestedAt.UTC().Format(time.RFC3339)
+		out.IngestedAt = &at
 	}
 	return out
 }

@@ -18,14 +18,14 @@ func postJSON(t *testing.T, h http.HandlerFunc, path, body string) *httptest.Res
 	return rec
 }
 
-// TestTriageWritesRefusedOnReplica proves both new endpoints are behind the
+// TestTriageWritesRefusedOnReplica proves the triage writes are behind the
 // read-only front door. A logical subscriber is a writable Postgres primary, so
 // a write reaching one diverges it from the publisher until replication wedges.
 func TestTriageWritesRefusedOnReplica(t *testing.T) {
 	mux := http.NewServeMux()
 	(&apiServer{readOnly: true}).registerAPI(mux)
 
-	for _, path := range []string{"/v1/triage/reports", "/api/cleave-result"} {
+	for _, path := range []string{"/v1/triage/reports", "/v1/triage/appeals", "/api/cleave-result"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
 		if rec.Code != http.StatusForbidden {
@@ -36,7 +36,7 @@ func TestTriageWritesRefusedOnReplica(t *testing.T) {
 	// And they ARE served on a primary, or the refusal above proves nothing.
 	primary := http.NewServeMux()
 	(&apiServer{}).registerAPI(primary)
-	for _, path := range []string{"/v1/triage/reports", "/api/cleave-result"} {
+	for _, path := range []string{"/v1/triage/reports", "/v1/triage/appeals", "/api/cleave-result"} {
 		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
 		if _, pattern := primary.Handler(r); pattern == "" {
 			t.Errorf("POST %s is not routed on a primary", path)

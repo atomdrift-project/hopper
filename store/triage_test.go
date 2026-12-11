@@ -955,9 +955,9 @@ func TestTriageCandidatesAndDepth(t *testing.T) {
 		t.Error("an unknown queue was accepted")
 	}
 	// The legacy registry's 24 queues, less bad-shared and stranded (PLAN.md),
-	// plus confusshion.
-	if n := len(TriageQueueNames()); n != 24 {
-		t.Errorf("%d queues, want 24", n)
+	// plus confusshion, leverage and appeal.
+	if n := len(TriageQueueNames()); n != 25 {
+		t.Errorf("%d queues, want 25", n)
 	}
 }
 

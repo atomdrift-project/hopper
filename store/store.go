@@ -64,6 +64,9 @@ type Finding = scanresult.Finding
 type Record struct {
 	// ScannedAt is when the verdict was last confirmed; zero if never scanned.
 	ScannedAt time.Time
+	// IngestedAt is when hopper first received the bytes (samples.created_at):
+	// how long the corpus has known them, whatever has happened to them since.
+	IngestedAt time.Time
 	// FiresAt is the tightest false-positive budget at which the file grades
 	// hostile: lower is worse, -1 never fires, nil means no level was measured.
 	FiresAt       *int
@@ -194,7 +197,7 @@ const recordColumns = `s.id, s.sha256, coalesce(n.name, ''), coalesce(s.version,
 	coalesce(v.class::text, ''), coalesce(sc.ruleset, v.ruleset, ''),
 	CASE WHEN v.sample_id IS NOT NULL THEN coalesce(sc.scanned_at, v.formed_at) END,
 	coalesce(sc.engine, ''), v.fires_at, v.summary, rs.committed_at, coalesce(rs.feed, ''),
-	s.label::text, coalesce(s.label_source, '')`
+	s.label::text, coalesce(s.label_source, ''), s.created_at`
 
 // rulesetJoin names when the record's ruleset was committed.
 const rulesetJoin = `LEFT JOIN rulesets rs ON rs.ruleset = coalesce(sc.ruleset, v.ruleset)`
@@ -245,16 +248,18 @@ func (st *Store) record(ctx context.Context, query string, args ...any) (*Record
 		committed *time.Time
 		engine    string
 		raw       []byte
+		ingested  time.Time
 	)
 	err := st.pool.QueryRow(ctx, query, args...).Scan(
 		&r.ID, &r.SHA256, &r.Name, &r.Version, &r.Class, &r.Ruleset, &scanned, &engine, &r.FiresAt, &raw,
-		&committed, &r.Feed, &r.Label, &r.LabelSource)
+		&committed, &r.Feed, &r.Label, &r.LabelSource, &ingested)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: lookup: %w", err)
 	}
+	r.IngestedAt = ingested.UTC()
 	if scanned == nil {
 		return &r, nil // the bytes are known; nothing has scanned them
 	}

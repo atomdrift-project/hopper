@@ -895,3 +895,25 @@ func TestWriteModelFiringMarker(t *testing.T) {
 		}
 	}
 }
+
+// A record says when hopper first received its bytes, before anything has
+// scanned them: clients size how long they keep an answer by it.
+func TestARecordSaysWhenItsBytesArrived(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	before := time.Now().Add(-time.Minute)
+	release(ctx, t, st, "arrived bytes", "pkg:npm/arrived", "1.0.0", "")
+	rec, err := st.BySHA256(ctx, digestOf("arrived bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Analyzed {
+		t.Fatalf("%+v: nothing has scanned it", rec)
+	}
+	if rec.IngestedAt.Before(before) || rec.IngestedAt.After(time.Now().Add(time.Minute)) {
+		t.Errorf("ingested at %v; want about now", rec.IngestedAt)
+	}
+	if rec.IngestedAt.Location() != time.UTC {
+		t.Errorf("ingested at %v; want UTC", rec.IngestedAt)
+	}
+}

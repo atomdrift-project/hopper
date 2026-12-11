@@ -275,3 +275,31 @@ and `miss`, alongside the usual total and cap indicator. Queue responses carry
 `Gauntlet` evidence on each sample. A completion uses `POST /api/report` with
 `type: "gauntlet"` and that sample's `evidence_key`. Keys are structured columns,
 not parsed from report prose, and cannot accidentally acknowledge newer work.
+
+## False-positive appeals
+
+A customer appeals a verdict through beamline (`POST /v1/appeal`), which a
+postdoc scan worker forwards with its hopper token to
+`POST /v1/triage/appeals`, body `{"sha256", "oid"}` (`oid` is 1-64 characters
+of `[A-Za-z0-9._:-]`). The answer is `{"status"}`, decided in one statement:
+
+| status | meaning | writes |
+| --- | --- | --- |
+| `unanalyzed` | hopper holds no such file | nothing |
+| `cleared` | the file is labelled `good` | nothing |
+| `upheld` | this organisation's appeal was reviewed (an `appeal` report is newer than it) and the label stands | nothing |
+| `queued` | the appeal is open | an `appeals` row, once per organisation and file |
+
+Each organisation gets one review per file: a repeat appeal never reopens it.
+Like the other triage writes, a read-only replica relays or refuses it.
+
+The `appeal` triage queue serves files with an open appeal (one made after the
+file's newest `appeal` report) that are not labelled `good`. It has no time
+window. Files carrying the crit 4+ trait found on the most of them come first,
+so a batch shares one over-firing rule, then the files the most organisations
+wait on, then the oldest appeal. cyclotron drains it with
+`POST /v1/triage/reports`, `type: "appeal"`. The open appeal is the drain, so
+the other queues' report cooldown does not apply: an organisation appealing
+after another's review is served at once. A `missing` report parks a file for
+72 hours. `Store.Upgrade` creates the `appeals` table on an older primary, and
+replicas pick it up like any new table.

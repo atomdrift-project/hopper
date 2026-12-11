@@ -792,8 +792,8 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 	handle("GET /v1/files/{sha256}/provenance", s.freshOr(s.handleProvenance))
 	handle("GET /v1/storage/incoming", s.handleIncomingLocations)
 	// Triage selection. GET /v1/triage/{queue} does not collide with the POST
-	// routes below, and the literal rulings and reports outrank the {queue}
-	// wildcard, so no queue may take either name.
+	// routes below, and the literal rulings, reports and appeals outrank the
+	// {queue} wildcard, so no queue may take any of those names.
 	//
 	// Not wrapped in freshOr, unlike the point lookups: a selection walks a
 	// ranked population and a depth is a capped count, the heavy reads a
@@ -849,7 +849,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 			"POST /v1/intake/upload", "POST /v1/intake/held", "POST /v1/intake/popular", "POST /v1/intake/leverage",
 			"POST /v1/sightings", "POST /v1/sightings/attempted", "POST /v1/sightings/retract",
 			"POST /v1/acquisitions/claim", "POST /v1/acquisitions/finish", "POST /v1/acquisitions/release",
-			"POST /v1/triage/rulings", "POST /v1/triage/reports", "POST /v1/gauntlet/runs",
+			"POST /v1/triage/rulings", "POST /v1/triage/reports", "POST /v1/triage/appeals", "POST /v1/gauntlet/runs",
 			"POST /v1/work/rescan/{sha256}", "POST /api/cleave-result",
 			"PUT /v1/files/{sha256}/llm-input", "GET /v1/files/{sha256}/llm-input",
 		}
@@ -881,6 +881,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 	handle("POST /v1/acquisitions/release", s.handleAcquisitionRelease)
 	handle("POST /v1/triage/rulings", s.handleTriage)
 	handle("POST /v1/triage/reports", s.handleReport)
+	handle("POST /v1/triage/appeals", s.handleAppeal)
 	handle("POST /v1/gauntlet/runs", s.handleGauntletRun)
 	// Stays until cyclotron's re-scan becomes a version 8 result through
 	// /v1/work/result (MIGRATION_PLAN.md).

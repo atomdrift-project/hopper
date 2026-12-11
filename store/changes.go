@@ -42,10 +42,10 @@ type moved struct {
 func servedClassSQL(alias string) string {
 	// A summary is hopper's own writing, but a cast that fails would undo the
 	// whole write, so a value that is not a number is read as absent.
-	num := func(key string) string {
+	field := func(key string) string {
 		return "CASE jsonb_typeof(" + alias + ".summary->'" + key + "') WHEN 'number' THEN (" + alias + ".summary->>'" + key + "')::numeric END"
 	}
-	cutoff := "coalesce(" + num("cutoff") + ", " + num("default_fpr") + ", 25)"
+	cutoff := "coalesce(" + field("cutoff") + ", " + field("default_fpr") + ", 25)"
 	level := alias + ".fires_at"
 	return "(CASE WHEN " + level + " IS NULL THEN coalesce(" + alias + ".class::text, 'none')" +
 		" WHEN " + level + " < 0 THEN 'benign'" +

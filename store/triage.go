@@ -198,9 +198,9 @@ func (sel triageSel) ids(ctx context.Context, st *Store, query string, extra ...
 	return st.sampleIDs(ctx, query, args...)
 }
 
-// typesParam and popularParam stand in triageShared for the filter a
+// typesParam and popularParam stand in triageFilter for the filter a
 // selection is narrowed by. Each queue numbers its own parameters, and
-// triageShared is spliced into them before any query knows how many it has,
+// triageFilter is spliced into them before any query knows how many it has,
 // so bindFilter numbers these last, when the query runs.
 const (
 	typesParam   = "@types"
@@ -209,7 +209,7 @@ const (
 
 // bindFilter binds the filter's types and popular flag as the parameters
 // after args, wherever query names typesParam and popularParam. Every query
-// that names one names both, as both come in with triageShared.
+// that names one names both, as both come in with triageFilter.
 func bindFilter(query string, args []any, filter TriageFilter) (bound string, params []any) {
 	types := filter.Types
 	if types == nil {
@@ -238,13 +238,14 @@ const popularPackage = `EXISTS (SELECT 1 FROM names n JOIN popular_packages p ON
 // (atomscan's verdict). $1 is the queue's name, $2 the excluded digests, $3
 // the page size; typesParam and popularParam the filter (see bindFilter).
 const (
-	// triageShared: the labels triage works, the caller's exclusions and
-	// filter, and the cooldown a report imposes: a file is parked while its
-	// report is newer than its last scan or younger than 72 hours.
-	triageShared = `s.label IN ('bad', 'good', 'unknown', 'sighted')
-		AND s.sha256 <> ALL ($2::bytea[])
+	// triageFilter: the caller's exclusions and filter.
+	triageFilter = `s.sha256 <> ALL ($2::bytea[])
 		AND (cardinality(` + typesParam + `::text[]) = 0 OR coalesce(s.file_type, '') = ANY (` + typesParam + `::text[]))
-		AND (NOT ` + popularParam + `::bool OR ` + popularPackage + `)
+		AND (NOT ` + popularParam + `::bool OR ` + popularPackage + `)`
+	// triageShared: the labels triage works, triageFilter, and the cooldown a
+	// report imposes: a file is parked while its report is newer than its last
+	// scan or younger than 72 hours.
+	triageShared = `s.label IN ('bad', 'good', 'unknown', 'sighted') AND ` + triageFilter + `
 		AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id AND r.report_type = $1
 		                AND (r.created_at > sc.scanned_at OR r.created_at > now() - interval '72 hours'))`
 	// triageServable: judged, and on disk to be fetched.
@@ -436,6 +437,9 @@ var triageQueues = map[string]triageQueue{
 	// leverage: collimator's ranking of the good files that most decide the
 	// model's default false-positive budget (store/leverage.go).
 	"leverage": leverage,
+	// appeal: files a customer says atomscan wrongly flagged, with the
+	// appeal still open (store/appeal.go).
+	"appeal": appeal,
 }
 
 // confusshion: files confuSSHion delivered that nobody has reviewed, newest
