@@ -813,9 +813,16 @@ func classSQL(filter *FeedQuery, bind func(any) string, effective string) (class
 	if len(filter.Classes) == 0 {
 		return "v.class IS NOT NULL", ""
 	}
-	// The enum, not its text, so the expression index can serve this.
-	classes := bind(filter.Classes) + "::class[]"
-	class = effective + " = ANY (" + classes + ")"
+	// The enum, not its text, so the expression index can serve this. One
+	// class is an equality, which walks verdicts_default_flagged backward in
+	// key order and stops at the page, where ANY reads every match in the
+	// window and sorts them: on a fallout week's page (galadriel,
+	// 2026-12-10), 9k verdicts and 0.5 s against 80k and 0.75-2.7 s.
+	if len(filter.Classes) == 1 {
+		class = effective + " = " + bind(filter.Classes[0]) + "::class"
+	} else {
+		class = effective + " = ANY (" + bind(filter.Classes) + "::class[])"
+	}
 	if filter.FPR == nil && !slices.Contains(filter.Classes, "benign") {
 		// Spell out the partial predicate: the generic planner cannot infer
 		// it from a parameterized class array.
@@ -837,7 +844,7 @@ func classSQL(filter *FeedQuery, bind func(any) string, effective string) (class
 		return class, "" // no review can move a file onto a class from elsewhere
 	}
 	return class, "s.label IN (" + strings.Join(in, ", ") + ") AND " + reviewedBy("s") +
-		" AND " + effective + " <> ALL (" + classes + ")"
+		" AND " + effective + " <> ALL (" + bind(filter.Classes) + "::class[])"
 }
 
 func deref(p *string) string {
