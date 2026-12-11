@@ -83,7 +83,7 @@ func TestDefaultFPRReviewIgnoresActiveFlaggedBit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := st.Triage(ctx, "review-72h", 10, nil, nil)
+	got, err := st.Triage(ctx, "review-72h", 10, nil, TriageFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}

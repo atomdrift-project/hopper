@@ -83,3 +83,36 @@ func TestCmdTriageTypes(t *testing.T) {
 		t.Errorf("%d selects after a malformed -types, want none", len(asked))
 	}
 }
+
+// -popular reaches every queue's select; without it, none asks.
+func TestCmdTriagePopular(t *testing.T) {
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Query().Get("popular"))
+		_, _ = fmt.Fprint(w, `{"samples":[]}`) //nolint:errcheck // test server
+	}))
+	defer srv.Close()
+	out := filepath.Join(t.TempDir(), "out")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-popular"}, "true"},
+		{nil, ""},
+	} {
+		asked = nil
+		withArgs(append([]string{"hopper", "triage", "-url", srv.URL, "-out", out}, tc.args...), func() {
+			if err := cmdTriage(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if len(asked) != len(triageFetchQueues) {
+			t.Fatalf("%v: %d selects, want %d", tc.args, len(asked), len(triageFetchQueues))
+		}
+		for _, got := range asked {
+			if got != tc.want {
+				t.Errorf("%v: popular %q, want %q", tc.args, got, tc.want)
+			}
+		}
+	}
+}

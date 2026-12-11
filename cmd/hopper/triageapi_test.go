@@ -138,3 +138,26 @@ func TestTriageTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestTriagePopular(t *testing.T) {
+	for _, tc := range []struct {
+		raw      string
+		want, ok bool
+	}{
+		{"", false, true},
+		{"true", true, true},
+		{"1", true, true},
+		{"false", false, true},
+		{"yes", false, false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/v1/triage/bad?popular="+url.QueryEscape(tc.raw), http.NoBody)
+		rec := httptest.NewRecorder()
+		got, ok := triagePopular(rec, r)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%q: %v, %v; want %v, %v", tc.raw, got, ok, tc.want, tc.ok)
+		}
+		if !ok && rec.Code != http.StatusBadRequest {
+			t.Errorf("%q: status %d, want 400", tc.raw, rec.Code)
+		}
+	}
+}

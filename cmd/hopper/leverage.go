@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -29,17 +30,17 @@ type leverageRequest struct {
 
 type leverageRow struct {
 	SHA256  string  `json:"sha256"`
-	Rank    int     `json:"rank"`
-	Points  float64 `json:"points"`
 	Channel string  `json:"channel"`
 	Detail  string  `json:"detail"`
+	Points  float64 `json:"points"`
+	Rank    int     `json:"rank"`
 }
 
 // leverageRows validates a request into the rows the store keeps.
 func leverageRows(in leverageRequest) ([]store.LeverageRow, error) {
 	switch {
 	case in.Source == "" || len(in.Source) > 200:
-		return nil, fmt.Errorf("source must be 1-200 characters")
+		return nil, errors.New("source must be 1-200 characters")
 	case len(in.Rows) == 0 || len(in.Rows) > maxLeverageRows:
 		return nil, fmt.Errorf("rows must number 1-%d", maxLeverageRows)
 	}
@@ -60,8 +61,10 @@ func leverageRows(in leverageRequest) ([]store.LeverageRow, error) {
 			return nil, fmt.Errorf("row %d: detail must be at most 1000 characters", i)
 		}
 		ranks[row.Rank] = true
-		rows = append(rows, store.LeverageRow{SHA256: sha, Rank: row.Rank, Points: row.Points,
-			Channel: row.Channel, Detail: row.Detail})
+		rows = append(rows, store.LeverageRow{
+			SHA256: sha, Rank: row.Rank, Points: row.Points,
+			Channel: row.Channel, Detail: row.Detail,
+		})
 	}
 	return rows, nil
 }

@@ -32,11 +32,11 @@ const leverageRanksDDL = `CREATE TABLE leverage_ranks (
 
 // LeverageRow is one ranked file.
 type LeverageRow struct {
-	SHA256  []byte
-	Rank    int
-	Points  float64 // recall points at the default (collimator's 10:1 trade)
-	Channel string  // "fp": fires at the default; "cut": holds its file type's cut
+	Channel string // "fp": fires at the default; "cut": holds its file type's cut
 	Detail  string
+	SHA256  []byte
+	Points  float64 // recall points at the default (collimator's 10:1 trade)
+	Rank    int
 }
 
 // SetLeverage replaces the ranking with rows, recording source (the model and
@@ -49,7 +49,8 @@ func (st *Store) SetLeverage(ctx context.Context, source string, rows []Leverage
 	channels := make([]string, len(rows))
 	details := make([]string, len(rows))
 	for i, row := range rows {
-		shas[i], ranks[i], points[i], channels[i], details[i] = row.SHA256, int32(row.Rank), row.Points, row.Channel, row.Detail //nolint:gosec // ranks are validated small positive integers
+		ranks[i] = int32(row.Rank) //nolint:gosec // ranks are validated small positive integers
+		shas[i], points[i], channels[i], details[i] = row.SHA256, row.Points, row.Channel, row.Detail
 	}
 	err = pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM leverage_ranks`); err != nil {

@@ -36,14 +36,14 @@ func TestAddGauntletRun(t *testing.T) {
 	}
 
 	// The queue sees the miss and answers its key; the withdrawn good file is out.
-	got, err := st.Triage(ctx, "gauntlet", 10, nil, nil)
+	got, err := st.Triage(ctx, "gauntlet", 10, nil, TriageFilter{})
 	if err != nil || len(got) != 1 || got[0].Gauntlet == nil || got[0].Gauntlet.Key != "k-miss" {
 		t.Fatalf("triage: %+v, %v; want the miss with key k-miss", got, err)
 	}
 	if err := st.FileReport(ctx, TriageReport{SHA256: digestOf("miss"), Type: "gauntlet", EvidenceKey: "k-miss"}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := st.Triage(ctx, "gauntlet", 10, nil, nil); err != nil || len(got) != 0 {
+	if got, err := st.Triage(ctx, "gauntlet", 10, nil, TriageFilter{}); err != nil || len(got) != 0 {
 		t.Fatalf("after review: %+v, %v; want none", got, err)
 	}
 

@@ -78,10 +78,11 @@ func (s *apiServer) triageQueue(w http.ResponseWriter, r *http.Request) (string,
 }
 
 // handleTriageSelect returns the head of one queue, up to limit rows.
-// GET /v1/triage/{queue}?limit=N&exclude=SHA,...&file_type=T,...
+// GET /v1/triage/{queue}?limit=N&exclude=SHA,...&file_type=T,...&popular=true
 //
 // file_type holds the queue to files of those types, matched exactly against
-// the stored file_type, before the limit applies: the head returned is the
+// the stored file_type, and popular to releases of a package ranked in
+// popular_packages. Both apply before the limit: the head returned is the
 // head of the filtered queue, not the unfiltered head thinned out.
 //
 // The samples are hopper.Sample values marshalled as-is. That makes the wire
@@ -115,6 +116,11 @@ func (s *apiServer) handleTriageSelect(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	popular, ok := triagePopular(w, r)
+	if !ok {
+		return
+	}
+	filter := store.TriageFilter{Types: types, Popular: popular}
 	if !s.admitTriage(w, r) {
 		return
 	}
@@ -122,15 +128,15 @@ func (s *apiServer) handleTriageSelect(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), apiQueryTimeout)
 	defer cancel()
 
-	samples, err := s.triageSelectStore(ctx, queue, limit, excluded, types)
+	samples, err := s.triageSelectStore(ctx, queue, limit, excluded, filter)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "triage: select failed",
-			"queue", queue, "limit", limit, "types", types, "error", err, "remote", r.RemoteAddr)
+			"queue", queue, "limit", limit, "types", types, "popular", popular, "error", err, "remote", r.RemoteAddr)
 		v1Error(w, http.StatusInternalServerError, "server_error", "Server error.")
 		return
 	}
 	slog.InfoContext(r.Context(), "triage select",
-		"queue", queue, "limit", limit, "types", types, "returned", len(samples), "remote", r.RemoteAddr)
+		"queue", queue, "limit", limit, "types", types, "popular", popular, "returned", len(samples), "remote", r.RemoteAddr)
 
 	writeTriageJSON(w, map[string]any{
 		"queue":              queue,
@@ -208,6 +214,22 @@ func triageTypes(w http.ResponseWriter, r *http.Request) ([]string, bool) {
 	}
 	slices.Sort(types)
 	return slices.Compact(types), true
+}
+
+// triagePopular parses ?popular=, false when absent. A value that is not a
+// boolean is refused: read as false, it would widen the selection to every
+// package when the caller asked for the popular ones.
+func triagePopular(w http.ResponseWriter, r *http.Request) (popular, ok bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get("popular"))
+	if raw == "" {
+		return false, true
+	}
+	popular, err := strconv.ParseBool(raw)
+	if err != nil {
+		v1Error(w, http.StatusBadRequest, "invalid_popular", "popular must be true or false.")
+		return false, false
+	}
+	return popular, true
 }
 
 // validFileType reports whether t could be a stored file type: a short token

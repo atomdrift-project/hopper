@@ -115,7 +115,7 @@ func report(ctx context.Context, t *testing.T, st *Store, bytes, kind string, ag
 // queued returns the bytes of the files the queue hands out, in order.
 func queued(ctx context.Context, t *testing.T, st *Store, queue string, names ...string) []string {
 	t.Helper()
-	got, err := st.Triage(ctx, queue, 50, nil, nil)
+	got, err := st.Triage(ctx, queue, 50, nil, TriageFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -826,7 +826,7 @@ func TestTriageGauntlet(t *testing.T) {
 	if depth, _, err := st.TriageDepth(ctx, "gauntlet-72h"); err != nil || depth != 1 {
 		t.Errorf("gauntlet-72h depth %d, %v; want 1", depth, err)
 	}
-	got, err := st.Triage(ctx, "gauntlet", 1, nil, nil)
+	got, err := st.Triage(ctx, "gauntlet", 1, nil, TriageFilter{})
 	if err != nil || len(got) != 1 || got[0].Gauntlet == nil || got[0].Gauntlet.Key != "run2/"+hexOf(digestOf("bad, passed")) ||
 		got[0].Gauntlet.Expected != "bad" || string(got[0].Gauntlet.Metadata) == "" {
 		t.Errorf("first gauntlet candidate %+v, %v: want the newest run's evidence with it", got, err)
@@ -876,7 +876,7 @@ func TestTriageGauntletArms(t *testing.T) {
 	if want := []string{"only supporter", "only zero-day", "two arms"}; !slices.Equal(got, want) {
 		t.Errorf("gauntlet-72h %q, want %q", got, want)
 	}
-	picks, err := st.Triage(ctx, "gauntlet-72h", 10, nil, nil)
+	picks, err := st.Triage(ctx, "gauntlet-72h", 10, nil, TriageFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -908,7 +908,7 @@ func TestTriageCandidatesAndDepth(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE locations SET feed = 'bazaar'`); err != nil {
 		t.Fatal(err)
 	}
-	got, err := st.Triage(ctx, "bad", 10, nil, nil)
+	got, err := st.Triage(ctx, "bad", 10, nil, TriageFilter{})
 	if err != nil || len(got) != 1 {
 		t.Fatalf("%+v, %v", got, err)
 	}
@@ -917,22 +917,32 @@ func TestTriageCandidatesAndDepth(t *testing.T) {
 		c.FileType != "npm" || c.ScannedAt.IsZero() || len(c.Top) != 1 || c.Top[0].ID != "a::x" {
 		t.Errorf("candidate %+v", c)
 	}
-	if got, err := st.Triage(ctx, "bad", 10, [][]byte{digestOf("miss")}, nil); err != nil || len(got) != 0 {
+	if got, err := st.Triage(ctx, "bad", 10, [][]byte{digestOf("miss")}, TriageFilter{}); err != nil || len(got) != 0 {
 		t.Errorf("%+v, %v: want the excluded file left out", got, err)
 	}
 	if depth, capped, err := st.TriageDepth(ctx, "bad"); err != nil || depth != 1 || capped {
 		t.Errorf("depth %d (capped %v), %v; want 1", depth, capped, err)
 	}
-	if got, err := st.Triage(ctx, "bad", 10, nil, []string{"pe", "npm"}); err != nil || len(got) != 1 {
+	if got, err := st.Triage(ctx, "bad", 10, nil, TriageFilter{Types: []string{"pe", "npm"}}); err != nil || len(got) != 1 {
 		t.Errorf("%+v, %v: want the npm file among the types asked for", got, err)
 	}
-	if got, err := st.Triage(ctx, "bad", 10, nil, []string{"pe"}); err != nil || len(got) != 0 {
+	if got, err := st.Triage(ctx, "bad", 10, nil, TriageFilter{Types: []string{"pe"}}); err != nil || len(got) != 0 {
 		t.Errorf("%+v, %v: want a file of another type left out", got, err)
 	}
-	// Each queue numbers its own parameters; the types must bind in every one.
+	if got, err := st.Triage(ctx, "bad", 10, nil, TriageFilter{Popular: true}); err != nil || len(got) != 0 {
+		t.Errorf("%+v, %v: want a file of an unranked package left out", got, err)
+	}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO popular_packages (purl_base, ecosystem, rank, source)
+		VALUES ('pkg:npm/m', 'npm', 1, 'test')`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.Triage(ctx, "bad", 10, nil, TriageFilter{Types: []string{"npm"}, Popular: true}); err != nil || len(got) != 1 {
+		t.Errorf("%+v, %v: want the file of a popular package", got, err)
+	}
+	// Each queue numbers its own parameters; the filter must bind in every one.
 	for _, q := range TriageQueueNames() {
-		if _, err := st.Triage(ctx, q, 10, nil, []string{"npm"}); err != nil {
-			t.Errorf("%s with types: %v", q, err)
+		if _, err := st.Triage(ctx, q, 10, nil, TriageFilter{Types: []string{"npm"}, Popular: true}); err != nil {
+			t.Errorf("%s with filter: %v", q, err)
 		}
 	}
 	if _, err := st.sightedPinnedWait(ctx); err != nil {
@@ -941,7 +951,7 @@ func TestTriageCandidatesAndDepth(t *testing.T) {
 	if _, err := st.sightedPinnedStall(ctx); err != nil {
 		t.Errorf("sighted-pinned stall: %v", err)
 	}
-	if _, err := st.Triage(ctx, "no-such-queue", 1, nil, nil); err == nil {
+	if _, err := st.Triage(ctx, "no-such-queue", 1, nil, TriageFilter{}); err == nil {
 		t.Error("an unknown queue was accepted")
 	}
 	// The legacy registry's 24 queues, less bad-shared and stranded (PLAN.md),
@@ -1024,7 +1034,7 @@ func TestFileReport(t *testing.T) {
 	if err := st.FileReport(ctx, TriageReport{SHA256: digestOf("miss"), Type: "bad", Content: "judgement=wrote traits"}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := st.Triage(ctx, "bad", 10, nil, nil); err != nil || len(got) != 0 {
+	if got, err := st.Triage(ctx, "bad", 10, nil, TriageFilter{}); err != nil || len(got) != 0 {
 		t.Errorf("%+v, %v: a reported file is parked", got, err)
 	}
 	if err := st.FileReport(ctx, TriageReport{SHA256: digestOf("never seen"), Type: "bad"}); !errors.Is(err, ErrNotFound) {

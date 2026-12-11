@@ -7,8 +7,10 @@ import (
 
 func TestLeverageValidation(t *testing.T) {
 	good := func() leverageRequest {
-		return leverageRequest{Source: "3ce6dd9d:6000",
-			Rows: []leverageRow{{SHA256: strings.Repeat("ab", 32), Rank: 1, Points: 0.35, Channel: "fp"}}}
+		return leverageRequest{
+			Source: "3ce6dd9d:6000",
+			Rows:   []leverageRow{{SHA256: strings.Repeat("ab", 32), Rank: 1, Points: 0.35, Channel: "fp"}},
+		}
 	}
 	rows, err := leverageRows(good())
 	if err != nil || len(rows) != 1 || rows[0].Rank != 1 || len(rows[0].SHA256) != 32 {

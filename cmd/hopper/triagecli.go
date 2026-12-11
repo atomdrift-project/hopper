@@ -29,6 +29,7 @@ func cmdTriage(ctx context.Context) error {
 	baseURL := f.String("url", "http://127.0.0.1:8081", "hopper API base URL")
 	out := f.String("out", "/var/tmp/hopper-triage", "output root directory, cleared first")
 	types := f.String("types", "", "comma-separated file types to fetch, e.g. pe,elf (default: every type)")
+	popular := f.Bool("popular", false, "fetch only releases of popular packages")
 	parseFlags(f, os.Args[2:])
 	base := strings.TrimRight(*baseURL, "/")
 	fileTypes, err := parseTriageTypes(*types)
@@ -52,7 +53,7 @@ func cmdTriage(ctx context.Context) error {
 	// run's files in place.
 	selected := make([][]hopper.Sample, len(triageFetchQueues))
 	for i, queue := range triageFetchQueues {
-		if selected[i], err = selectTriage(ctx, client, base, queue, *count, fileTypes); err != nil {
+		if selected[i], err = selectTriage(ctx, client, base, queue, *count, fileTypes, *popular); err != nil {
 			return fmt.Errorf("%s: %w", queue, err)
 		}
 	}
@@ -114,13 +115,17 @@ func parseTriageTypes(raw string) ([]string, error) {
 	return types, nil
 }
 
-// selectTriage reads the head of one queue, held to types when there are any.
-func selectTriage(ctx context.Context, client *http.Client, base, queue string, limit int, types []string) ([]hopper.Sample, error) {
+// selectTriage reads the head of one queue, held to types when there are any
+// and to popular packages when popular is set.
+func selectTriage(ctx context.Context, client *http.Client, base, queue string, limit int, types []string, popular bool) ([]hopper.Sample, error) {
 	ctx, cancel := context.WithTimeout(ctx, triageAttemptTimeout)
 	defer cancel()
 	u := base + "/v1/triage/" + url.PathEscape(queue) + "?limit=" + strconv.Itoa(limit)
 	if len(types) > 0 {
 		u += "&file_type=" + url.QueryEscape(strings.Join(types, ","))
+	}
+	if popular {
+		u += "&popular=true"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
 	if err != nil {
