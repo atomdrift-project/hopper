@@ -211,7 +211,7 @@ func (s *apiServer) queueLadder(slots int, maxBytes int64, skipTypes []string, l
 			for i, j := range jobs {
 				out[i] = hopper.ClaimJob{
 					CreatedAt: j.QueuedAt, SHA256: j.SHA256, Path: j.Path, FileType: j.FileType,
-					SizeBytes: j.SizeBytes, HasProvenance: j.HasProvenance, HasLLMInput: j.HasLLMInput,
+					SizeBytes: j.SizeBytes, HasProvenance: j.HasProvenance, Fetched: j.Fetched, HasLLMInput: j.HasLLMInput,
 				}
 			}
 			return out, err

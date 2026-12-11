@@ -52,7 +52,9 @@ type apiServer struct {
 	triageSem       chan struct{}
 	extractCache    *extractCache
 	// results is the verdict store; nil until the server is wired.
-	results       *store.Store
+	results *store.Store
+	// fetchedURLs caps the new files an upload may add per fetched URL a day.
+	fetchedURLs   urlLimiter
 	traitsVersion atomic.Pointer[string]
 	tracker       *workerTracker
 	// relay, when non-nil on a readOnly instance, proxies client-facing
@@ -3111,6 +3113,11 @@ func (s *apiServer) storeProvenanceOnly(w http.ResponseWriter, r *http.Request, 
 // trust-bearing label is never taken from it — an upload arrives over a lightly
 // trusted boundary, so analysis, not the producer, decides a sample's label.
 func (s *apiServer) storeUpload(w http.ResponseWriter, r *http.Request, src io.Reader, claimedName string, prov *hopper.Sidecar) {
+	fetchedFrom, refused := s.refuseOverURLLimit(w, r, prov)
+	if refused {
+		return
+	}
+
 	// Stream to a temp file under the uploads root while hashing. Temp
 	// lives on the same filesystem as the final location so the post-hash
 	// rename is atomic and cross-device-safe.
@@ -3224,10 +3231,20 @@ func (s *apiServer) storeUpload(w http.ResponseWriter, r *http.Request, src io.R
 	// file by (forager's feeds), which says more.
 	uploader := uploaderOf(r)
 	sample.Feed = cmp.Or(sample.Feed, uploader)
+	// Nobody is waiting on a file a scan fetched: that scan posts its verdict
+	// itself. Such a file is a first scan like any other, not one a person
+	// waits on a page for.
+	priority := store.QueueUpload
+	fetchedByScan := prov != nil && prov.Fetch.FetchedByScan()
+	if fetchedByScan {
+		priority = store.QueueNew
+	}
 	storeCtx, cancelStore := context.WithTimeout(context.WithoutCancel(r.Context()), uploadStoreTimeout)
 	defer cancelStore()
+	var ingested store.Ingested
 	if err := retryDBAccessNoValue(storeCtx, "upload sample insert", sha, func(ctx context.Context) error {
-		_, err := ingest(ctx, s.results, []*hopper.Sample{sample}, store.QueueUpload)
+		var err error
+		ingested, err = ingest(ctx, s.results, []*hopper.Sample{sample}, priority)
 		return err
 	}); err != nil {
 		s.progress.recordInsertFailure(1, err)
@@ -3258,11 +3275,15 @@ func (s *apiServer) storeUpload(w http.ResponseWriter, r *http.Request, src io.R
 		}
 	}
 
+	if fetchedFrom != "" && ingested.New > 0 {
+		s.fetchedURLs.take(fetchedFrom, time.Now())
+	}
 	if c := uploadsCounter(); c != nil {
 		c.Add(r.Context(), 1, metric.WithAttributes(attribute.String("uploader", cmp.Or(uploader, "none"))))
 	}
 	slog.Info("upload accepted",
 		"sha256", sha, "size", written, "filename", filename, "uploader", uploader,
+		"new", ingested.New > 0, "fetched_by_scan", fetchedByScan, "url_key", fetchedFrom,
 		"origin", snippet([]byte(r.Header.Get(originHeader)), 64), "user_agent", snippet([]byte(r.UserAgent()), 256),
 		"has_provenance", prov != nil, "provenance_applied", provApplied,
 		"already_analyzed", alreadyAnalyzed, "remote", r.RemoteAddr)

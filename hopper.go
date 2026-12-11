@@ -541,6 +541,14 @@ type ClaimJob struct {
 	// by each tier query. Omitted from the wire when false.
 	HasProvenance bool `json:"has_provenance,omitempty"`
 
+	// Fetched reports that this sample is bytes a scan downloaded from a URL
+	// (see [Fetch.FetchedByScan]): the worker scans it without following its
+	// URLs, which the scan that fetched it already followed. Without this a
+	// page that names its own URL is fetched again on every scan of it, each
+	// fetch a new sample: the Dropbox error-page loop of 2026-12-11. Omitted
+	// from the wire when false.
+	Fetched bool `json:"fetched,omitempty"`
+
 	// HasLLMInput reports, on a job of tier "missing_llm", that hopper holds
 	// the input a worker's LLM pass needs for this sample, uploaded by the
 	// worker that scanned it without one: fetch it from

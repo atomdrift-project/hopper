@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -104,6 +105,17 @@ type Fetch struct {
 	OriginalURL  string    `json:"original_url,omitempty"`
 	ETag         string    `json:"etag,omitempty"`
 	LastModified string    `json:"last_modified,omitempty"`
+}
+
+// FetchedByScan reports whether f records bytes a scan downloaded from a URL:
+// the payload of a reference some other file named, uploaded by the scan that
+// followed it (collector "scan+<worker>"). That scan followed the payload's own
+// references as far as its depth allowed, so a later scan of the payload must
+// not follow them again: each scan would start a fresh chain, and a page that
+// names its own URL (an error page with a nonce) would be fetched forever.
+// store.fetchedByScan is the same test in SQL.
+func (f Fetch) FetchedByScan() bool {
+	return f.URL != "" && strings.HasPrefix(f.Collector, "scan+")
 }
 
 // MetadataRecord is one source's view of the package, stored as-is in Raw. The

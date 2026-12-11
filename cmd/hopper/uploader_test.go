@@ -141,6 +141,7 @@ func TestUploadRecordsUploader(t *testing.T) {
 		{"bytes a browser sent", map[string]string{"User-Agent": "Mozilla/5.0"}, "website"},
 		{"bytes poppy asked about", map[string]string{originHeader: "poppy", "User-Agent": "atomdrift-scan/3.1.0"}, "poppy"},
 		{"bytes postdoc serve filed", map[string]string{"User-Agent": "atomdrift-scan/3.1.0"}, "scan"},
+		{"bytes a postdoc worker fetched", map[string]string{"User-Agent": "postdoc/2.4.0"}, "postdoc"},
 		{"bytes a stranger sent", map[string]string{originHeader: "evil-tool", "User-Agent": "atomdrift-scan/3.1.0"}, otherUploader},
 	} {
 		r := httptest.NewRequest(http.MethodPost, "/v1/intake/upload?filename=x.bin", bytes.NewReader([]byte(tc.file)))

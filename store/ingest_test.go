@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"testing"
 	"time"
@@ -230,5 +231,34 @@ func TestIngestIdentity(t *testing.T) {
 	}
 	if got := sampleOf(ctx, t, st, sha); got != want {
 		t.Errorf("sample %+v, want %+v", got, want)
+	}
+}
+
+// A file a scan fetched is handed out marked so, which turns off following
+// its URLs again; one a collector fetched is not.
+func TestCandidatesMarkFetchedByScan(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	sidecar := func(collector, url string) []byte {
+		return fmt.Appendf(nil, `{"fetch":{"collector":%q,"url":%q}}`, collector, url)
+	}
+	fetched, foraged, local := digestOf("fetched"), digestOf("foraged"), digestOf("local")
+	ingest(ctx, t, st, QueueNew, []Arrival{
+		{SHA256: fetched, Size: 50, Path: "incoming/fetched", Provenance: sidecar("scan+grima", "https://example.com/b.dll")},
+		{SHA256: foraged, Size: 50, Path: "incoming/foraged", Provenance: sidecar("forager+0a45", "https://registry.npmjs.org/x/-/x-1.0.0.tgz")},
+		{SHA256: local, Size: 50, Path: "incoming/local", Provenance: []byte(`["not an object"]`)},
+	}...)
+
+	jobs, err := st.Candidates(ctx, QueueNew, 10, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, j := range jobs {
+		got[j.SHA256] = j.Fetched
+	}
+	want := map[string]bool{hexOf(fetched): true, hexOf(foraged): false, hexOf(local): false}
+	if !maps.Equal(got, want) {
+		t.Errorf("handed out (sha → fetched) %v, want %v", got, want)
 	}
 }

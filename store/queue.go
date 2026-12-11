@@ -110,11 +110,18 @@ type Job struct {
 	SizeBytes     int64
 	Priority      Priority
 	HasProvenance bool
+	// Fetched is set on bytes a scan downloaded from a URL (fetchedByScan).
+	Fetched bool
 	// HasLLMInput is set on a file to describe whose LLM input hopper holds
 	// (llminput.go): the worker runs the LLM pass alone. It is read only for
 	// QueueDescribe, and false at every other priority.
 	HasLLMInput bool
 }
+
+// fetchedByScan is hopper.Fetch.FetchedByScan of the sidecar stored for the
+// sample s: bytes a scan downloaded from a URL.
+const fetchedByScan = `(coalesce(s.provenance->'fetch'->>'url', '') <> ''
+	AND starts_with(coalesce(s.provenance->'fetch'->>'collector', ''), 'scan+'))`
 
 // Rescan queues a scan a person asked for of the file with digest sha256, and
 // reports whether it did. It does not when hopper has nowhere to read the
@@ -189,7 +196,7 @@ func (st *Store) queued(ctx context.Context, order string, p Priority, n int, ma
 	}
 	rows, err := st.pool.Query(ctx, `SELECT encode(s.sha256, 'hex'), l.path,
 			coalesce(s.size_bytes, 0), coalesce(s.file_type, ''), q.queued_at, s.provenance IS NOT NULL,
-			`+input+` AS has_input
+			`+fetchedByScan+`, `+input+` AS has_input
 		FROM queue q
 		JOIN samples s ON s.id = q.sample_id
 		CROSS JOIN LATERAL (SELECT path FROM locations
@@ -205,7 +212,7 @@ func (st *Store) queued(ctx context.Context, order string, p Priority, n int, ma
 	}
 	jobs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Job, error) {
 		j := Job{Priority: p}
-		err := row.Scan(&j.SHA256, &j.Path, &j.SizeBytes, &j.FileType, &j.QueuedAt, &j.HasProvenance, &j.HasLLMInput)
+		err := row.Scan(&j.SHA256, &j.Path, &j.SizeBytes, &j.FileType, &j.QueuedAt, &j.HasProvenance, &j.Fetched, &j.HasLLMInput)
 		return j, err
 	})
 	if err != nil {
