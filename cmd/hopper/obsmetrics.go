@@ -65,7 +65,7 @@ func (k enumerationKey) kind() string {
 // records into. Grouping them lets the registration read as a flat manifest and
 // keeps the callback's parameter list to one pointer.
 type instruments struct {
-	pending, rescan, cleavePending, stuck         metric.Int64Observable
+	pending, rescan, cleavePending, stuck, depth  metric.Int64Observable
 	unattemptedAge                                metric.Int64Observable
 	sightedInvestigationLag                       metric.Int64Observable
 	sightedStall                                  metric.Int64Observable
@@ -297,13 +297,14 @@ func recordVerdictResult(ctx context.Context, lane, outcome string) {
 
 // queueCompletedCounter counts the queued scans results complete, by class:
 // "first" for a file queued for its first scan, "rescan" for one queued to
-// be scanned again (store.Priority.IsRescan). Its rate is the fleet's
-// throughput in the units the queues drain in, unbroken by restarts, as the
-// analysis-rate gauge is not.
+// be scanned again (store.Priority.IsRescan), and by level, the queue
+// priority (store.Priority.String). Its rate is the fleet's throughput in the
+// units the queues drain in, unbroken by restarts, as the analysis-rate gauge
+// is not.
 var queueCompletedCounter = sync.OnceValue(func() metric.Int64Counter {
 	c, err := otel.Meter(meterName).Int64Counter(
 		"hopper.queue.completed",
-		metric.WithDescription("Queued scans results completed, by class: first scan or rescan."),
+		metric.WithDescription("Queued scans results completed, by class (first scan or rescan) and queue level."),
 		metric.WithUnit("{scan}"),
 	)
 	if err != nil {
@@ -312,25 +313,77 @@ var queueCompletedCounter = sync.OnceValue(func() metric.Int64Counter {
 	return c
 })
 
+// rescanReclassedCounter counts the queued rescans whose result changed the
+// severity a lookup of the file is served, by queue level and from what to
+// what: what a rescan is for. Over hopper.queue.completed of the same level
+// it is the share of rescans that changed an answer; a stale rescan from
+// hostile to benign is a false accusation withdrawn, a repair from benign to
+// hostile a package caught.
+var rescanReclassedCounter = sync.OnceValue(func() metric.Int64Counter {
+	c, err := otel.Meter(meterName).Int64Counter(
+		"hopper.rescan.reclassed",
+		metric.WithDescription("Queued rescans whose result changed the class a lookup is served, by queue level, from and to."),
+		metric.WithUnit("{scan}"),
+	)
+	if err != nil {
+		return nil
+	}
+	return c
+})
+
+// completedKey is one combination of attributes the completion counters add to.
+type completedKey struct {
+	from, to string
+	level    store.Priority
+}
+
 // recordCompletedScans counts the queued scans one result completed, in the
-// counter and in the dashboard's tally.
+// counters and in the dashboard's tally.
 func recordCompletedScans(ctx context.Context, completed []store.QueuedScan) {
 	if len(completed) == 0 {
 		return
 	}
 	completedScans.add(time.Now(), completed)
-	c := queueCompletedCounter()
-	if c == nil {
-		return
-	}
-	var n [len(scanClasses)]int64
+	byLevel := make(map[store.Priority]int64, 2)
+	moved := make(map[completedKey]int64)
 	for _, q := range completed {
-		n[classOf(q.Priority)]++
-	}
-	for class, k := range n {
-		if k > 0 {
-			c.Add(ctx, k, metric.WithAttributes(attribute.String("class", scanClasses[class])))
+		byLevel[q.Priority]++
+		if q.Priority.IsRescan() && q.From != "" {
+			moved[completedKey{level: q.Priority, from: q.From, to: q.To}]++
 		}
+	}
+	if c := queueCompletedCounter(); c != nil {
+		for p, n := range byLevel {
+			c.Add(ctx, n, metric.WithAttributes(
+				attribute.String("class", scanClasses[classOf(p)]), attribute.String("level", p.String())))
+		}
+	}
+	if c := rescanReclassedCounter(); c != nil {
+		for k, n := range moved {
+			c.Add(ctx, n, metric.WithAttributes(attribute.String("level", k.level.String()),
+				attribute.String("from", k.from), attribute.String("to", k.to)))
+		}
+	}
+}
+
+// rescanSweptCounter counts the files the rescan-by-age sweep queued, by walk
+// (flagged or age) and rank (store.FlaggedRank, store.StaleRank): which rank
+// the sweep has reached, and how fast it finds work there.
+var rescanSweptCounter = sync.OnceValue(func() metric.Int64Counter {
+	c, err := otel.Meter(meterName).Int64Counter(
+		"hopper.rescan.swept",
+		metric.WithDescription("Files the rescan-by-age sweep queued, by walk and rank."),
+		metric.WithUnit("{file}"),
+	)
+	if err != nil {
+		return nil
+	}
+	return c
+})
+
+func recordSwept(ctx context.Context, walk, rank string, n int64) {
+	if c := rescanSweptCounter(); c != nil && n > 0 {
+		c.Add(ctx, n, metric.WithAttributes(attribute.String("walk", walk), attribute.String("rank", rank)))
 	}
 }
 
@@ -490,6 +543,7 @@ func (wd *webDashboard) registerMetrics(meter metric.Meter) error {
 		// Queue depth and pipeline backlog.
 		pending:       gauge("hopper.queue.pending", "Samples awaiting first analysis.", "{sample}"),
 		rescan:        gauge("hopper.queue.rescan", "Samples queued for re-analysis across the forced, repair and age tiers.", "{sample}"),
+		depth:         gauge("hopper.queue.depth", "Queued scans by queue level, stuck rows excluded.", "{sample}"),
 		cleavePending: gauge("hopper.queue.cleave_pending", "Samples awaiting the cleave stage.", "{sample}"),
 		// Store only. A row handed out 8 times without a result leaves the
 		// queue's hand-out index and is never offered again, but stays in the
@@ -822,6 +876,7 @@ func (wd *webDashboard) observeStore(ctx context.Context, observer metric.Observ
 		} else {
 			pending += n
 		}
+		observer.ObserveInt64(in.depth, n, metric.WithAttributes(attribute.String("level", p.String())))
 	}
 	observer.ObserveInt64(in.popularPackages, h.Popular)
 	observer.ObserveInt64(in.pending, pending)

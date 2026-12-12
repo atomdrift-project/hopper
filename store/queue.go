@@ -556,16 +556,16 @@ func (w *writer) queue(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("queue: %w", err)
 		}
-		moved := make(map[int64]moved, len(w.reclassed))
+		changed := make(map[int64]moved, len(w.reclassed))
 		for _, m := range w.reclassed {
-			moved[m.id] = m
+			changed[m.id] = m
 		}
 		var (
 			id int64
 			q  QueuedScan
 		)
 		if _, err := pgx.ForEachRow(rows, []any{&id, &q.QueuedAt, &q.Priority}, func() error {
-			m := moved[id]
+			m := changed[id]
 			q.From, q.To = m.from, m.to
 			w.stats.Completed = append(w.stats.Completed, q)
 			return nil

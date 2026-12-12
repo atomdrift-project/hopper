@@ -108,7 +108,8 @@ func sweepRescans(ctx context.Context, st *store.Store, rescanAge time.Duration)
 		now := time.Now()
 		if _, err := refillStale(ctx, st, &sw, now, now.Add(-rescanAge)); err != nil && ctx.Err() == nil {
 			slog.WarnContext(ctx, "rescan-by-age sweep failed; trying again next tick",
-				"flagged_rank", sw.flagged.Rank, "flagged_after", sw.flagged.ID, "age_rank", sw.age.Rank, "age_after", sw.age.At, "error", err)
+				"flagged_rank", store.FlaggedRank(sw.flagged.Rank), "flagged_after", sw.flagged.ID,
+				"age_rank", store.StaleRank(sw.age.Rank), "age_after", sw.age.At, "error", err)
 		}
 		described = sweepDescribe(ctx, st, described)
 		select {
@@ -138,17 +139,19 @@ func refillStale(ctx context.Context, st *store.Store, sw *staleSweep, now, befo
 	defer func() {
 		if flagged > 0 || aged > 0 {
 			slog.Log(ctx, levelNotice, "rescan-by-age sweep", "depth", depth, "flagged_queued", flagged, "age_queued", aged,
-				"flagged_rank", sw.flagged.Rank, "flagged_after", sw.flagged.ID, "flagged_rest_until", sw.restUntil,
-				"age_rank", sw.age.Rank, "age_after", sw.age.At, "cutoff", before)
+				"flagged_rank", store.FlaggedRank(sw.flagged.Rank), "flagged_after", sw.flagged.ID, "flagged_rest_until", sw.restUntil,
+				"age_rank", store.StaleRank(sw.age.Rank), "age_after", sw.age.At, "cutoff", before)
 		}
 	}()
 	statements := 0
 	if !now.Before(sw.restUntil) {
 		for ; statements < sweepPages && depth+flagged < staleTarget; statements++ {
 			var n int64
+			rank := store.FlaggedRank(sw.flagged.Rank)
 			if sw.flagged, n, err = st.SweepFlagged(ctx, sw.flagged, before, sweepPage); err != nil {
 				return flagged, err
 			}
+			recordSwept(ctx, "flagged", rank, n)
 			flagged += n
 			if sw.flagged == (store.SweepCursor{}) {
 				sw.restUntil = now.Add(flaggedRest)
@@ -162,9 +165,11 @@ func refillStale(ctx context.Context, st *store.Store, sw *staleSweep, now, befo
 	}
 	for ; statements < sweepPages && depth+flagged+aged < staleTarget; statements++ {
 		var n int64
+		rank := store.StaleRank(sw.age.Rank)
 		if sw.age, n, err = st.SweepStale(ctx, sw.age, before, sweepPage); err != nil {
 			return flagged + aged, err
 		}
+		recordSwept(ctx, "age", rank, n)
 		aged += n
 		if sw.age == (store.SweepCursor{}) {
 			break

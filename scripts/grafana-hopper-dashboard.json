@@ -998,6 +998,158 @@
         { "refId": "B", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "go_gc_duration_seconds{job=\"$job\", quantile=\"1\"}", "legendFormat": "{{instance}} max" },
         { "refId": "C", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "rate(go_gc_duration_seconds_count{job=\"$job\"}[5m])", "legendFormat": "GCs/s" }
       ]
+    },
+    {
+      "type": "row",
+      "id": 67,
+      "title": "Rescans & repairs",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 116 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "id": 68,
+      "title": "Hostile → benign (24h)",
+      "description": "Rescans by age that withdrew a hostile answer in the last day: the flagged walk undoing false accusations (the May 2026 rules), unlabeled files first.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 117 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "color": { "mode": "fixed", "fixedColor": "green" } }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "area", "justifyMode": "auto", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "targets": [ { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum(increase(hopper_rescan_reclassed_total{job=\"$job\", level=\"stale\", from=\"hostile\", to=\"benign\"}[24h]))" } ]
+    },
+    {
+      "type": "stat",
+      "id": 69,
+      "title": "Repairs caught (24h)",
+      "description": "Repairs whose archive now answers hostile or suspicious where it answered benign: a package a lookup was calling clean.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 117 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "color": { "mode": "fixed", "fixedColor": "orange" } }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "area", "justifyMode": "auto", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "targets": [ { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum(increase(hopper_rescan_reclassed_total{job=\"$job\", level=\"repair\", from=\"benign\", to=~\"hostile|suspicious\"}[24h]))" } ]
+    },
+    {
+      "type": "stat",
+      "id": 70,
+      "title": "Repair backlog",
+      "description": "Archives queued for repair. With its tenth of each batch it should fall, or hold where arrivals match it.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 117 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "color": { "mode": "fixed", "fixedColor": "blue" } }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "area", "justifyMode": "auto", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "targets": [ { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "hopper_queue_depth{job=\"$job\", level=\"repair\"}" } ]
+    },
+    {
+      "type": "stat",
+      "id": 71,
+      "title": "Rescans completed (24h)",
+      "description": "Queued rescans by age completed in the last day.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 117 },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0, "color": { "mode": "fixed", "fixedColor": "purple" } }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "area", "justifyMode": "auto", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "targets": [ { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum(increase(hopper_queue_completed_total{job=\"$job\", level=\"stale\"}[24h]))" } ]
+    },
+    {
+      "type": "timeseries",
+      "id": 72,
+      "title": "Hand-outs by tier (share)",
+      "description": "Share of hand-outs by claim tier. repair and rescan_age each take a tenth of what is left when the ladder reaches them; repair_idle and rescan_idle only when nothing else is owed.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 121 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "fillOpacity": 20, "showPoints": "never", "stacking": { "mode": "normal", "group": "A" } },
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "mean"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum by (tier) (rate(hopper_claim_sample_age_seconds_count{job=\"$job\"}[15m])) / ignoring(tier) group_left sum(rate(hopper_claim_sample_age_seconds_count{job=\"$job\"}[15m]))", "legendFormat": "{{tier}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 73,
+      "title": "Rescans that changed the answer (per hour)",
+      "description": "Completed rescans whose served class changed, by level and from → to. Read against Rescan outcomes: the rest agreed with what was stored.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 121 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "bars", "lineInterpolation": "smooth", "fillOpacity": 20, "showPoints": "never", "stacking": { "mode": "normal", "group": "A" } },
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "sum"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum by (level, from, to) (increase(hopper_rescan_reclassed_total{job=\"$job\"}[1h]))", "legendFormat": "{{level}} {{from}} → {{to}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 74,
+      "title": "Rescan outcomes: share that changed the answer",
+      "description": "Of the rescans each level completed, the share whose served class changed. A repair rate near zero means repairs spend their share on archives that were right.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 129 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "fillOpacity": 20, "showPoints": "never", "stacking": { "mode": "none", "group": "A" } },
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum by (level) (rate(hopper_rescan_reclassed_total{job=\"$job\"}[1h])) / sum by (level) (rate(hopper_queue_completed_total{job=\"$job\", class=\"rescan\"}[1h]))", "legendFormat": "{{level}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 75,
+      "title": "Sweep: files queued by rank",
+      "description": "Files the rescan-by-age sweep queued, by walk and rank. The flagged walk goes unlabeled hostile → suspicious, then labeled; the age walk (purl, then other) only runs while a complete flagged pass rests.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 129 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "bars", "lineInterpolation": "smooth", "fillOpacity": 20, "showPoints": "never", "stacking": { "mode": "normal", "group": "A" } },
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "sum"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum by (walk, rank) (increase(hopper_rescan_swept_total{job=\"$job\"}[1h]))", "legendFormat": "{{walk}} {{rank}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 76,
+      "title": "Queue depth by level",
+      "description": "Queued scans by queue level. stale is refilled to 10,000 whenever it falls below half.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 129 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "fillOpacity": 20, "showPoints": "never", "stacking": { "mode": "none", "group": "A" } },
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "hopper_queue_depth{job=\"$job\", level=~\"repair|stale|describe|requested\"}", "legendFormat": "{{level}}" }
+      ]
     }
   ]
 }

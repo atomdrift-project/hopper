@@ -153,6 +153,9 @@ func TestCompletedScans(t *testing.T) {
 		if c.Priority != QueueNew || c.Priority.IsRescan() || time.Since(c.QueuedAt) < 20*24*time.Hour {
 			t.Errorf("completed %+v (rescan %v); want a first scan queued three weeks ago", c, c.Priority.IsRescan())
 		}
+		if c.From != "" && c.From != "none" {
+			t.Errorf("completed %+v; a first scan has no class to change from, at most a failed scan's none", c)
+		}
 	}
 
 	// Scanned again because its verdict went stale: a rescan, of a file
@@ -163,11 +166,52 @@ func TestCompletedScans(t *testing.T) {
 	if len(got) != 1 || got[0].Priority != QueueStale || !got[0].Priority.IsRescan() || time.Since(got[0].QueuedAt) > time.Hour {
 		t.Errorf("completed %+v; want the one stale rescan, queued just now", got)
 	}
+	if len(got) == 1 && (got[0].From != "" || got[0].To != "") {
+		t.Errorf("completed %+v; a rescan that agrees changes no served class", got[0])
+	}
+
+	// A rescan that clears the archive says so: hostile to benign.
+	enqueue(ctx, t, st, QueueStale, pkg)
+	cleared := archive()
+	cleared.header = strings.NewReplacer(`"ruleset":"r1"`, `"ruleset":"r3"`, "T15:00:00Z", "T16:30:00Z").Replace(cleared.header)
+	cleared.files[0]["verdict"] = map[string]any{"outcome": "ok", "class": "benign", "fires_at": -1, "by": "floor"}
+	cleared.files[0]["floor"] = map[string]any{"class": "benign", "fires_at": -1}
+	got = cleared.write(ctx, t, st).Completed
+	if len(got) != 1 || got[0].Priority != QueueStale || got[0].From != "hostile" || got[0].To != "benign" {
+		t.Errorf("completed %+v; want the stale rescan, hostile to benign", got)
+	}
 
 	// A scan of a file nobody queued completes nothing.
 	r.header = strings.Replace(r.header, "T16:00:00Z", "T17:00:00Z", 1)
 	if got := r.write(ctx, t, st).Completed; len(got) != 0 {
 		t.Errorf("completed %+v; want none", got)
+	}
+}
+
+// Every queue level and sweep rank has a name of its own, which dashboards
+// query: a level added without one would be counted as "other".
+func TestQueueNames(t *testing.T) {
+	seen := map[string]bool{}
+	for _, p := range []Priority{QueueSighted, QueueUpload, QueueCompromised, QueueRequested,
+		QueueDescribe, QueueBigArchive, QueueNew, QueueRepair, QueueStale} {
+		if name := p.String(); name == "other" || seen[name] {
+			t.Errorf("priority %d named %q, want a name of its own", p, name)
+		} else {
+			seen[name] = true
+		}
+	}
+	if got := Priority(99).String(); got != "other" {
+		t.Errorf("Priority(99) = %q, want other", got)
+	}
+	ranks := map[string]bool{}
+	for i := range flaggedRanks {
+		ranks[FlaggedRank(i)] = true
+	}
+	if len(ranks) != len(flaggedRanks) || FlaggedRank(0) != "hostile_unlabeled_purl" || FlaggedRank(len(flaggedRanks)) != "none" {
+		t.Errorf("flagged ranks %v: want %d distinct names, the first hostile_unlabeled_purl", ranks, len(flaggedRanks))
+	}
+	if StaleRank(0) != "purl" || StaleRank(1) != "other" || StaleRank(-1) != "none" {
+		t.Errorf("age ranks %q %q %q, want purl other none", StaleRank(0), StaleRank(1), StaleRank(-1))
 	}
 }
 
