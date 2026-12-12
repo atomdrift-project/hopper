@@ -38,8 +38,11 @@ const otherUploader = "other"
 // uploaders maps the names a client goes by, as an origin or as a User-Agent
 // product token, to the uploader it is recorded as. postdoc's server uploads
 // through scan's hopper client, so they arrive as atomdrift-scan; prism is
-// the website.
+// the website. beamline names every caller that is not ours "api", whatever
+// it claimed: prism lets only signed-in visitors download what website and
+// api uploads alone brought in (store.Origin).
 var uploaders = map[string]string{
+	"api":                           "api",
 	"website":                       "website",
 	"prism":                         "website",
 	"postdoc":                       "postdoc",

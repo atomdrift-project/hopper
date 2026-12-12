@@ -191,9 +191,12 @@ func TestCompletedScans(t *testing.T) {
 // Every queue level and sweep rank has a name of its own, which dashboards
 // query: a level added without one would be counted as "other".
 func TestQueueNames(t *testing.T) {
+	levels := []Priority{
+		QueueSighted, QueueUpload, QueueCompromised, QueueRequested,
+		QueueDescribe, QueueBigArchive, QueueNew, QueueRepair, QueueStale,
+	}
 	seen := map[string]bool{}
-	for _, p := range []Priority{QueueSighted, QueueUpload, QueueCompromised, QueueRequested,
-		QueueDescribe, QueueBigArchive, QueueNew, QueueRepair, QueueStale} {
+	for _, p := range levels {
 		if name := p.String(); name == "other" || seen[name] {
 			t.Errorf("priority %d named %q, want a name of its own", p, name)
 		} else {
