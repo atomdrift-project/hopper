@@ -30,41 +30,14 @@ func TestOrphanLeaves(t *testing.T) {
 		leaf("published", "router.py", "scan+w1"),
 		base("container", "unknown"),
 	)
-	list := func(parent string, children ...string) {
-		t.Helper()
-		ids := make([][]byte, len(children))
-		paths := make([]string, len(children))
-		for i, c := range children {
-			ids[i], paths[i] = digestOf(c), "x##"+c
-		}
-		if _, err := st.pool.Exec(ctx, `INSERT INTO contents (parent_id, listed_at, child_ids, paths)
-			SELECT (SELECT id FROM samples WHERE sha256 = $1), now(),
-				ARRAY(SELECT s.id FROM unnest($2::bytea[]) WITH ORDINALITY u(sha, n) JOIN samples s ON s.sha256 = u.sha ORDER BY u.n), $3`,
-			digestOf(parent), ids, paths); err != nil {
-			t.Fatal(err)
-		}
-	}
-	list("container", "listed")
-	list("holder", "held")
-	list("orphan") // an empty list of its own is dropped with it
+	list(ctx, t, st, "container", "listed")
+	list(ctx, t, st, "holder", "held")
+	list(ctx, t, st, "orphan") // an empty list of its own is dropped with it
 	if _, err := st.pool.Exec(ctx, `INSERT INTO sightings (source, subject) VALUES ('feed', $1)`, hexOf(digestOf("sighted"))); err != nil {
 		t.Fatal(err)
 	}
 	since := time.Now().Add(-24 * hour)
-	idsOf := func(names ...string) []int64 {
-		t.Helper()
-		var ids []int64
-		for _, n := range names {
-			var id int64
-			if err := st.pool.QueryRow(ctx, `SELECT id FROM samples WHERE sha256 = $1`, digestOf(n)).Scan(&id); err != nil {
-				t.Fatal(err)
-			}
-			ids = append(ids, id)
-		}
-		slices.Sort(ids)
-		return ids
-	}
-	orphans := idsOf("orphan", "decoded orphan")
+	orphans := idsOf(ctx, t, st, "orphan", "decoded orphan")
 	wantPaths := []string{"pool/decoded orphan", "pool/orphan"}
 
 	t.Run("a look drops nothing", func(t *testing.T) {
@@ -100,7 +73,7 @@ func TestOrphanLeaves(t *testing.T) {
 		if after := count(ctx, t, st, `SELECT count(*) FROM samples`); after != before-2 {
 			t.Errorf("%d samples after the drop, want %d", after, before-2)
 		}
-		for _, table := range append(slices.Clone(orphanLeafTables), "locations") {
+		for _, table := range append(slices.Clone(sampleTables), "locations") {
 			if n := count(ctx, t, st, `SELECT count(*) FROM `+table+` WHERE sample_id = ANY($1)`, orphans); n != 0 {
 				t.Errorf("%d %s rows left for the orphans", n, table)
 			}
@@ -111,7 +84,7 @@ func TestOrphanLeaves(t *testing.T) {
 		if b, err := st.OrphanLeaves(ctx, since, 0, 10, true); err != nil || len(b.IDs) != 0 {
 			t.Errorf("second drop %+v, %v; want nothing left", b, err)
 		}
-		if n := count(ctx, t, st, `SELECT count(*) FROM contents WHERE parent_id = ANY($1)`, idsOf("holder", "container")); n != 2 {
+		if n := count(ctx, t, st, `SELECT count(*) FROM contents WHERE parent_id = ANY($1)`, idsOf(ctx, t, st, "holder", "container")); n != 2 {
 			t.Errorf("%d member lists left, want both", n)
 		}
 	})
@@ -130,4 +103,35 @@ func sorted(s []string) []string {
 	s = slices.Clone(s)
 	slices.Sort(s)
 	return s
+}
+
+// list stores parent's list of members: children, in order.
+func list(ctx context.Context, t *testing.T, st *Store, parent string, children ...string) {
+	t.Helper()
+	ids := make([][]byte, len(children))
+	paths := make([]string, len(children))
+	for i, c := range children {
+		ids[i], paths[i] = digestOf(c), "x##"+c
+	}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO contents (parent_id, listed_at, child_ids, paths)
+		SELECT (SELECT id FROM samples WHERE sha256 = $1), now(),
+			ARRAY(SELECT s.id FROM unnest($2::bytea[]) WITH ORDINALITY u(sha, n) JOIN samples s ON s.sha256 = u.sha ORDER BY u.n), $3`,
+		digestOf(parent), ids, paths); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// idsOf returns the ids of the samples with these bytes, in id order.
+func idsOf(ctx context.Context, t *testing.T, st *Store, names ...string) []int64 {
+	t.Helper()
+	var ids []int64
+	for _, n := range names {
+		var id int64
+		if err := st.pool.QueryRow(ctx, `SELECT id FROM samples WHERE sha256 = $1`, digestOf(n)).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
 }

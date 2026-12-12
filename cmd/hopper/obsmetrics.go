@@ -854,13 +854,19 @@ func (wd *webDashboard) observeStore(ctx context.Context, observer metric.Observ
 }
 
 // observeRulesAges records each worker's rules age, or that it has none.
+//
+// Only workers that have polled or sent a heartbeat are observed: those set
+// Version and Traits. A name hopper knows only from result uploads, like a
+// postdoc server's uploader (whose rules its <host>-idle worker reports),
+// never says what rules it runs, so it has no rules to date. Observing it as
+// undated paged for every server once the rule was loaded on 2026-12-11.
 func (wd *webDashboard) observeRulesAges(
 	ctx context.Context, observer metric.Observer, in *instruments,
 	st *store.Store, workers []namedWorkerStats, now time.Time,
 ) {
 	prefixes := make([]string, 0, len(workers))
 	for i := range workers {
-		if isCommitPrefix(workers[i].Traits) {
+		if workers[i].Version != "" && isCommitPrefix(workers[i].Traits) {
 			prefixes = append(prefixes, workers[i].Traits)
 		}
 	}
@@ -869,6 +875,9 @@ func (wd *webDashboard) observeRulesAges(
 	dates := wd.rulesets.dates(cctx, st, prefixes, now)
 	for i := range workers {
 		ws := &workers[i]
+		if ws.Version == "" {
+			continue
+		}
 		d, ok := dates[ws.Traits]
 		var dated int64
 		if ok {

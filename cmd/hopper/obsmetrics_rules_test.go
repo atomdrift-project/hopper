@@ -19,7 +19,9 @@ import (
 // ruleset it names, by the five characters older builds send or the whole
 // commit newer ones do. A worker whose rules nothing dates, or that names none
 // a ruleset could be, reads rules_dated 0 and has no age, so an alert can tell
-// "old rules" from "rules we cannot see" and page on both.
+// "old rules" from "rules we cannot see" and page on both. A name hopper knows
+// only from uploads, such as a postdoc server's uploader, has said nothing of
+// its rules and reads neither.
 func TestWorkerRulesAge(t *testing.T) {
 	api, _, pool := verdictAPI(t)
 	ctx := t.Context()
@@ -60,8 +62,9 @@ func TestWorkerRulesAge(t *testing.T) {
 		"nothing":  "",
 		"injected": "b8b45%' OR 1=1",
 	} {
-		tracker.workers[name] = &workerStats{LastSeen: now, Traits: traits}
+		tracker.workers[name] = &workerStats{LastSeen: now, Version: "0.9.12", Traits: traits}
 	}
+	tracker.recordResult("uploader", false)
 	wd := &webDashboard{}
 	wd.configure(&loadProgress{}, nil, tracker, api, time.Now(), 1, "", nil)
 	if err := wd.registerMetrics(provider.Meter(meterName)); err != nil {
@@ -104,6 +107,11 @@ func TestWorkerRulesAge(t *testing.T) {
 		}
 		if dated, ok := value("hopper_worker_rules_dated", worker); !ok || dated != 0 {
 			t.Errorf("%s rules_dated %v (present %v), want 0", worker, dated, ok)
+		}
+	}
+	for _, metric := range []string{"hopper_worker_rules_age_seconds", "hopper_worker_rules_dated"} {
+		if v, ok := value(metric, "uploader"); ok {
+			t.Errorf("upload-only uploader has %s %v", metric, v)
 		}
 	}
 }

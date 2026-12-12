@@ -38,10 +38,37 @@ const orphanLeavesSQL = `SELECT s.id FROM samples s
 	ORDER BY s.id
 	LIMIT $4`
 
-// orphanLeafTables are the tables keyed by a sample's id, in the order a
-// drop clears them; samples goes last.
-var orphanLeafTables = []string{
+// sampleTables are the tables keyed by a sample's id that a drop clears
+// before its samples rows (see dropSamples). Appeals go by cascade.
+var sampleTables = []string{
 	"verdicts", "claims", "refs", "reports", "scans", "sample_facets", "queue", "llm_attempts", "llm_inputs",
+}
+
+// dropSamples removes the samples ids and every catalog row keyed by them,
+// their member lists included, and returns the stored paths of their bytes
+// for the caller to remove: the store holds the catalog, not the files. The
+// caller has chosen ids it may drop, under lock.
+func dropSamples(ctx context.Context, tx pgx.Tx, ids []int64) ([]string, error) {
+	for _, table := range sampleTables {
+		if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE sample_id = ANY($1)`, ids); err != nil {
+			return nil, fmt.Errorf("%s: %w", table, err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM contents WHERE parent_id = ANY($1)`, ids); err != nil {
+		return nil, fmt.Errorf("contents: %w", err)
+	}
+	rows, err := tx.Query(ctx, `DELETE FROM locations WHERE sample_id = ANY($1) RETURNING path`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("locations: %w", err)
+	}
+	paths, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("locations: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM samples WHERE id = ANY($1)`, ids); err != nil {
+		return nil, fmt.Errorf("samples: %w", err)
+	}
+	return paths, nil
 }
 
 // OrphanLeafBatch is one batch of [Store.OrphanLeaves].
@@ -92,23 +119,8 @@ func (st *Store) OrphanLeaves(ctx context.Context, since time.Time, after int64,
 			batch.Paths, err = pgx.CollectRows(rows, pgx.RowTo[string])
 			return err
 		}
-		for _, table := range orphanLeafTables {
-			if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE sample_id = ANY($1)`, batch.IDs); err != nil {
-				return fmt.Errorf("%s: %w", table, err)
-			}
-		}
 		// An empty list is all a leaf here can hold (see orphanLeavesSQL).
-		if _, err := tx.Exec(ctx, `DELETE FROM contents WHERE parent_id = ANY($1)`, batch.IDs); err != nil {
-			return fmt.Errorf("contents: %w", err)
-		}
-		rows, err = tx.Query(ctx, `DELETE FROM locations WHERE sample_id = ANY($1) RETURNING path`, batch.IDs)
-		if err != nil {
-			return fmt.Errorf("locations: %w", err)
-		}
-		if batch.Paths, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
-			return fmt.Errorf("locations: %w", err)
-		}
-		_, err = tx.Exec(ctx, `DELETE FROM samples WHERE id = ANY($1)`, batch.IDs)
+		batch.Paths, err = dropSamples(ctx, tx, batch.IDs)
 		return err
 	})
 	if err != nil {

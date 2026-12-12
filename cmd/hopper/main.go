@@ -52,6 +52,8 @@ commands:
                      (verdict store; resumable with -after)
   drop-orphan-leaves drop the leaves scan uploaded with no parent (since 2026-12-03); writes their
                      stored paths for removal (look by default; -apply; only once no client uploads them)
+  drop-fetched       drop the pages scan fetched from -domain since -since, and the members only they
+                     list; writes their stored paths for removal (look by default; -apply)
   rescan             queue operator rescans in the verdict store: SHA-256 args, --type,
                      --go-modules or --good-with-hostile
   triage             download the triage queues to /var/tmp/hopper-triage
@@ -379,6 +381,8 @@ func run(ctx context.Context) error {
 		return cmdBackfillFacets(ctx)
 	case "drop-orphan-leaves":
 		return cmdDropOrphanLeaves(ctx)
+	case "drop-fetched":
+		return cmdDropFetched(ctx)
 	case "rescan":
 		return cmdRescan(ctx)
 	case "triage":
