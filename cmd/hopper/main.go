@@ -60,6 +60,8 @@ commands:
   post-triage        apply triage verdicts: re-scan, move + flip mislabeled samples
   mv                 relabel SHA-256s (-target=good|bad|sighted|inconclusive|dual-use|pending|review)
   cascade-backfill   pass good/bad archive labels to the files inside (dry-run)
+  demote-unsighted   file bad releases no claim convicts as inconclusive (-ecosystems=npm,pypi;
+                     -source=promoter; look by default; -apply)
 `
 
 func writeStderrf(format string, args ...any) {
@@ -393,6 +395,8 @@ func run(ctx context.Context) error {
 		return cmdMv(ctx)
 	case "cascade-backfill":
 		return cmdCascadeBackfill(ctx)
+	case "demote-unsighted":
+		return cmdDemoteUnsighted(ctx)
 	default:
 		writeStderrf("%s", usageText)
 		return errors.New("unknown command: " + os.Args[1])
