@@ -55,9 +55,12 @@ type Stats struct {
 
 // QueuedScan is a queue row a result completed: when the file was queued
 // and at which priority, which says whether this was its first scan or a
-// rescan (Priority.IsRescan).
+// rescan (Priority.IsRescan), and, when the result changed the severity a
+// lookup of the file is served (servedClassSQL), from what to what. From and
+// To are empty when it did not: a first scan, or a rescan that agreed.
 type QueuedScan struct {
 	QueuedAt time.Time
+	From, To string
 	Priority Priority
 }
 

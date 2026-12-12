@@ -137,7 +137,7 @@ func refillStale(ctx context.Context, st *store.Store, sw *staleSweep, now, befo
 	var flagged, aged int64
 	defer func() {
 		if flagged > 0 || aged > 0 {
-			slog.InfoContext(ctx, "rescan-by-age sweep", "depth", depth, "flagged_queued", flagged, "age_queued", aged,
+			slog.Log(ctx, levelNotice, "rescan-by-age sweep", "depth", depth, "flagged_queued", flagged, "age_queued", aged,
 				"flagged_rank", sw.flagged.Rank, "flagged_after", sw.flagged.ID, "flagged_rest_until", sw.restUntil,
 				"age_rank", sw.age.Rank, "age_after", sw.age.At, "cutoff", before)
 		}
@@ -152,7 +152,7 @@ func refillStale(ctx context.Context, st *store.Store, sw *staleSweep, now, befo
 			flagged += n
 			if sw.flagged == (store.SweepCursor{}) {
 				sw.restUntil = now.Add(flaggedRest)
-				slog.InfoContext(ctx, "flagged rescan pass complete", "rest_until", sw.restUntil)
+				slog.Log(ctx, levelNotice, "flagged rescan pass complete", "rest_until", sw.restUntil)
 				break
 			}
 		}

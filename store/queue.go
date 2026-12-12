@@ -68,6 +68,33 @@ func (p Priority) IsRescan() bool {
 	return slices.Contains(rescans, int16(p))
 }
 
+// String names p for logs and metric attributes. The names are a closed set,
+// kept for good once dashboards query them.
+func (p Priority) String() string {
+	switch p {
+	case QueueSighted:
+		return "sighted"
+	case QueueUpload:
+		return "upload"
+	case QueueCompromised:
+		return "compromised"
+	case QueueRequested:
+		return "requested"
+	case QueueDescribe:
+		return "describe"
+	case QueueBigArchive:
+		return "big_archive"
+	case QueueNew:
+		return "new"
+	case QueueRepair:
+		return "repair"
+	case QueueStale:
+		return "stale"
+	default:
+		return "other"
+	}
+}
+
 // rescans are the priorities of files queued to be scanned again, as the
 // queries take them: a first scan is any priority not among them.
 var rescans = []int16{int16(QueueRequested), int16(QueueDescribe), int16(QueueRepair), int16(QueueStale)}
@@ -350,6 +377,17 @@ func (c SweepCursor) next(ranks int, full bool, at time.Time, id int64) SweepCur
 // a lookup by package reaches, before the rest.
 var staleRanks = [...]bool{true, false}
 
+// StaleRank names the age walk's rank i for logs and metrics.
+func StaleRank(i int) string {
+	if i < 0 || i >= len(staleRanks) {
+		return "none"
+	}
+	if staleRanks[i] {
+		return "purl"
+	}
+	return "other"
+}
+
 // SweepStale queues as QueueStale the files on disk among the next limit,
 // oldest scan first after the cursor, that were last scanned before before
 // and are in the cursor's rank. It returns where to continue: the next rank
@@ -420,6 +458,23 @@ var flaggedRanks = [...]struct {
 	{"hostile", false, false},
 	{"suspicious", false, true},
 	{"suspicious", false, false},
+}
+
+// FlaggedRank names the flagged walk's rank i for logs and metrics, as
+// class_label_purl: hostile_unlabeled_purl, suspicious_labeled_other.
+func FlaggedRank(i int) string {
+	if i < 0 || i >= len(flaggedRanks) {
+		return "none"
+	}
+	r := flaggedRanks[i]
+	label, purl := "labeled", "other"
+	if r.unlabeled {
+		label = "unlabeled"
+	}
+	if r.purl {
+		purl = "purl"
+	}
+	return r.class + "_" + label + "_" + purl
 }
 
 // SweepFlagged queues as QueueStale the files on disk among the next limit
@@ -497,11 +552,24 @@ func (w *writer) queue(ctx context.Context) error {
 		rows, err := w.tx.Query(ctx, `DELETE FROM queue q USING (
 				SELECT sample_id FROM queue WHERE sample_id = ANY($1) ORDER BY sample_id FOR UPDATE) k
 			WHERE q.sample_id = k.sample_id
-			RETURNING q.queued_at, q.priority`, done)
+			RETURNING q.sample_id, q.queued_at, q.priority`, done)
 		if err != nil {
 			return fmt.Errorf("queue: %w", err)
 		}
-		if w.stats.Completed, err = pgx.AppendRows(w.stats.Completed, rows, pgx.RowToStructByPos[QueuedScan]); err != nil {
+		moved := make(map[int64]moved, len(w.reclassed))
+		for _, m := range w.reclassed {
+			moved[m.id] = m
+		}
+		var (
+			id int64
+			q  QueuedScan
+		)
+		if _, err := pgx.ForEachRow(rows, []any{&id, &q.QueuedAt, &q.Priority}, func() error {
+			m := moved[id]
+			q.From, q.To = m.from, m.to
+			w.stats.Completed = append(w.stats.Completed, q)
+			return nil
+		}); err != nil {
 			return fmt.Errorf("queue: %w", err)
 		}
 	}
