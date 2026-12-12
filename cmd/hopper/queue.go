@@ -61,16 +61,36 @@ func (s *apiServer) requestRescan(ctx context.Context, sha string) error {
 	return err
 }
 
-// The rescan-by-age tier is the last in the ladder: files last scanned longer
-// ago than --rescan-age, handed out when a worker has nothing newer to do.
-// The queue holds only what is owed, so something has to keep finding the
-// old files; refillStale does, a tick at a time.
+// The rescan-by-age level holds files last scanned longer ago than
+// --rescan-age. The queue holds only what is owed, so something has to keep
+// finding the old files; refillStale does, a tick at a time.
 const (
-	staleTarget   = 10_000      // rescans by age kept queued; refilled below half
-	sweepPage     = 5_000       // overdue scans read by one statement, oldest first
-	sweepPages    = 200         // most statements in one tick, for a run of files no longer on disk
+	staleTarget = 10_000 // rescans by age kept queued; refilled below half
+	sweepPage   = 5_000  // overdue scans read by one statement
+	// sweepPages bounds the statements in one tick. Each reads a samples
+	// row for most files of its page: about 100 ms warm, 2 s cold (galadriel,
+	// 2026-12-12). A rank of PURL files is a third of old scans, so a few
+	// statements refill the queue; the bound is for a run of files no longer
+	// on disk, or a sparse flagged rank.
+	sweepPages    = 50
 	sweepInterval = time.Minute // between ticks
+	// flaggedRest is how long a complete flagged pass waits before the next,
+	// while the age walk has the queue. A pass reads every flagged verdict
+	// once per rank, about 3,800 statements at 2026-12 sizes, to find the
+	// few that have aged past --rescan-age since the last.
+	flaggedRest = 12 * time.Hour
 )
+
+// staleSweep is where the rescan-by-age sweep has reached. The flagged walk
+// (store.SweepFlagged) goes first; the age walk (store.SweepStale) fills the
+// queue only while a complete flagged pass rests, until restUntil, so no file
+// judged benign is queued ahead of a flagged one the pass has yet to reach.
+// The zero staleSweep starts both.
+type staleSweep struct {
+	restUntil time.Time
+	flagged   store.SweepCursor
+	age       store.SweepCursor
+}
 
 // sweepRescans keeps the rescan tiers that are found by reading scans
 // supplied until ctx is done: rescans by age, and files to describe
@@ -80,18 +100,16 @@ const (
 func sweepRescans(ctx context.Context, st *store.Store, rescanAge time.Duration) {
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()
-	var after, described store.Cursor
+	var (
+		sw        staleSweep
+		described store.Cursor
+	)
 	for {
-		next, queued, err := refillStale(ctx, st, after, time.Now().Add(-rescanAge))
-		switch {
-		case err != nil && ctx.Err() == nil:
-			slog.WarnContext(ctx, "rescan-by-age sweep failed; trying again next tick", "after", after.At, "error", err)
-		case queued > 0 || (next == store.Cursor{} && after != store.Cursor{}):
-			slog.InfoContext(ctx, "rescan-by-age sweep", "queued", queued, "from", after.At, "to", next.At,
-				"pass_complete", next == store.Cursor{}, "rescan_age", rescanAge)
-		default:
+		now := time.Now()
+		if _, err := refillStale(ctx, st, &sw, now, now.Add(-rescanAge)); err != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "rescan-by-age sweep failed; trying again next tick",
+				"flagged_rank", sw.flagged.Rank, "flagged_after", sw.flagged.ID, "age_rank", sw.age.Rank, "age_after", sw.age.At, "error", err)
 		}
-		after = next
 		described = sweepDescribe(ctx, st, described)
 		select {
 		case <-ctx.Done():
@@ -102,30 +120,57 @@ func sweepRescans(ctx context.Context, st *store.Store, rescanAge time.Duration)
 }
 
 // refillStale does one tick of the sweep: if fewer than half of staleTarget
-// rescans by age are queued, it walks on from after, oldest scan first,
-// queueing files last scanned before the cutoff, until the queue is back to
-// staleTarget, the tick has read its share, or no overdue scan is left. It
-// returns where the next tick continues, the zero Cursor to start over.
-func refillStale(ctx context.Context, st *store.Store, after store.Cursor, before time.Time) (next store.Cursor, queued int64, err error) {
+// rescans by age are queued, it queues files last scanned before the cutoff
+// until the queue is back to staleTarget, the tick has run sweepPages
+// statements, or no overdue file is left. The flagged walk goes first, unless
+// it is resting; the age walk follows only once a flagged pass is complete.
+// It advances sw and returns how many files it queued.
+func refillStale(ctx context.Context, st *store.Store, sw *staleSweep, now, before time.Time) (queued int64, err error) {
 	depths, _, err := st.Depths(ctx)
 	if err != nil {
-		return after, 0, err
+		return 0, err
 	}
 	depth := depths[store.QueueStale]
 	if depth >= staleTarget/2 {
-		return after, 0, nil
+		return 0, nil
 	}
-	for range sweepPages {
-		var n int64
-		if after, n, err = st.SweepStale(ctx, after, before, sweepPage); err != nil {
-			return after, queued, err
+	var flagged, aged int64
+	defer func() {
+		if flagged > 0 || aged > 0 {
+			slog.InfoContext(ctx, "rescan-by-age sweep", "depth", depth, "flagged_queued", flagged, "age_queued", aged,
+				"flagged_rank", sw.flagged.Rank, "flagged_after", sw.flagged.ID, "flagged_rest_until", sw.restUntil,
+				"age_rank", sw.age.Rank, "age_after", sw.age.At, "cutoff", before)
 		}
-		queued += n
-		if after == (store.Cursor{}) || depth+queued >= staleTarget {
+	}()
+	statements := 0
+	if !now.Before(sw.restUntil) {
+		for ; statements < sweepPages && depth+flagged < staleTarget; statements++ {
+			var n int64
+			if sw.flagged, n, err = st.SweepFlagged(ctx, sw.flagged, before, sweepPage); err != nil {
+				return flagged, err
+			}
+			flagged += n
+			if sw.flagged == (store.SweepCursor{}) {
+				sw.restUntil = now.Add(flaggedRest)
+				slog.InfoContext(ctx, "flagged rescan pass complete", "rest_until", sw.restUntil)
+				break
+			}
+		}
+		if sw.flagged != (store.SweepCursor{}) {
+			return flagged, nil // mid-pass: the age walk waits for it
+		}
+	}
+	for ; statements < sweepPages && depth+flagged+aged < staleTarget; statements++ {
+		var n int64
+		if sw.age, n, err = st.SweepStale(ctx, sw.age, before, sweepPage); err != nil {
+			return flagged + aged, err
+		}
+		aged += n
+		if sw.age == (store.SweepCursor{}) {
 			break
 		}
 	}
-	return after, queued, nil
+	return flagged + aged, nil
 }
 
 // sweepDescribe does one tick of the describe sweep: it drops the rows no
@@ -184,6 +229,19 @@ const (
 	// the scarcer resource, and a tenth already drains the level in a day
 	// or two.
 	describeShare = 0.1
+	// repairShare caps the repairs offered ahead of first scans: archives
+	// holding a file that got worse, which a lookup by package may still
+	// call benign, and a convicted file's siblings. First scans are never
+	// all done, so a repair served only after them would never be served; a
+	// tenth outpaces what arrives (about 10,000 a day in 2026-12, at 350,000
+	// to 700,000 scans a day) and drains a backlog in days.
+	repairShare = 0.1
+	// rescanShare caps the rescans by age offered ahead of first scans.
+	// First scans are never all done, so a rescan served only after them
+	// would never be served; a tenth keeps verdicts from going stale, the
+	// flagged ones first (staleSweep), and leaves first scans the rest.
+	// Idle capacity takes more of them from the foot of the ladder.
+	rescanShare = 0.1
 	// newestShare is the part of the unanalyzed backlog's share served from
 	// its newest end; the oldest end has the rest. The backlog drains over
 	// weeks, so oldest first alone would have a package published today
@@ -197,6 +255,11 @@ const (
 // the query so files the worker can never take do not crowd out ones it can.
 // A worker without an LLM (llm false) is handed no files to describe: it
 // would scan them again and describe nothing.
+//
+// Repairs and rescans by age are offered twice: their shares ahead of first
+// scans, repairs first, and whatever a worker still has room for at the foot
+// of the ladder. Each share is of what is left when the ladder reaches it, so
+// with both levels full they take about 10% and 9% of a batch.
 //
 // The unanalyzed backlog is served from both ends, newest first and then
 // oldest first, each its own tier. The second reads the queue after the
@@ -226,6 +289,10 @@ func (s *apiServer) queueLadder(slots int, maxBytes int64, skipTypes []string, l
 	describe.restShare = describeShare
 	big := tier(tierBigArchive, store.QueueBigArchive, oldest)
 	big.minSlots = bigArchiveMinSlots
+	repair := tier(tierRepair, store.QueueRepair, oldest)
+	repair.restShare = repairShare
+	rescan := tier(tierRescanAge, store.QueueStale, oldest)
+	rescan.restShare = rescanShare
 	freshest := tier(tierUnanalyzedNewest, store.QueueNew, newest)
 	freshest.interleave, freshest.restShare = true, newestShare
 	backlog := tier(tierUnanalyzed, store.QueueNew, oldest)
@@ -237,10 +304,12 @@ func (s *apiServer) queueLadder(slots int, maxBytes int64, skipTypes []string, l
 		tier(tierForcedRescan, store.QueueRequested, oldest),
 		describe,
 		big,
+		repair,
+		rescan,
 		freshest,
 		backlog,
-		tier(tierRepair, store.QueueRepair, oldest),
-		tier(tierRescanAge, store.QueueStale, oldest),
+		tier(tierRepairIdle, store.QueueRepair, oldest),
+		tier(tierRescanIdle, store.QueueStale, oldest),
 	}
 	out := ladder[:0]
 	for _, t := range ladder {

@@ -50,10 +50,13 @@ const (
 	// QueueNew is a first scan.
 	QueueNew Priority = 40
 	// QueueRepair is an archive holding a file that got worse since it was
-	// scanned.
+	// scanned, or a sibling of a convicted file (QueueSiblings). Below first
+	// scans, which are never empty, so hopper hands it out as a share of each
+	// batch offered ahead of them.
 	QueueRepair Priority = 50
-	// QueueStale is a file whose verdict predates the ruleset or the rescan
-	// age.
+	// QueueStale is a file whose verdict predates the rescan age, queued in
+	// the order SweepFlagged and SweepStale walk. Handed out as a share, as
+	// QueueRepair is, after it.
 	QueueStale Priority = 60
 )
 
@@ -320,17 +323,51 @@ type Cursor struct {
 	ID int64
 }
 
+// SweepCursor is where a rescan sweep continues: in rank Rank of its walk,
+// after the file with id ID, last scanned at At when the walk goes by scan
+// age. The zero SweepCursor starts a pass.
+type SweepCursor struct {
+	At   time.Time
+	ID   int64
+	Rank int
+}
+
+// next is where a walk of ranks ranks continues after a page that ended at
+// the file with id, scanned at: the same rank when the page was full, else
+// the next rank, else the zero SweepCursor, the pass complete.
+func (c SweepCursor) next(ranks int, full bool, at time.Time, id int64) SweepCursor {
+	switch {
+	case full:
+		return SweepCursor{Rank: c.Rank, At: at, ID: id}
+	case c.Rank+1 < ranks:
+		return SweepCursor{Rank: c.Rank + 1}
+	default:
+		return SweepCursor{}
+	}
+}
+
+// staleRanks are the age walk's ranks: the files a package URL names, which
+// a lookup by package reaches, before the rest.
+var staleRanks = [...]bool{true, false}
+
 // SweepStale queues as QueueStale the files on disk among the next limit,
-// oldest scan first after the cursor, that were last scanned before before.
-// It returns where to continue, the zero Cursor once no scan older than
-// before is left. A file not on disk is passed over, not deleted: it may come
-// back, and its last scan is still what a lookup reports.
+// oldest scan first after the cursor, that were last scanned before before
+// and are in the cursor's rank. It returns where to continue: the next rank
+// once this one is walked, the zero SweepCursor once the last is. A file not
+// on disk is passed over, not deleted: it may come back, and its last scan is
+// still what a lookup reports.
 //
-// Age is the only test. The ruleset changes at least daily, so "judged under
-// another ruleset" is true of nearly every file and would rescan the corpus
-// without end; and a test that needs to be told the current ruleset stops
-// working the day nobody tells it.
-func (st *Store) SweepStale(ctx context.Context, after Cursor, before time.Time, limit int) (next Cursor, queued int64, err error) {
+// Age is the only test of what is owed. The ruleset changes at least daily,
+// so "judged under another ruleset" is true of nearly every file and would
+// rescan the corpus without end; and a test that needs to be told the current
+// ruleset stops working the day nobody tells it. What atomscan concluded
+// orders the files (SweepFlagged), and a pass of this walk is meant to follow
+// a complete one of that, so it does not ask: a flagged file it meets is
+// already queued, or has aged past the cutoff since.
+func (st *Store) SweepStale(ctx context.Context, after SweepCursor, before time.Time, limit int) (next SweepCursor, queued int64, err error) {
+	if after.Rank < 0 || after.Rank >= len(staleRanks) {
+		return SweepCursor{}, 0, fmt.Errorf("store: sweep stale: no rank %d", after.Rank)
+	}
 	var (
 		n    int
 		last *time.Time
@@ -343,7 +380,9 @@ func (st *Store) SweepStale(ctx context.Context, after Cursor, before time.Time,
 		), queued AS (
 			INSERT INTO queue (sample_id, priority)
 			SELECT p.sample_id, $5::smallint FROM page p
-			WHERE EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = p.sample_id)
+			JOIN samples s ON s.id = p.sample_id
+			WHERE (s.name_id IS NOT NULL) = $6
+			  AND EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = p.sample_id)
 			ORDER BY p.sample_id
 			ON CONFLICT DO NOTHING
 			RETURNING 1
@@ -352,14 +391,82 @@ func (st *Store) SweepStale(ctx context.Context, after Cursor, before time.Time,
 		)
 		SELECT (SELECT count(*) FROM page), (SELECT scanned_at FROM tail), (SELECT sample_id FROM tail),
 		       (SELECT count(*) FROM queued)`,
-		after.At, after.ID, before.UTC(), limit, int16(QueueStale)).Scan(&n, &last, &id, &queued)
+		after.At, after.ID, before.UTC(), limit, int16(QueueStale), staleRanks[after.Rank]).Scan(&n, &last, &id, &queued)
 	if err != nil {
-		return Cursor{}, 0, fmt.Errorf("store: sweep stale: %w", err)
+		return SweepCursor{}, 0, fmt.Errorf("store: sweep stale: %w", err)
 	}
 	if n < limit || last == nil {
-		return Cursor{}, queued, nil
+		return after.next(len(staleRanks), false, time.Time{}, 0), queued, nil
 	}
-	return Cursor{At: *last, ID: *id}, queued, nil
+	return after.next(len(staleRanks), true, *last, *id), queued, nil
+}
+
+// flaggedRanks are the flagged walk's ranks, most urgent first. A file no
+// person has labeled goes before any that one has: its verdict is one nobody
+// has checked, which a lookup reports as it stands, where a label already
+// outranks the verdict. Unlabeled is label unknown or sighted, a feed's
+// claim, as the training selectors read it. Within each, every hostile file
+// goes before any suspicious one, and within a class the files a package URL
+// names, which a lookup by package reaches, before the rest.
+var flaggedRanks = [...]struct {
+	class           string
+	unlabeled, purl bool
+}{
+	{"hostile", true, true},
+	{"hostile", true, false},
+	{"suspicious", true, true},
+	{"suspicious", true, false},
+	{"hostile", false, true},
+	{"hostile", false, false},
+	{"suspicious", false, true},
+	{"suspicious", false, false},
+}
+
+// SweepFlagged queues as QueueStale the files on disk among the next limit
+// atomscan judged as the cursor's rank says, last scanned before before. It
+// returns where to continue: the next rank once this one is walked, the zero
+// SweepCursor once the last is.
+//
+// Each rank is walked by sample id through verdicts_flagged, a page at a
+// time, rather than sorted: one statement ranking every overdue flagged file
+// took 33 s (galadriel, 2026-12-12, 2.6M of them), and a page takes about
+// 100 ms. Within a rank, files go in the order hopper first saw them.
+func (st *Store) SweepFlagged(ctx context.Context, after SweepCursor, before time.Time, limit int) (next SweepCursor, queued int64, err error) {
+	if after.Rank < 0 || after.Rank >= len(flaggedRanks) {
+		return SweepCursor{}, 0, fmt.Errorf("store: sweep flagged: no rank %d", after.Rank)
+	}
+	r := flaggedRanks[after.Rank]
+	var (
+		n    int
+		last *int64
+	)
+	// class <> 'benign' is verdicts_flagged's predicate, spelled out for the
+	// planner to match whatever $2 is.
+	err = st.pool.QueryRow(ctx, `WITH page AS (
+			SELECT sample_id FROM verdicts
+			WHERE scanner_id = $1 AND class <> 'benign' AND class = $2::class AND sample_id > $3
+			ORDER BY sample_id LIMIT $4
+		), queued AS (
+			INSERT INTO queue (sample_id, priority)
+			SELECT p.sample_id, $8::smallint FROM page p
+			JOIN scans sc ON sc.sample_id = p.sample_id
+			JOIN samples s ON s.id = p.sample_id
+			WHERE sc.scanned_at < $5
+			  AND (s.label IN ('unknown', 'sighted')) = $6 AND (s.name_id IS NOT NULL) = $7
+			  AND EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = p.sample_id)
+			ORDER BY p.sample_id
+			ON CONFLICT DO NOTHING
+			RETURNING 1
+		)
+		SELECT (SELECT count(*) FROM page), (SELECT max(sample_id) FROM page), (SELECT count(*) FROM queued)`,
+		atomscan, r.class, after.ID, limit, before.UTC(), r.unlabeled, r.purl, int16(QueueStale)).Scan(&n, &last, &queued)
+	if err != nil {
+		return SweepCursor{}, 0, fmt.Errorf("store: sweep flagged: %w", err)
+	}
+	if n < limit || last == nil {
+		return after.next(len(flaggedRanks), false, time.Time{}, 0), queued, nil
+	}
+	return after.next(len(flaggedRanks), true, time.Time{}, *last), queued, nil
 }
 
 // maxNesting bounds how far up through containers a repair looks for the

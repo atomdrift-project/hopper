@@ -120,6 +120,53 @@ func TestQueueLadderDescribeGate(t *testing.T) {
 	}
 }
 
+// Repairs and rescans by age take their shares of a batch ahead of first
+// scans, each a tenth of what is left when the ladder reaches it, oldest
+// queued first.
+func TestQueueLadderRepairRescanShares(t *testing.T) {
+	api, _, pool := verdictAPI(t)
+	queueFiles(t, pool, store.QueueRepair, "r", 30)
+	queueFiles(t, pool, store.QueueStale, "s", 30)
+	queueFiles(t, pool, store.QueueNew, "n", 200)
+	names := queuedNames("r", 30)
+	maps.Copy(names, queuedNames("s", 30))
+	maps.Copy(names, queuedNames("n", 200))
+	got := tiers(t, handOut(t, api, 200, true), names)
+	want := map[string]int{tierRepair: 20, tierRescanAge: 18, tierUnanalyzedNewest: 81, tierUnanalyzed: 81}
+	for tier, n := range want {
+		if len(got[tier]) != n {
+			t.Errorf("%s handed out %d, want %d", tier, len(got[tier]), n)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("tiers %v, want only %v", slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(want)))
+	}
+	if r, s := got[tierRepair], got[tierRescanAge]; len(r) > 0 && len(s) > 0 && (r[0] != "r0" || s[0] != "s0") {
+		t.Errorf("repairs from %s, rescans from %s: want the oldest queued first", r[0], s[0])
+	}
+}
+
+// With no first scans left, what the shares leave goes to repairs and then
+// rescans by age at the foot of the ladder: no worker idles while either is
+// owed.
+func TestQueueLadderIdleRepairRescan(t *testing.T) {
+	api, _, pool := verdictAPI(t)
+	queueFiles(t, pool, store.QueueRepair, "r", 20)
+	queueFiles(t, pool, store.QueueStale, "s", 20)
+	names := queuedNames("r", 20)
+	maps.Copy(names, queuedNames("s", 20))
+	got := tiers(t, handOut(t, api, 100, true), names)
+	want := map[string]int{tierRepair: 10, tierRescanAge: 9, tierRepairIdle: 10, tierRescanIdle: 11}
+	for tier, n := range want {
+		if len(got[tier]) != n {
+			t.Errorf("%s handed out %d, want %d", tier, len(got[tier]), n)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("tiers %v, want only %v", slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(want)))
+	}
+}
+
 // TestClaimTierOrderMatchesLadder keeps the dashboard's tier list in step with
 // the ladder a worker able to take every tier is actually offered.
 func TestClaimTierOrderMatchesLadder(t *testing.T) {

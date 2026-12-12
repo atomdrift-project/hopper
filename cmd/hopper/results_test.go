@@ -348,8 +348,9 @@ func TestIngestAndRescan(t *testing.T) {
 }
 
 // The rescan-by-age tier: a file last scanned before the cutoff is found by
-// the sweep and handed out last in the ladder, and the sweep stops looking
-// while enough of them are already queued.
+// the sweep and handed out as its share, ahead of first scans, and the sweep
+// stops looking while enough of them are already queued. A complete flagged
+// pass rests, and the age walk fills the queue meanwhile.
 func TestRefillStale(t *testing.T) {
 	api, st, pool := verdictAPI(t)
 	ctx := t.Context()
@@ -362,9 +363,14 @@ func TestRefillStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	scanned := time.Date(2026, 11, 12, 15, 0, 0, 0, time.UTC)
+	now := scanned.Add(24 * time.Hour)
 
-	if next, queued, err := refillStale(ctx, st, store.Cursor{}, scanned.Add(-time.Hour)); err != nil || queued != 0 || next != (store.Cursor{}) {
-		t.Errorf("cutoff before the scan: next %+v, queued %d, %v; want nothing old and the pass complete", next, queued, err)
+	var sw staleSweep
+	if queued, err := refillStale(ctx, st, &sw, now, scanned.Add(-time.Hour)); err != nil || queued != 0 {
+		t.Errorf("cutoff before the scan: queued %d, %v; want nothing old", queued, err)
+	}
+	if want := (staleSweep{restUntil: now.Add(flaggedRest)}); sw != want {
+		t.Errorf("sweep %+v after a pass with nothing old, want %+v: the flagged pass resting, both at the start", sw, want)
 	}
 
 	// Enough rescans already owed: the sweep does not look for more.
@@ -375,18 +381,30 @@ func TestRefillStale(t *testing.T) {
 		staleTarget/2, int16(store.QueueStale)); err != nil {
 		t.Fatal(err)
 	}
-	where := store.Cursor{At: scanned.Add(-time.Minute), ID: 7}
-	if next, queued, err := refillStale(ctx, st, where, scanned.Add(time.Hour)); err != nil || queued != 0 || next != where {
-		t.Errorf("queue half full: next %+v, queued %d, %v; want the sweep left where it was", next, queued, err)
+	where := staleSweep{flagged: store.SweepCursor{Rank: 1, ID: 7}, age: store.SweepCursor{At: scanned.Add(-time.Minute), ID: 7}}
+	sw = where
+	if queued, err := refillStale(ctx, st, &sw, now, scanned.Add(time.Hour)); err != nil || queued != 0 || sw != where {
+		t.Errorf("queue half full: sweep %+v, queued %d, %v; want the sweep left where it was", sw, queued, err)
 	}
 	if _, err := pool.Exec(ctx, `DELETE FROM queue`); err != nil {
 		t.Fatal(err)
 	}
 
-	if next, queued, err := refillStale(ctx, st, store.Cursor{}, scanned.Add(time.Hour)); err != nil || queued != 1 || next != (store.Cursor{}) {
-		t.Errorf("cutoff after the scan: next %+v, queued %d, %v; want the file queued", next, queued, err)
+	// The flagged pass resting, the age walk finds the file.
+	sw = staleSweep{restUntil: now.Add(time.Minute)}
+	if queued, err := refillStale(ctx, st, &sw, now, scanned.Add(time.Hour)); err != nil || queued != 1 || sw.flagged != (store.SweepCursor{}) {
+		t.Errorf("flagged pass resting: sweep %+v, queued %d, %v; want the file queued by age", sw, queued, err)
 	}
-	jobs, err := api.claimJobs(ctx, "w1", 4, nil, 0, 8, true)
+	if _, err := pool.Exec(ctx, `DELETE FROM queue`); err != nil {
+		t.Fatal(err)
+	}
+
+	sw = staleSweep{}
+	if queued, err := refillStale(ctx, st, &sw, now, scanned.Add(time.Hour)); err != nil || queued != 1 || !sw.restUntil.Equal(now.Add(flaggedRest)) {
+		t.Errorf("cutoff after the scan: sweep %+v, queued %d, %v; want the file queued and the flagged pass resting", sw, queued, err)
+	}
+	// Ten slots: the rescan tier's share is exactly one.
+	jobs, err := api.claimJobs(ctx, "w1", 10, nil, 0, 8, true)
 	if err != nil || len(jobs) != 1 || jobs[0].SHA256 != pkg || jobs[0].Tier != tierRescanAge {
 		t.Errorf("claim %+v, %v; want the file handed out as a rescan by age", jobs, err)
 	}

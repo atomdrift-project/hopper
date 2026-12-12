@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -239,21 +240,26 @@ func TestQueueSweepStale(t *testing.T) {
 	place(ctx, t, st, pkg, "pool/pkg.tgz")
 
 	// The archive was scanned at 15:00 on 2026-11-12.
-	next, queued, err := st.SweepStale(ctx, Cursor{}, time.Date(2026, 11, 12, 14, 0, 0, 0, time.UTC), 1)
-	if err != nil || queued != 0 || next != (Cursor{}) {
-		t.Fatalf("sweep for files scanned before the scan: next %+v, queued %d, %v; want nothing and the pass over", next, queued, err)
-	}
-	var total int64
-	for after := (Cursor{}); ; {
-		n, q, err := st.SweepStale(ctx, after, time.Date(2026, 11, 12, 16, 0, 0, 0, time.UTC), 1)
-		if err != nil {
-			t.Fatal(err)
+	pass := func(before time.Time, limit int) (total int64) {
+		t.Helper()
+		for after, statements := (SweepCursor{}), 0; ; statements++ {
+			n, q, err := st.SweepStale(ctx, after, before, limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			total += q
+			if after = n; after == (SweepCursor{}) {
+				return total
+			}
+			if statements > 100 {
+				t.Fatal("the sweep never finished its pass")
+			}
 		}
-		total += q
-		if after = n; after == (Cursor{}) {
-			break
-		}
 	}
+	if total := pass(time.Date(2026, 11, 12, 14, 0, 0, 0, time.UTC), 1); total != 0 {
+		t.Fatalf("sweep for files scanned before the scan queued %d, want nothing", total)
+	}
+	total := pass(time.Date(2026, 11, 12, 16, 0, 0, 0, time.UTC), 1)
 	p := priorities(ctx, t, st)
 	if total != 1 || p[hexOf(pkg)] != QueueStale || len(p) != 1 {
 		t.Errorf("queued %d, queue %v: want the file on disk alone, as stale", total, p)
@@ -264,11 +270,7 @@ func TestQueueSweepStale(t *testing.T) {
 		if _, err := st.pool.Exec(ctx, `DELETE FROM queue`); err != nil {
 			t.Fatal(err)
 		}
-		_, queued, err := st.SweepStale(ctx, Cursor{}, before, 100)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return queued
+		return pass(before, 100)
 	}
 	at := func(hour int) time.Time { return time.Date(2026, 11, 12, hour, 0, 0, 0, time.UTC) }
 	stamp := func(r *result, hour int) {
@@ -316,6 +318,104 @@ func TestQueueSweepStale(t *testing.T) {
 			t.Errorf("record %+v, %v: want last scanned 19:00", rec, err)
 		}
 	})
+}
+
+// The flagged walk queues the overdue files atomscan flagged, rank by rank:
+// every unlabeled file before any labeled one; within those, hostile before
+// suspicious, and within a class the files with a package URL first. A
+// file judged benign, scanned since the cutoff or not on disk is not its to
+// queue. The age walk then takes the rest, package URLs first.
+func TestQueueSweepFlagged(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	old, cutoff, recent := time.Date(2026, 5, 10, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	names := map[string]string{}
+	file := func(name, class, label string, purl, onDisk bool, scanned time.Time) {
+		t.Helper()
+		names[hexOf(digestOf(name))] = name
+		var nameID *int64
+		if purl {
+			id := int64(1)
+			nameID = &id
+		}
+		if _, err := st.pool.Exec(ctx, `WITH s AS (
+				INSERT INTO samples (sha256, label, name_id) VALUES ($1, $2::label, $3) RETURNING id),
+			sc AS (INSERT INTO scans (sample_id, scanned_at, ruleset) SELECT id, $5, 'r1' FROM s),
+			l AS (INSERT INTO locations (path, sample_id) SELECT 'pool/' || $6::text, id FROM s WHERE $7)
+			INSERT INTO verdicts (sample_id, formed_at, outcome, class, scanner_id, ruleset)
+			SELECT id, $5, 'ok', $4::class, $8, 'r1' FROM s`,
+			digestOf(name), label, nameID, class, scanned, name, onDisk, atomscan); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Written out of rank order, so sample ids do not give the order away.
+	file("benign", "benign", "unknown", false, true, old)
+	file("suspicious bad", "suspicious", "bad", false, true, old)
+	file("suspicious", "suspicious", "unknown", false, true, old)
+	file("suspicious good purl", "suspicious", "good", true, true, old)
+	file("suspicious sighted purl", "suspicious", "sighted", true, true, old)
+	file("hostile bad", "hostile", "bad", false, true, old)
+	file("hostile", "hostile", "unknown", false, true, old)
+	file("hostile bad purl", "hostile", "bad", true, true, old)
+	file("hostile purl", "hostile", "unknown", true, true, old)
+	file("hostile purl 2", "hostile", "unknown", true, true, old)
+	file("benign purl", "benign", "good", true, true, old)
+	file("scanned since", "hostile", "unknown", true, true, recent)
+	file("not on disk", "hostile", "unknown", true, false, old)
+
+	// A page of one, so each statement queues at most one file and the order
+	// they are queued in is the order of the walk.
+	var order []string
+	seen := map[string]bool{}
+	walk := func(sweep func(context.Context, SweepCursor, time.Time, int) (SweepCursor, int64, error)) {
+		t.Helper()
+		for after, statements := (SweepCursor{}), 0; ; statements++ {
+			next, _, err := sweep(ctx, after, cutoff, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for sha := range priorities(ctx, t, st) {
+				if !seen[sha] {
+					seen[sha] = true
+					order = append(order, names[sha])
+				}
+			}
+			if after = next; after == (SweepCursor{}) {
+				return
+			}
+			if statements > 100 {
+				t.Fatal("the sweep never finished its pass")
+			}
+		}
+	}
+	walk(st.SweepFlagged)
+	want := []string{
+		"hostile purl", "hostile purl 2", "hostile", "suspicious sighted purl", "suspicious",
+		"hostile bad purl", "hostile bad", "suspicious good purl", "suspicious bad",
+	}
+	if !slices.Equal(order, want) {
+		t.Errorf("flagged walk queued in order %q, want %q", order, want)
+	}
+	walk(st.SweepStale)
+	if want = append(want, "benign purl", "benign"); !slices.Equal(order, want) {
+		t.Errorf("then the age walk: queued in order %q, want %q", order, want)
+	}
+	for sha, p := range priorities(ctx, t, st) {
+		if p != QueueStale {
+			t.Errorf("%s queued at %d, want QueueStale", names[sha], p)
+		}
+	}
+
+	// A file already queued keeps its place, and is not counted again.
+	if _, queued, err := st.SweepFlagged(ctx, SweepCursor{}, cutoff, 100); err != nil || queued != 0 {
+		t.Errorf("second pass queued %d, %v; want nothing new", queued, err)
+	}
+	if _, _, err := st.SweepFlagged(ctx, SweepCursor{Rank: len(flaggedRanks)}, cutoff, 100); err == nil {
+		t.Error("a cursor past the last flagged rank was accepted")
+	}
+	if _, _, err := st.SweepStale(ctx, SweepCursor{Rank: len(staleRanks)}, cutoff, 100); err == nil {
+		t.Error("a cursor past the last age rank was accepted")
+	}
 }
 
 // A worker that cannot run some file types must not be shown them: they would

@@ -54,9 +54,10 @@ const goZips = `FROM names n
 // match in total, ignoring limit.
 //
 // QueueRequested, the priority of a rescan an operator asked for, because
-// QueueRepair sits below first scans, which are never empty: queued there
-// these would never be handed out. The limit is what keeps a request this
-// high from crowding first scans out for long.
+// QueueRepair sits below first scans and gets only a share of each batch,
+// spent on every archive holding a file that got worse: queued there these
+// would wait behind all of them. The limit is what keeps a request this high
+// from crowding first scans out for long.
 //
 // A candidate is on disk (there is something to scan), not already queued,
 // and has a scans row, which also makes it top level: members have none.

@@ -1211,11 +1211,15 @@ func tierLabel(tier string) string {
 	case tierUnanalyzed:
 		return "Never analyzed, oldest first"
 	case tierRepair:
-		return "Repair (missing members / litmus)"
+		return "Archives holding a file that got worse"
+	case tierRepairIdle:
+		return "Repairs, with nothing else to do"
 	case tierMissingLLM:
 		return "Fired, but no LLM rationale"
 	case tierRescanAge:
-		return "Analysis older than the rescan age"
+		return "Analysis older than the rescan age, flagged first"
+	case tierRescanIdle:
+		return "Older analysis, with nothing else to do"
 	default:
 		return tier
 	}

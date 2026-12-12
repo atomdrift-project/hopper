@@ -1909,6 +1909,10 @@ const (
 	tierRepair           = "repair"
 	tierRescanAge        = "rescan_age"
 	tierMissingLLM       = "missing_llm"
+	// Repairs and rescans by age offered after every other tier: the room a
+	// worker has left once repair and rescan_age have taken their shares.
+	tierRepairIdle = "repair_idle"
+	tierRescanIdle = "rescan_idle"
 )
 
 // stampTier labels each claimed job with the tier it came from. The tier is
@@ -1980,7 +1984,7 @@ const tierWindowMinutes = 15
 func claimTierOrder() []string {
 	return []string{
 		tierSighted, tierUpload, tierCompromised, tierForcedRescan, tierMissingLLM,
-		tierBigArchive, tierUnanalyzedNewest, tierUnanalyzed, tierRepair, tierRescanAge,
+		tierBigArchive, tierRepair, tierRescanAge, tierUnanalyzedNewest, tierUnanalyzed, tierRepairIdle, tierRescanIdle,
 	}
 }
 
