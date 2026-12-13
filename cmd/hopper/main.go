@@ -3402,8 +3402,10 @@ func cmdReopenAcquisitions(ctx context.Context) error {
 // --good-with-hostile it queues good archives holding a hostile file, last
 // scanned before --before (store.QueueGoodWithHostile). With --type it queues labeled files of one type
 // scanned before --before (store.QueueStaleType). With --purl it queues the
-// files whose package URL starts with a prefix, optionally only those of one
-// --class, --label or not scanned since --before (store.QueuePurl). For an interactive,
+// files whose package URL starts with a prefix (--has-purl: any package URL),
+// optionally only those of one --class, --label or none (--unlabeled), not
+// scanned since --before, or that no sighting names (--unsighted)
+// (store.QueuePurl). For an interactive,
 // ahead-of-new rescan of a single file, use prism's per-file rescan button
 // (POST /v1/work/rescan).
 func cmdRescan(ctx context.Context) error {
@@ -3424,17 +3426,29 @@ func cmdRescan(ctx context.Context) error {
 	purl := f.String("purl", "",
 		"queue files whose versionless package URL starts with this, e.g. pkg:pypi/litellm "+
 			"(a plain prefix: also matches pkg:pypi/litellm-proxy), as operator rescans in the verdict store")
-	class := f.String("class", "", "with --purl: only files atomscan rates hostile, suspicious or flagged (either) (default: any)")
-	label := f.String("label", "", "with --go-modules, --type or --purl: only files with this label, e.g. bad (default: any)")
+	hasPurl := f.Bool("has-purl", false, "like --purl, for every file with a package URL")
+	unsighted := f.Bool("unsighted", false, "with --purl or --has-purl: only files no sighting names, by digest or by release")
+	unlabeled := f.Bool("unlabeled", false, "with --purl or --has-purl: only files no person has labeled (unknown or sighted); not with --label")
+	class := f.String("class", "", "with --purl or --has-purl: only files atomscan rates hostile, suspicious or flagged (either) (default: any)")
+	label := f.String("label", "", "with --go-modules, --type, --purl or --has-purl: only files with this label, e.g. bad (default: any)")
 	storeSchema := f.String("store", "verdict", "schema holding the verdict tables")
 	dryRun := f.Bool("dry-run", false, "with --go-modules, --type, --good-with-hostile or --purl: count matching rows without queueing them")
 	parseFlags(f, os.Args[2:])
 
+	if *hasPurl {
+		if *purl != "" {
+			return errors.New("rescan: pass --purl or --has-purl, not both")
+		}
+		*purl = "pkg:"
+	}
 	if *purl != "" {
 		if *goModules || *goodWithHostile || *staleType != "" {
-			return errors.New("rescan: --purl takes none of --go-modules, --good-with-hostile or --type")
+			return errors.New("rescan: --purl and --has-purl take none of --go-modules, --good-with-hostile or --type")
 		}
-		q := store.PurlRescan{Prefix: *purl, Class: *class, Label: *label, Limit: *limit}
+		q := store.PurlRescan{
+			Prefix: *purl, Class: *class, Label: *label, Limit: *limit,
+			Unlabeled: *unlabeled, Unsighted: *unsighted,
+		}
 		if flagWasSet(f, "before") {
 			cutoff, err := rescanCutoff(*before, *limit, *dryRun)
 			if err != nil {
@@ -3447,26 +3461,10 @@ func cmdRescan(ctx context.Context) error {
 			return err
 		}
 		defer pool.Close()
-		n, err := st.QueuePurl(ctx, q, *dryRun)
-		if err != nil {
-			return err
-		}
-		msg := "queued package files as operator rescans"
-		if *dryRun {
-			msg = "package rescan dry-run"
-			writeStdoutf("%d file(s) match %s; re-run without --dry-run to queue them\n", n, q.Prefix)
-		} else {
-			writeStdoutf("queued %d file(s) matching %s for rescan\n", n, q.Prefix)
-		}
-		attrs := []any{"files", n, "dry_run", *dryRun, "purl", q.Prefix, "class", q.Class, "label", q.Label, "limit", q.Limit}
-		if !q.Before.IsZero() {
-			attrs = append(attrs, "before", q.Before.Format(time.RFC3339))
-		}
-		slog.Log(ctx, levelNotice, msg, attrs...)
-		return nil
+		return rescanPurl(ctx, st, q, *dryRun)
 	}
-	if *class != "" {
-		return errors.New("rescan: --class needs --purl")
+	if *class != "" || *unsighted || *unlabeled {
+		return errors.New("rescan: --class, --unsighted and --unlabeled need --purl or --has-purl")
 	}
 
 	if *goodWithHostile {
@@ -3588,6 +3586,30 @@ func rescanStaleType(ctx context.Context, st *store.Store, fileType, before, lab
 	}
 	slog.Log(ctx, levelNotice, "queued stale files as operator rescans",
 		"type", fileType, "queued", n, "limit", limit, "label", label, "before", cutoff.Format(time.RFC3339))
+	return nil
+}
+
+// rescanPurl runs rescan --purl and --has-purl.
+func rescanPurl(ctx context.Context, st *store.Store, q store.PurlRescan, dryRun bool) error {
+	n, err := st.QueuePurl(ctx, q, dryRun)
+	if err != nil {
+		return err
+	}
+	msg := "queued package files as operator rescans"
+	if dryRun {
+		msg = "package rescan dry-run"
+		writeStdoutf("%d file(s) match %s; re-run without --dry-run to queue them\n", n, q.Prefix)
+	} else {
+		writeStdoutf("queued %d file(s) matching %s for rescan\n", n, q.Prefix)
+	}
+	attrs := []any{
+		"files", n, "dry_run", dryRun, "purl", q.Prefix, "class", q.Class, "label", q.Label,
+		"unlabeled", q.Unlabeled, "unsighted", q.Unsighted, "limit", q.Limit,
+	}
+	if !q.Before.IsZero() {
+		attrs = append(attrs, "before", q.Before.Format(time.RFC3339))
+	}
+	slog.Log(ctx, levelNotice, msg, attrs...)
 	return nil
 }
 

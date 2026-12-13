@@ -223,6 +223,10 @@ filename guesses. Only npm documents are understood today.
 # (hostile, suspicious, or flagged for either), ahead of first scans:
 ./hopper rescan --db "$DATABASE_URL" --purl pkg:pypi/litellm --dry-run
 ./hopper rescan --db "$DATABASE_URL" --purl pkg:pypi/litellm --class hostile
+# Every package file atomscan rates hostile that no sighting corroborates:
+./hopper rescan --db "$DATABASE_URL" --has-purl --unsighted --class hostile --dry-run
+# ... and only those no person has labeled yet (unknown or sighted):
+./hopper rescan --db "$DATABASE_URL" --has-purl --unsighted --unlabeled --class hostile --dry-run
 
 # Relabel by SHA-256. The master moves the bytes into the corrected pool
 # bucket and flips the label in one operation; nothing is uploaded.
