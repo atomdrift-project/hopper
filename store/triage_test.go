@@ -270,6 +270,26 @@ func TestTriageWindowed(t *testing.T) {
 			want: []string{"fresh unknown", "fresh good"},
 		},
 		{
+			queue: "review-72h",
+			files: []*fixture{
+				with(base("loose newest", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 1 * hour }),
+				with(base("package older", "unknown"), func(f *fixture) {
+					f.atomscan = "hostile"
+					f.created = 40 * hour
+					f.pkg = "pkg:npm/older"
+					f.version = "1.0.0"
+				}),
+				with(base("loose older", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 20 * hour }),
+				with(base("package newer", "unknown"), func(f *fixture) {
+					f.atomscan = "hostile"
+					f.created = 10 * hour
+					f.pkg = "pkg:npm/newer"
+					f.version = "1.0.0"
+				}),
+			},
+			want: []string{"package newer", "package older", "loose newest", "loose older"},
+		},
+		{
 			queue: "review-30d",
 			files: []*fixture{
 				with(base("older", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 5 * 24 * hour }),
@@ -283,6 +303,19 @@ func TestTriageWindowed(t *testing.T) {
 				report(ctx, t, st, "judged while fresh", "review-72h", 30*hour)
 			},
 			want: []string{"older", "last month"},
+		},
+		{
+			queue: "review-30d",
+			files: []*fixture{
+				with(base("loose newer", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 5 * 24 * hour }),
+				with(base("package older", "unknown"), func(f *fixture) {
+					f.atomscan = "hostile"
+					f.created = 20 * 24 * hour
+					f.pkg = "pkg:npm/older"
+					f.version = "1.0.0"
+				}),
+			},
+			want: []string{"package older", "loose newer"},
 		},
 	} {
 		t.Run(tc.queue, func(t *testing.T) {

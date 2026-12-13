@@ -270,6 +270,9 @@ const (
 		WHERE true`
 
 	newest = ` ORDER BY s.created_at DESC, s.id DESC`
+	// purlFirst: files named by a package URL, then newest.
+	purlFirst = ` ORDER BY EXISTS (SELECT 1 FROM names n WHERE n.id = s.name_id AND starts_with(n.name, 'pkg:')) DESC,
+		s.created_at DESC, s.id DESC`
 	// repair: files no sighting names first; nobody else will catch them.
 	repair = ` ORDER BY named(s.sha256, s.name_id, s.version), s.created_at DESC, s.id DESC`
 	stale  = ` ORDER BY sc.scanned_at, s.id`
@@ -318,8 +321,8 @@ func popularOnly(q triageQueue) triageQueue {
 // the originating request was benign under its active override. Other queues
 // keep their original scan/floor/LLM admission population. where tests the
 // rows the pick joins (s, sc, a); probes is the rest of the queue's test,
-// run once per candidate (see fenced).
-func defaultHostileWindow(window time.Duration, where, probes string) triageQueue {
+// run once per candidate (see fenced); order ranks the survivors.
+func defaultHostileWindow(window time.Duration, where, probes, order string) triageQueue {
 	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 		return sel.ids(ctx, st, `SELECT s.id`+fenced(`SELECT s.id FROM verdicts a
 				JOIN scans sc ON sc.sample_id = a.sample_id
@@ -327,7 +330,7 @@ func defaultHostileWindow(window time.Duration, where, probes string) triageQueu
 				WHERE a.scanner_id = 1 AND `+defaultClassSQL("a", "")+` = 'hostile'
 				  AND `+defaultClassSQL("a", "")+` <> 'benign'
 				  AND sc.scanned_at > now() - $4::interval AND `+where)+`
-			AND `+triageShared+` AND `+triageServable+` AND `+probes+newest+` LIMIT $3`,
+			AND `+triageShared+` AND `+triageServable+` AND `+probes+order+` LIMIT $3`,
 			window)
 	}
 }
@@ -414,15 +417,18 @@ var triageQueues = map[string]triageQueue{
 		                      AND coalesce(lv.summary->>'reason', '') <> '')
 		         THEN NOT named(s.sha256, s.name_id, s.version)
 		         ELSE sc.scanned_at <= now() - interval '`+falloutDescribeHeadStart+`' END
-		AND `+hostileReviewOpen),
+		AND `+hostileReviewOpen, newest),
 
 	// review-72h and review-30d: prism's /review list -- atomscan calls it
 	// hostile and it is not labelled bad -- split at reviewWindow by creation.
 	// Outside any archive; a report from either, or from fallout, retires a
 	// file for good.
-	"review-72h": defaultHostileWindow(reviewWindow, hostileReview, hostileReviewOpen),
+	// review-72h and review-30d work package releases (a PURL name) before loose files:
+	// threat-feed hashes dominate its head by volume, and a package is the
+	// one a fix can be published against.
+	"review-72h": defaultHostileWindow(reviewWindow, hostileReview, hostileReviewOpen, purlFirst),
 	"review-30d": defaultHostileWindow(reviewFreshness, hostileReview+
-		fmt.Sprintf(` AND s.created_at <= now() - interval '%d hours'`, int(reviewWindow.Hours())), hostileReviewOpen),
+		fmt.Sprintf(` AND s.created_at <= now() - interval '%d hours'`, int(reviewWindow.Hours())), hostileReviewOpen, purlFirst),
 
 	"fp-trait":      fpTrait,
 	"version-drift": versionDrift,
