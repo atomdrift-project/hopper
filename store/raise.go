@@ -68,7 +68,10 @@ type Cited struct {
 // scanned are. A reference back to the file itself cannot raise it. Files are
 // walked through contents to raiseDepth levels. A file
 // labelled good never raises: the label is the brake on a false positive in a
-// popular package, which would otherwise make every declarer hostile.
+// popular package, which would otherwise make every declarer hostile. Nor
+// does one labelled dual-use by detection alone: a review found the tool's
+// uses legitimate as well as malicious, and a file that uses it is judged by
+// what its own code does. The ledger may still convict either (Cited).
 func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
 	var raised Raised
 	var err error
@@ -85,7 +88,7 @@ func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
 			FROM verdicts v
 			JOIN samples s ON s.id = v.sample_id
 			LEFT JOIN names n ON n.id = s.name_id
-			WHERE v.scanner_id = $2 AND `+raiseHostile+` AND v.sample_id = ANY ($1) AND s.label <> 'good'
+			WHERE v.scanner_id = $2 AND `+raiseHostile+` AND v.sample_id = ANY ($1) AND `+raiseLabel+`
 			ORDER BY s.sha256
 			LIMIT $3`, reach, atomscan, raiseRaised+1)
 		if err != nil {
@@ -123,6 +126,10 @@ func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
 // raiseHostile is the conviction gate for detections, not for ledger claims.
 var raiseHostile = hostileSQL("v")
 
+// raiseLabel is the review gate for detections, on a samples row aliased s:
+// a file labelled good or dual-use does not raise by what atomscan found.
+const raiseLabel = `s.label NOT IN ('good', 'dual-use')`
+
 // hostileSQL says whether the atomscan verdict row alias is hostile.
 func hostileSQL(alias string) string {
 	return `(CASE WHEN ` + alias + `.summary ? 'cutoff'
@@ -135,17 +142,17 @@ func hostileTargets(scanner string) string {
 	verdict := ` JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = ` + scanner + ` AND ` + raiseHostile
 	return `SELECT s.id, s.sha256, v.fires_at
 					FROM samples s` + verdict + `
-					WHERE r.kind <> 'url_fetch' AND s.name_id = r.name_id AND s.version = r.version AND s.label <> 'good'
+					WHERE r.kind <> 'url_fetch' AND s.name_id = r.name_id AND s.version = r.version AND ` + raiseLabel + `
 					UNION ALL
 					SELECT s.id, s.sha256, v.fires_at
 					FROM (SELECT id, sha256, label FROM samples
 					      WHERE r.kind = 'url_fetch' AND name_id = r.name_id AND version = r.version
 					      ORDER BY id DESC LIMIT 1) s` + verdict + `
-					WHERE s.label <> 'good'
+					WHERE ` + raiseLabel + `
 					UNION ALL
 					SELECT s.id, s.sha256, v.fires_at
 					FROM samples s` + verdict + `
-					WHERE r.kind = 'url_fetch' AND s.sha256 = r.fetched AND s.label <> 'good'`
+					WHERE r.kind = 'url_fetch' AND s.sha256 = r.fetched AND ` + raiseLabel
 }
 
 // raisingRefs returns the references of file id that resolve to something
@@ -309,7 +316,9 @@ func (r *Record) RaiseBy(raised *Raised) {
 // cited returns the references of file id and the files in reach that the
 // ledger names, with their rows, leaving out what by already holds: a file
 // atomscan holds hostile raises as it is. A file labelled good is left out,
-// as it is from By, and so is a reference a review cleared.
+// as it is from By, and so is a reference a review cleared. One labelled
+// dual-use is kept: the review weighed what the tool does, not a report
+// that it was compromised.
 func (st *Store) cited(ctx context.Context, id int64, reach []int64, by []Raiser) ([]Cited, error) {
 	raised := map[string]bool{}
 	for _, r := range by {

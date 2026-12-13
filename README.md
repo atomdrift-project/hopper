@@ -219,6 +219,10 @@ filename guesses. Only npm documents are understood today.
 ./hopper rescan --db "$DATABASE_URL" --go-modules --dry-run
 ./hopper rescan --db "$DATABASE_URL" --go-modules --limit 1000
 ./hopper rescan --db "$DATABASE_URL" --good-with-hostile --before 2026-12-11 --dry-run
+# Files whose package URL starts with a prefix, optionally only flagged ones
+# (hostile, suspicious, or flagged for either), ahead of first scans:
+./hopper rescan --db "$DATABASE_URL" --purl pkg:pypi/litellm --dry-run
+./hopper rescan --db "$DATABASE_URL" --purl pkg:pypi/litellm --class hostile
 
 # Relabel by SHA-256. The master moves the bytes into the corrected pool
 # bucket and flips the label in one operation; nothing is uploaded.

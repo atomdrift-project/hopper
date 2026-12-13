@@ -568,6 +568,10 @@ What has to be true before this is built, none of it in the addendum:
   - The `good`-label brake applies to every raiser, not only releases: a URL's
     newest file or a member labelled good does not raise either. The label
     says the bytes are known good; where they were found does not change that.
+  - A raiser labelled `dual-use` does not raise by detection either: the
+    review found legitimate uses for the tool, and a file that depends on or
+    bundles it is judged by its own code. The ledger can still convict it
+    (a compromised release), so it stays among the cited.
   - A URL raises when the newest file held under its name is hostile, or the
     bytes it served when scanned (`fetched`) are. An older hostile file under
     the URL does not.

@@ -3401,7 +3401,9 @@ func cmdReopenAcquisitions(ctx context.Context) error {
 // whose last scan predates scan's go_module type (rescanGoModules). With
 // --good-with-hostile it queues good archives holding a hostile file, last
 // scanned before --before (store.QueueGoodWithHostile). With --type it queues labeled files of one type
-// scanned before --before (store.QueueStaleType). For an interactive,
+// scanned before --before (store.QueueStaleType). With --purl it queues the
+// files whose package URL starts with a prefix, optionally only those of one
+// --class, --label or not scanned since --before (store.QueuePurl). For an interactive,
 // ahead-of-new rescan of a single file, use prism's per-file rescan button
 // (POST /v1/work/rescan).
 func cmdRescan(ctx context.Context) error {
@@ -3411,17 +3413,58 @@ func cmdRescan(ctx context.Context) error {
 		"queue Go-named files still typed zip, scanned before go_module was recognized, as operator rescans in the verdict store")
 	goodWithHostile := f.Bool("good-with-hostile", false,
 		"queue good archives holding a hostile file, last scanned before --before (required), as operator rescans in the verdict store")
-	limit := f.Int("limit", 1000, "with --go-modules, --type or --good-with-hostile: queue at most this many files, newest first")
+	limit := f.Int("limit", 1000, "with --go-modules, --type, --good-with-hostile or --purl: queue at most this many files, newest first")
 	before := f.String("before", store.GoModuleRollout.Format(time.DateOnly),
 		"with --go-modules: queue only files last scanned before this, RFC3339 or YYYY-MM-DD "+
-			"(default: when the fleet came to recognize go_module); keep it fixed across runs")
+			"(default: when the fleet came to recognize go_module); keep it fixed across runs; "+
+			"optional with --purl, to skip files scanned since")
 	staleType := f.String("type", "",
 		"queue labeled top-level files of this file_type last scanned before --before (required), "+
 			"as operator rescans in the verdict store, so training reads their current traits")
-	label := f.String("label", "", "with --go-modules or --type: only files with this label, e.g. bad (default: any)")
+	purl := f.String("purl", "",
+		"queue files whose versionless package URL starts with this, e.g. pkg:pypi/litellm "+
+			"(a plain prefix: also matches pkg:pypi/litellm-proxy), as operator rescans in the verdict store")
+	class := f.String("class", "", "with --purl: only files atomscan rates hostile, suspicious or flagged (either) (default: any)")
+	label := f.String("label", "", "with --go-modules, --type or --purl: only files with this label, e.g. bad (default: any)")
 	storeSchema := f.String("store", "verdict", "schema holding the verdict tables")
-	dryRun := f.Bool("dry-run", false, "with --go-modules, --type or --good-with-hostile: count matching rows without queueing them")
+	dryRun := f.Bool("dry-run", false, "with --go-modules, --type, --good-with-hostile or --purl: count matching rows without queueing them")
 	parseFlags(f, os.Args[2:])
+
+	if *purl != "" {
+		if *goModules || *goodWithHostile || *staleType != "" {
+			return errors.New("rescan: --purl takes none of --go-modules, --good-with-hostile or --type")
+		}
+		q := store.PurlRescan{Prefix: *purl, Class: *class, Label: *label, Limit: *limit}
+		if flagWasSet(f, "before") {
+			cutoff, err := rescanCutoff(*before, *limit, *dryRun)
+			if err != nil {
+				return err
+			}
+			q.Before = cutoff
+		}
+		st, pool, err := openExistingStore(ctx, databaseDSN(*dsn), *storeSchema)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		n, err := st.QueuePurl(ctx, q, *dryRun)
+		if err != nil {
+			return err
+		}
+		msg := "queued package files as operator rescans"
+		if *dryRun {
+			msg = "package rescan dry-run"
+		}
+		attrs := []any{"files", n, "dry_run", *dryRun, "purl", q.Prefix, "class", q.Class, "label", q.Label, "limit", q.Limit}
+		if !q.Before.IsZero() {
+			attrs = append(attrs, "before", q.Before.Format(time.RFC3339))
+		}
+		slog.Log(ctx, levelNotice, msg, attrs...)
+		return nil
+	}
+	if *class != "" {
+		return errors.New("rescan: --class needs --purl")
+	}
 
 	if *goodWithHostile {
 		if *goModules || *staleType != "" || *label != "" {
@@ -3474,7 +3517,7 @@ func cmdRescan(ctx context.Context) error {
 
 	// Single files, by digest: queued as the API's rescan request queues them.
 	if f.NArg() == 0 {
-		return errors.New("rescan: pass --go-modules, --type, --good-with-hostile, or one or more SHA-256 arguments")
+		return errors.New("rescan: pass --go-modules, --type, --good-with-hostile, --purl, or one or more SHA-256 arguments")
 	}
 	sums := make([][]byte, f.NArg())
 	for i, arg := range f.Args() {

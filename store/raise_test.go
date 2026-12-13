@@ -97,6 +97,14 @@ func TestRaise(t *testing.T) {
 	judge(ctx, t, st, "served bytes", "hostile", 11, nil, nil)
 	judge(ctx, t, st, "bad script", "hostile", 2, nil, nil)
 	judge(ctx, t, st, "nested", "benign", -1, []string{"bad script"}, nil)
+	release(ctx, t, st, "exploit kit 1.0.0", "pkg:npm/exploit-kit", "1.0.0", "dual-use")
+	judge(ctx, t, st, "exploit kit 1.0.0", "hostile", 5, nil, nil) // reviewed tooling
+	release(ctx, t, st, "mixed reviewed", "pkg:npm/mixed", "1.0.0", "dual-use")
+	judge(ctx, t, st, "mixed reviewed", "hostile", 5, nil, nil)
+	release(ctx, t, st, "mixed unreviewed", "pkg:npm/mixed", "1.0.0", "")
+	judge(ctx, t, st, "mixed unreviewed", "hostile", 6, nil, nil)
+	release(ctx, t, st, "bundled tool", "", "", "dual-use")
+	judge(ctx, t, st, "bundled tool", "hostile", 5, nil, nil)
 
 	for _, tc := range []struct {
 		name    string
@@ -120,6 +128,21 @@ func TestRaise(t *testing.T) {
 			name: "a release labelled good does not, though atomscan holds it hostile",
 			refs: []map[string]any{{"kind": "dependency", "name": "pkg:npm/popular", "version": "2.0.0"}},
 			own:  -1,
+		},
+		{
+			name: "a release labelled dual-use does not, though atomscan holds it hostile",
+			refs: []map[string]any{{"kind": "dependency", "name": "pkg:npm/exploit-kit", "version": "1.0.0"}},
+			own:  -1,
+		},
+		{
+			name: "a release raises by its unreviewed hostile file when another is dual-use",
+			refs: []map[string]any{{"kind": "dependency", "name": "pkg:npm/mixed", "version": "1.0.0"}},
+			own:  -1, want: []string{"dependency:pkg:npm/mixed@1.0.0"}, level: 6,
+		},
+		{
+			name:    "a contained file labelled dual-use does not",
+			members: []string{"bundled tool"},
+			own:     -1,
 		},
 		{
 			name: "a command naming a hostile release raises",
@@ -173,6 +196,19 @@ func TestRaise(t *testing.T) {
 		_, raised := raise(ctx, t, st, "holder of nested")
 		if len(raised.By) != 1 || raised.By[0].Path != "package/nested!!package/bad script" {
 			t.Errorf("raised by %+v, want bad script at package/nested!!package/bad script", raised.By)
+		}
+	})
+
+	t.Run("the ledger can still convict a release labelled dual-use", func(t *testing.T) {
+		judge(ctx, t, st, "declarer of exploit kit", "benign", -1, nil,
+			[]map[string]any{{"kind": "dependency", "name": "pkg:npm/exploit-kit", "version": "1.0.0"}})
+		if _, err := st.pool.Exec(ctx, `INSERT INTO sightings (source, subject, operator, affected, claim, basis)
+			VALUES ('test', 'pkg:npm/exploit-kit', 'test', '1.0.0', 'malicious', 'hosted')`); err != nil {
+			t.Fatal(err)
+		}
+		_, raised := raise(ctx, t, st, "declarer of exploit kit")
+		if len(raised.By) != 0 || len(raised.Cited) != 1 || raised.Cited[0].Name != "pkg:npm/exploit-kit" {
+			t.Errorf("raised by %v, cited %+v; want only the exploit kit cited", what(raised), raised.Cited)
 		}
 	})
 
