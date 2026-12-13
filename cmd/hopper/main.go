@@ -3404,8 +3404,8 @@ func cmdReopenAcquisitions(ctx context.Context) error {
 // scanned before --before (store.QueueStaleType). With --purl it queues the
 // files whose package URL starts with a prefix (--has-purl: any package URL),
 // optionally only those of one --class, --label or none (--unlabeled), not
-// scanned since --before, or that no sighting names (--unsighted)
-// (store.QueuePurl). For an interactive,
+// scanned since --before or within --min-age, or that no sighting names
+// (--unsighted) (store.QueuePurl). For an interactive,
 // ahead-of-new rescan of a single file, use prism's per-file rescan button
 // (POST /v1/work/rescan).
 func cmdRescan(ctx context.Context) error {
@@ -3428,6 +3428,8 @@ func cmdRescan(ctx context.Context) error {
 			"(a plain prefix: also matches pkg:pypi/litellm-proxy), as operator rescans in the verdict store")
 	hasPurl := f.Bool("has-purl", false, "like --purl, for every file with a package URL")
 	unsighted := f.Bool("unsighted", false, "with --purl or --has-purl: only files no sighting names, by digest or by release")
+	minAge := f.Duration("min-age", 0,
+		"with --purl or --has-purl: skip files scanned within this long, e.g. 48h; not with --before")
 	unlabeled := f.Bool("unlabeled", false, "with --purl or --has-purl: only files no person has labeled (unknown or sighted); not with --label")
 	class := f.String("class", "", "with --purl or --has-purl: only files atomscan rates hostile, suspicious or flagged (either) (default: any)")
 	label := f.String("label", "", "with --go-modules, --type, --purl or --has-purl: only files with this label, e.g. bad (default: any)")
@@ -3449,12 +3451,21 @@ func cmdRescan(ctx context.Context) error {
 			Prefix: *purl, Class: *class, Label: *label, Limit: *limit,
 			Unlabeled: *unlabeled, Unsighted: *unsighted,
 		}
-		if flagWasSet(f, "before") {
+		switch {
+		case flagWasSet(f, "before") && flagWasSet(f, "min-age"):
+			return errors.New("rescan: pass --before or --min-age, not both")
+		case flagWasSet(f, "before"):
 			cutoff, err := rescanCutoff(*before, *limit, *dryRun)
 			if err != nil {
 				return err
 			}
 			q.Before = cutoff
+		case flagWasSet(f, "min-age"):
+			if *minAge <= 0 {
+				return fmt.Errorf("rescan: --min-age must be positive, got %s", *minAge)
+			}
+			q.Before = time.Now().Add(-*minAge)
+		default: // any last scan
 		}
 		st, pool, err := openExistingStore(ctx, databaseDSN(*dsn), *storeSchema)
 		if err != nil {
@@ -3463,8 +3474,8 @@ func cmdRescan(ctx context.Context) error {
 		defer pool.Close()
 		return rescanPurl(ctx, st, q, *dryRun)
 	}
-	if *class != "" || *unsighted || *unlabeled {
-		return errors.New("rescan: --class, --unsighted and --unlabeled need --purl or --has-purl")
+	if *class != "" || *unsighted || *unlabeled || flagWasSet(f, "min-age") {
+		return errors.New("rescan: --class, --unsighted, --unlabeled and --min-age need --purl or --has-purl")
 	}
 
 	if *goodWithHostile {

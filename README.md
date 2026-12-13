@@ -227,6 +227,8 @@ filename guesses. Only npm documents are understood today.
 ./hopper rescan --db "$DATABASE_URL" --has-purl --unsighted --class hostile --dry-run
 # ... and only those no person has labeled yet (unknown or sighted):
 ./hopper rescan --db "$DATABASE_URL" --has-purl --unsighted --unlabeled --class hostile --dry-run
+# Skip anything scanned in the last two days:
+./hopper rescan --db "$DATABASE_URL" --purl pkg:pypi --unsighted --unlabeled --class hostile --min-age 48h
 
 # Relabel by SHA-256. The master moves the bytes into the corrected pool
 # bucket and flips the label in one operation; nothing is uploaded.
