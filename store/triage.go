@@ -237,7 +237,41 @@ func num(expr string) string {
 var (
 	floorHostile    = num("f.summary->'hostile'")    // crit 5 findings: legacy max_crit >= 5
 	floorSuspicious = num("f.summary->'suspicious'") // crit 4 findings
+
+	// findHostile and findSuspicious count the crit 5 and crit 4 findings a
+	// file has, which is what legacy max_crit and suspicious_count recorded.
+	// The floor row is NOT that record: scan writes one only when the floor is
+	// graver than the model's own class and so overrides it (trait_floor, "None
+	// means the floor had nothing to add"), so a file the model already calls
+	// hostile has the findings and no floor row. The 3 strongest findings ride
+	// on atomscan's verdict ("top"), strongest first, so "any crit 5" and "any
+	// crit 4" are exact there and a count saturates at 3. Queues that ask
+	// whether the rules found something read these; floorHostile and
+	// floorSuspicious ask only whether the floor overrode the model.
+	findHostile    = `greatest(` + floorHostile + `, ` + topCount(5) + `)`
+	findSuspicious = `greatest(` + floorSuspicious + `, ` + topCount(4) + `)`
 )
+
+// topCount counts atomscan's top findings (a) of exactly criticality crit.
+func topCount(crit int) string {
+	return `(SELECT count(*) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(a.summary->'top') = 'array'
+		THEN a.summary->'top' ELSE '[]'::jsonb END) t WHERE ` + num("t->'crit'") + ` = ` + strconv.Itoa(crit) + `)`
+}
+
+// unconvictedCap bounds the unconvicted-hostile pair. A queue's depth is its
+// selection counted with the page size lifted, so only a cap in the selection
+// keeps a depth under a thousand.
+const unconvictedCap = 900
+
+// capped holds a queue to its first max files, in the order it ranks them: the
+// page and the depth count both stop there, so the queue's population is the
+// best max, and the next best come in as those are worked.
+func capped(max int, q triageQueue) triageQueue {
+	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+		sel.n = min(sel.n, max)
+		return q(ctx, st, sel)
+	}
+}
 
 // popularPackage: s is a release of a package in popular_packages.
 const popularPackage = `EXISTS (SELECT 1 FROM names n JOIN popular_packages p ON p.purl_base = n.name WHERE n.id = s.name_id)`
@@ -365,14 +399,18 @@ func (st *Store) sampleIDs(ctx context.Context, query string, args ...any) ([]in
 }
 
 var (
-	unconvictedHostile    = `s.label IN ('good', 'unknown') AND ` + triageSettled + ` AND ` + floorHostile + ` >= 1`
-	unconvictedSuspicious = `s.label IN ('good', 'unknown') AND ` + triageSettled + ` AND ` + floorHostile + ` = 0 AND ` +
-		floorSuspicious + ` >= 2`
+	// strongest: files no sighting names first, as repair has it, then the most
+	// severe findings, then the newest.
+	strongest = ` ORDER BY named(s.sha256, s.name_id, s.version), ` + findHostile + ` DESC, ` + findSuspicious + ` DESC,
+		s.created_at DESC, s.id DESC`
+	unconvictedHostile    = `s.label IN ('good', 'unknown') AND ` + triageSettled + ` AND ` + findHostile + ` >= 1`
+	unconvictedSuspicious = `s.label IN ('good', 'unknown') AND ` + triageSettled + ` AND ` + findHostile + ` = 0 AND ` +
+		findSuspicious + ` >= 2`
 	popularOrder = ` ORDER BY (SELECT p.rank FROM names n JOIN popular_packages p ON p.purl_base = n.name WHERE n.id = s.name_id),
-		` + floorHostile + ` DESC, ` + floorSuspicious + ` DESC, s.id DESC`
+		` + findHostile + ` DESC, ` + findSuspicious + ` DESC, s.id DESC`
 	// popular: the floor convicts the release, or atomscan's own verdict does.
 	// popularOnly adds the package test.
-	popular = `s.label_source IS DISTINCT FROM 'conflict' AND (` + floorHostile + ` >= 1 OR ` + hostileSQL("a") + `)`
+	popular = `s.label_source IS DISTINCT FROM 'conflict' AND (` + findHostile + ` >= 1 OR ` + hostileSQL("a") + `)`
 )
 
 // popularPark retires a file whose hostile call has already been answered,
@@ -409,14 +447,19 @@ var hostileReview = hostileFresh + ` AND s.label <> 'bad'`
 var triageQueues = map[string]triageQueue{
 	// bad: labelled bad, and the floor does not convict: a miss to write
 	// traits for.
-	"bad": windowed(badWindow, `s.label = 'bad' AND `+triageSettled+` AND `+floorHostile+` = 0 AND `+floorSuspicious+` <= 1`+
+	"bad": windowed(badWindow, `s.label = 'bad' AND `+triageSettled+` AND `+findHostile+` = 0 AND `+findSuspicious+` <= 1`+
 		createdWithin(badCreated), newest),
 
 	// unconvicted: good or unknown files the floor convicts, cut by what a
 	// mistake costs. Their -stale twins take the oldest scan first.
-	"unconvicted-hostile":          windowed(hostileWindow, unconvictedHostile, repair),
+	//
+	// The hostile pair is capped (capped): since the findings, not the floor
+	// row, say what the rules found (findHostile), every unconvicted file the
+	// rules and the model agree on is in it, 2.5k a day more than the floor
+	// row showed. It keeps the strongest evidence.
+	"unconvicted-hostile":          capped(unconvictedCap, windowed(hostileWindow, unconvictedHostile, strongest)),
 	"unconvicted-suspicious":       windowed(suspiciousWindow, unconvictedSuspicious, repair),
-	"unconvicted-hostile-stale":    windowed(hostileWindow, unconvictedHostile, stale),
+	"unconvicted-hostile-stale":    capped(unconvictedCap, windowed(hostileWindow, unconvictedHostile, stale)),
 	"unconvicted-suspicious-stale": windowed(suspiciousWindow, unconvictedSuspicious, stale),
 
 	"discord": discord,
@@ -505,7 +548,7 @@ func popularHead(ctx context.Context, st *Store, sel triageSel) ([]int64, error)
 	// A dependency's label is read here, not from the cache, so clearing one
 	// takes it out at once.
 	return sel.ids(ctx, st, `WITH direct AS MATERIALIZED (
-			SELECT s.id, s.name_id, `+floorHostile+` < 1 AS parkable`+triageRecent+` AND `+popular+`
+			SELECT s.id, s.name_id, `+findHostile+` < 1 AS parkable`+triageRecent+` AND `+popular+`
 		), found AS (
 			SELECT d.id, p.rank, d.parkable
 			FROM direct d
@@ -525,7 +568,7 @@ func popularHead(ctx context.Context, st *Store, sel triageSel) ([]int64, error)
 		LEFT JOIN verdicts f ON f.sample_id = s.id AND f.scanner_id = 2
 		WHERE s.label_source IS DISTINCT FROM 'conflict' AND (NOT c.parkable OR `+popularPark+`)
 		  AND `+triageShared+` AND `+triageServable+`
-		ORDER BY c.rank, `+floorHostile+` DESC, `+floorSuspicious+` DESC, s.id DESC
+		ORDER BY c.rank, `+findHostile+` DESC, `+findSuspicious+` DESC, s.id DESC
 		LIMIT $3`,
 		popularWindow, deps, ranks)
 }
@@ -590,7 +633,7 @@ func (st *Store) popularDependencies(ctx context.Context) (ids []int64, ranks []
 func popularTail(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 	return sel.ids(ctx, st, `SELECT s.id`+fenced(`SELECT s.id`+triageRecent+` AND `+popular+`
 			AND sc.scanned_at <= now() - interval '24 hours'`)+`
-		AND `+triageShared+` AND `+triageServable+` AND (`+floorHostile+` >= 1 OR `+popularPark+`)`+popularOrder+`
+		AND `+triageShared+` AND `+triageServable+` AND (`+findHostile+` >= 1 OR `+popularPark+`)`+popularOrder+`
 		LIMIT $3`,
 		popularTailWindow)
 }
@@ -621,7 +664,7 @@ func fpTrait(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 	return sel.ids(ctx, st, `WITH win AS MATERIALIZED (
 			SELECT s.id, s.created_at, a.summary->'top' AS top`+triageRecent+`
 			  AND `+triageShared+` AND `+triageServable+` AND s.label = 'good' AND `+triageSettled+`
-			  AND `+floorHostile+` + `+floorSuspicious+` >= 1
+			  AND `+findHostile+` + `+findSuspicious+` >= 1
 			  AND coalesce(CASE WHEN jsonb_typeof(a.summary->'top') = 'array' THEN jsonb_array_length(a.summary->'top') END, 0) > 0
 			ORDER BY s.created_at DESC, s.id DESC LIMIT $5
 		), worst AS (
@@ -643,7 +686,7 @@ func versionDrift(ctx context.Context, st *Store, sel triageSel) ([]int64, error
 	return sel.ids(ctx, st, `WITH cand AS MATERIALIZED (
 			SELECT s.id, s.name_id, s.created_at`+triageRecent+`
 			  AND `+triageShared+` AND `+triageServable+` AND s.label IN ('good', 'unknown') AND `+triageSettled+`
-			  AND `+floorHostile+` + `+floorSuspicious+` >= 1 AND s.name_id IS NOT NULL
+			  AND `+findHostile+` + `+findSuspicious+` >= 1 AND s.name_id IS NOT NULL
 			  AND s.created_at > now() - $4::interval
 			ORDER BY s.created_at DESC, s.id DESC LIMIT $5
 		)
@@ -653,6 +696,8 @@ func versionDrift(ctx context.Context, st *Store, sel triageSel) ([]int64, error
 			WHERE p.name_id = cand.name_id AND p.id <> cand.id AND p.label = 'good'
 			  AND p.label_source IS DISTINCT FROM 'conflict' AND p.label_source IS DISTINCT FROM 'marker'
 			  AND NOT EXISTS (SELECT 1 FROM verdicts pf WHERE pf.sample_id = p.id AND pf.scanner_id = 2 AND pf.class <> 'benign')
+			  AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(pa.summary->'top') = 'array'
+			                  THEN pa.summary->'top' ELSE '[]'::jsonb END) pt WHERE `+num("pt->'crit'")+` >= 4)
 			  AND p.created_at <= cand.created_at AND (p.created_at < cand.created_at OR p.id < cand.id))
 		ORDER BY cand.created_at DESC, cand.id DESC LIMIT $3`,
 		createdWindow, driftCandidates)
@@ -683,7 +728,7 @@ func discord(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 			`+triageRecent+`
 			  AND `+triageShared+` AND `+triageServable+` AND `+triageSettled+`
 			  AND ((`+floorHostile+` >= 1 AND m.class = 'benign')
-			    OR (`+floorHostile+` = 0 AND `+floorSuspicious+` = 0 AND m.class = 'hostile'))
+			    OR (`+findHostile+` = 0 AND `+findSuspicious+` = 0 AND m.class = 'hostile'))
 			  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id AND r.report_type = 'highest')
 			  `+createdWithin(discordCreated)+`
 		), p AS (
@@ -770,7 +815,7 @@ func acquit(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 	return sel.ids(ctx, st, `SELECT s.id`+triageAll+`
 		  AND s.label = 'bad' AND jsonb_typeof(s.provenance) = 'object' AND NOT s.provenance ? 'feed'
 		  AND `+triageShared+` AND `+triageServable+` AND s.label_source IS DISTINCT FROM 'conflict'
-		  AND `+floorHostile+` >= 1 AND `+floorHostile+` + `+floorSuspicious+` >= 2
+		  AND `+findHostile+` >= 1 AND `+findHostile+` + `+findSuspicious+` >= 2
 		  AND s.created_at < now() - interval '72 hours'
 		  AND NOT named(s.sha256, s.name_id, s.version)
 		  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id AND r.report_type = 'acquit')`+newest+` LIMIT $3`)
@@ -788,7 +833,7 @@ func second(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 		WHERE n.id = s.name_id AND covers(g.affected, s.version))`
 	return sel.ids(ctx, st, `SELECT s.id`+triageAll+`
 		  AND s.label = 'good' AND s.cited AND `+triageShared+` AND `+triageServable+`
-		  AND NOT (`+floorHostile+` >= 1 OR `+floorHostile+` + `+floorSuspicious+` >= 2)
+		  AND NOT (`+findHostile+` >= 1 OR `+findHostile+` + `+findSuspicious+` >= 2)
 		  AND sc.scanned_at < now() - interval '24 hours'
 		  AND (EXISTS (SELECT 1 FROM `+cites+` c WHERE c.source = ANY ($4))
 		    OR (SELECT count(DISTINCT c.operator) FROM `+cites+` c) >= 2)
@@ -814,7 +859,7 @@ func review(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 		LEFT JOIN verdicts m ON m.sample_id = s.id AND m.scanner_id = 3
 		WHERE s.label = 'unknown' AND a.outcome = 'ok' AND `+triageSettled+` AND `+triageShared+`
 		ORDER BY CASE `+defaultClassSQL("a", "")+` WHEN 'hostile' THEN 0 WHEN 'suspicious' THEN 1 ELSE 2 END,
-		         `+floorHostile+` DESC, `+floorSuspicious+` DESC, `+num("m.summary->'prob'")+` DESC,
+		         `+findHostile+` DESC, `+findSuspicious+` DESC, `+num("m.summary->'prob'")+` DESC,
 		         s.created_at DESC, s.id DESC
 		LIMIT $3`)
 }

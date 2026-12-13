@@ -838,6 +838,73 @@ func TestTriageMultiSighted(t *testing.T) {
 	}
 }
 
+// scan writes a floor row only when the floor overrides the model, so a file
+// the model already calls hostile has its crit 5 findings in atomscan's top and
+// no floor row. Every queue that asks whether the rules found something reads
+// the findings, so it must not mistake that file for one the rules missed.
+func TestTriageFindingsWithoutFloorRow(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	const crit5 = `[{"id":"a","crit":5},{"id":"b","crit":5}]`
+	const crit4 = `[{"id":"c","crit":4}]`
+	hostile := func(bytes, label, top string) *fixture {
+		return with(base(bytes, label), func(f *fixture) {
+			f.atomscan, f.ml, f.mlFires, f.mlProb, f.top = "hostile", "hostile", 5, 0.99, top
+		})
+	}
+	names := world(ctx, t, st,
+		hostile("agreed bad", "bad", crit5),         // convicted by findings and model: no trait to write
+		hostile("silent bad", "bad", ""),            // nothing in the findings: a real miss
+		hostile("crit4 bad", "bad", crit4),          // one suspicious finding is still a miss
+		hostile("agreed unknown", "unknown", crit5), // rules and model agree, nobody convicted
+		hostile("silent unknown", "unknown", ""),    // model only
+	)
+	if got, want := queued(ctx, t, st, "bad", names...), []string{"crit4 bad", "silent bad"}; !sameSet(got, want) {
+		t.Errorf("bad %q, want %q: a file whose findings convict is not a trait miss", got, want)
+	}
+	if got, want := queued(ctx, t, st, "discord", names...), []string{"silent bad", "silent unknown"}; !sameSet(got, want) {
+		t.Errorf("discord %q, want %q: the model agreeing with the findings is not a disagreement", got, want)
+	}
+	for _, queue := range []string{"unconvicted-hostile"} {
+		if got := queued(ctx, t, st, queue, names...); !slices.Equal(got, []string{"agreed unknown"}) {
+			t.Errorf("%s %q, want the unlabelled file the findings convict", queue, got)
+		}
+	}
+}
+
+// sameSet reports whether a and b hold the same names, in any order.
+func sameSet(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
+}
+
+// The unconvicted-hostile pair is capped at unconvictedCap, best first: the
+// depth is the selection counted with the page size lifted, so only the cap
+// keeps it under a thousand.
+func TestTriageUnconvictedHostileCap(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	const top = `[{"id":"a","crit":5}]`
+	fs := make([]*fixture, 0, unconvictedCap+5)
+	for i := 0; i < unconvictedCap+5; i++ {
+		fs = append(fs, with(base(fmt.Sprintf("f%04d", i), "unknown"), func(f *fixture) {
+			f.atomscan, f.top, f.created = "hostile", top, time.Duration(72+i)*time.Minute
+		}))
+	}
+	world(ctx, t, st, fs...)
+	for _, queue := range []string{"unconvicted-hostile", "unconvicted-hostile-stale"} {
+		depth, capped, err := st.TriageDepth(ctx, queue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if depth != unconvictedCap || capped {
+			t.Errorf("%s depth %d (capped %v), want %d", queue, depth, capped, unconvictedCap)
+		}
+	}
+}
+
 func TestTriageConfusshion(t *testing.T) {
 	st := open(t)
 	ctx := t.Context()
