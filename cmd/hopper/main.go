@@ -3454,6 +3454,9 @@ func cmdRescan(ctx context.Context) error {
 		msg := "queued package files as operator rescans"
 		if *dryRun {
 			msg = "package rescan dry-run"
+			writeStdoutf("%d file(s) match %s; re-run without --dry-run to queue them\n", n, q.Prefix)
+		} else {
+			writeStdoutf("queued %d file(s) matching %s for rescan\n", n, q.Prefix)
 		}
 		attrs := []any{"files", n, "dry_run", *dryRun, "purl", q.Prefix, "class", q.Class, "label", q.Label, "limit", q.Limit}
 		if !q.Before.IsZero() {
