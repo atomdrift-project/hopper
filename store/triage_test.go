@@ -28,6 +28,7 @@ type fixture struct {
 	floor       []int         // hostile and suspicious counts; nil for no floor row
 	ml          string        // the model's class; "" for no ml row
 	mlFires     int
+	cutoff      int // atomscan's recorded model cutoff; 0 for none (the legacy 25)
 	mlProb      float64
 	llmReason   string
 }
@@ -63,6 +64,9 @@ func put(ctx context.Context, t *testing.T, st *Store, f *fixture) {
 	flagged := label == "bad"
 	if f.atomscan != "" {
 		summary := map[string]any{}
+		if f.cutoff > 0 {
+			summary["cutoff"] = f.cutoff
+		}
 		if f.top != "" {
 			summary["top"] = jsonOf(t, f.top)
 		}
@@ -448,9 +452,11 @@ func TestTriageOutliers(t *testing.T) {
 		})
 	}
 	names := world(ctx, t, st,
-		model("js 50", "good", "javascript", 50, 0.6),
+		model("js 20", "good", "javascript", 20, 0.6),
 		model("js 5", "good", "javascript", 5, 0.9),
-		model("py 7", "unknown", "python", 7, 0.8),
+		model("py 7", "good", "python", 7, 0.8),
+		model("unlabelled", "unknown", "python", 1, 0.99),
+		model("past the cutoff", "good", "python", 50, 0.99),
 		with(model("too new", "good", "python", 1, 0.99), func(f *fixture) { f.created = hour }),
 		model("reported", "good", "python", 2, 0.9),
 		model("missing", "good", "python", 3, 0.9),
@@ -459,8 +465,8 @@ func TestTriageOutliers(t *testing.T) {
 	)
 	report(ctx, t, st, "reported", "highest", 200*24*hour)
 	report(ctx, t, st, "missing", "missing", hour)
-	if got, want := queued(ctx, t, st, "highest", names...), []string{"js 5", "py 7", "js 50"}; !slices.Equal(got, want) {
-		t.Errorf("highest %q, want %q: the tightest per file type first, round by round", got, want)
+	if got, want := queued(ctx, t, st, "highest", names...), []string{"js 5", "py 7", "js 20"}; !slices.Equal(got, want) {
+		t.Errorf("highest %q, want %q: good files inside their cutoff, the tightest per file type first, round by round", got, want)
 	}
 	if got, want := queued(ctx, t, st, "lowest", names...), []string{"bad unsure"}; !slices.Equal(got, want) {
 		t.Errorf("lowest %q, want %q: a bad file the model is sure of is no miss", got, want)
@@ -540,7 +546,7 @@ func TestTriageOutliersOnePackageAtATime(t *testing.T) {
 	st := open(t)
 	ctx := t.Context()
 	release := func(bytes, pkg string, fires int) *fixture {
-		return with(base(bytes, "unknown"), func(f *fixture) {
+		return with(base(bytes, "good"), func(f *fixture) {
 			f.fileType, f.ml, f.mlFires, f.mlProb, f.pkg, f.version = "go_module", "hostile", fires, 0.9, pkg, bytes
 		})
 	}
@@ -549,11 +555,36 @@ func TestTriageOutliersOnePackageAtATime(t *testing.T) {
 		release("a v2", "pkg:golang/a", 2),
 		release("a v3", "pkg:golang/a", 3),
 		release("b v1", "pkg:golang/b", 9),
-		with(base("loose", "unknown"), func(f *fixture) { f.fileType, f.ml, f.mlFires, f.mlProb = "go_module", "hostile", 5, 0.9 }),
+		with(base("loose", "good"), func(f *fixture) { f.fileType, f.ml, f.mlFires, f.mlProb = "go_module", "hostile", 5, 0.9 }),
 	)
 	want := []string{"a v1", "loose", "b v1", "a v2", "a v3"}
 	if got := queued(ctx, t, st, "highest", names...); !slices.Equal(got, want) {
 		t.Errorf("highest %q, want %q: one release of each package, tightest first, before any second", got, want)
+	}
+}
+
+// highest ranks by how far inside its own cutoff a file sits, not by raw
+// fires_at, which means something only against the model that produced it.
+func TestTriageHighestRanksByCutoff(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	file := func(bytes, label string, cutoff, fires int) *fixture {
+		return with(base(bytes, label), func(f *fixture) {
+			f.fileType, f.ml, f.mlFires, f.mlProb, f.cutoff = "go_module", "suspicious", fires, 0.5, cutoff
+		})
+	}
+	names := world(ctx, t, st,
+		file("legacy 5", "good", 0, 5),         // no cutoff: the legacy 25, so 0.2
+		file("1500 at 600", "good", 1500, 600), // 0.4
+		file("6000 at 3000", "good", 6000, 3000),
+		file("1500 at 1000", "good", 1500, 1000), // 0.67, though 1000 < 3000
+		file("500 at 600", "good", 500, 600),     // past its own cutoff
+		file("legacy 30", "good", 0, 30),         // past the legacy 25
+		file("unlabelled", "unknown", 6000, 100), // sets no threshold
+	)
+	want := []string{"legacy 5", "1500 at 600", "6000 at 3000", "1500 at 1000"}
+	if got := queued(ctx, t, st, "highest", names...); !slices.Equal(got, want) {
+		t.Errorf("highest %q, want %q: good files inside their cutoff, nearest the top of it first", got, want)
 	}
 }
 

@@ -285,6 +285,13 @@ const (
 	stale  = ` ORDER BY sc.scanned_at, s.id`
 )
 
+// modelCutoff is the false-positive budget a's verdict was graded at, the one
+// defaultClassExpr compares fires_at to, with its legacy 25 where none was
+// recorded. A level means something only against the model that produced it:
+// pending verdicts carry cutoffs of 500, 1500 and 6000, so fires_at is compared
+// to this, not across files.
+const modelCutoff = `coalesce(CASE WHEN jsonb_typeof(a.summary->'cutoff') = 'number' THEN (a.summary->>'cutoff')::numeric END, 25)`
+
 // createdWithin tests that s was created within d, for a queue that holds its
 // files to a recent creation date rather than a recent scan.
 func createdWithin(d time.Duration) string {
@@ -451,7 +458,15 @@ var triageQueues = map[string]triageQueue{
 	// member that fires brings its archive here, as legacy collapsed members
 	// onto it.
 	// highest and discord honour each other's reports: see discord.
-	"highest": outlier(`s.label IN ('good', 'unknown')`, `m.fires_at`, highestWindow, false, "discord"),
+	//
+	// highest asks about BENIGN labels: the good files the model is surest of,
+	// because those labels set each route's threshold. Measured 2026-12-13, 94%
+	// of its reviews were of unlabelled files, which set none, and it ranked
+	// raw fires_at across eight rulesets whose median levels differ fourfold. So
+	// it takes good files only, at or inside the cutoff their own verdict was
+	// graded at (modelCutoff), ranked by how far inside it they sit.
+	"highest": outlier(`s.label = 'good' AND m.fires_at <= `+modelCutoff,
+		`m.fires_at::numeric / nullif(`+modelCutoff+`, 0)`, highestWindow, false, "discord"),
 	// lowest: bad files the model is least sure of, per file type, held to
 	// the ones it actually misses (lowestBand). Top-level files only: legacy
 	// also took bad members, which rule 8 mostly no longer creates.
