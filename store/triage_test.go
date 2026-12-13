@@ -175,6 +175,8 @@ func TestTriageWindowed(t *testing.T) {
 				with(base("under a marker", "bad"), func(f *fixture) { f.labelSource = "marker" }),
 				with(base("reported", "bad"), func(f *fixture) {}),
 				with(base("good", "good"), func(f *fixture) { f.atomscan = "suspicious" }),
+				// Rescanned today, but created past badCreated.
+				with(base("created long ago", "bad"), func(f *fixture) { f.created = 31 * 24 * hour }),
 			},
 			after: func(ctx context.Context, t *testing.T, st *Store) {
 				t.Helper()
@@ -217,6 +219,7 @@ func TestTriageWindowed(t *testing.T) {
 				with(base("model hostile, rules silent", "bad"), func(f *fixture) { f.ml = "hostile"; f.created = 80 * hour }),
 				with(base("both hostile", "bad"), func(f *fixture) { f.floor = []int{1, 0}; f.ml = "hostile" }),
 				with(base("model hostile, one crit 4", "bad"), func(f *fixture) { f.floor = []int{0, 1}; f.ml = "hostile" }),
+				with(base("model hostile, created long ago", "bad"), func(f *fixture) { f.ml = "hostile"; f.created = 31 * 24 * hour }),
 			},
 			want: []string{"rules hostile, model benign", "model hostile, rules silent"},
 		},
@@ -713,6 +716,45 @@ func TestTriageSighted(t *testing.T) {
 	}
 	if got, want := queued(ctx, t, st, "sighted-pinned", names...), []string{"a 1", "a 2", "a 3", "b 1", "r 1.0", "a 4"}; !slices.Equal(got, want) {
 		t.Errorf("sighted-pinned %q, want %q: three of a package per round", got, want)
+	}
+}
+
+// The sighted queue holds only claims first seen within sightedWindow, and
+// only files atomscan does not already call hostile.
+func TestTriageSightedWindowAndClass(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	in := func(bytes, class string) *fixture {
+		return with(base(bytes, "unknown"), func(f *fixture) { f.atomscan = class })
+	}
+	names := world(ctx, t, st,
+		in("recent benign", "benign"),
+		in("recent suspicious", "suspicious"),
+		in("recent hostile", "hostile"),
+		in("stale benign", "benign"),
+		in("fresh and stale claim", "benign"),
+	)
+	now := time.Now()
+	for _, c := range []struct {
+		bytes string
+		ago   time.Duration
+	}{
+		{"recent benign", 6 * day},
+		{"recent suspicious", 2 * hour},
+		{"recent hostile", 2 * hour},
+		{"stale benign", 8 * day},
+		{"fresh and stale claim", 30 * day},
+		{"fresh and stale claim", 3 * day},
+	} {
+		if _, err := st.pool.Exec(ctx, `INSERT INTO sightings (source, subject, operator, claim, first_seen)
+			VALUES ($3, $1, 'feed', 'malicious', $2)`,
+			hexOf(digestOf(c.bytes)), now.Add(-c.ago), fmt.Sprintf("feed-%d", int64(c.ago/time.Minute))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"recent suspicious", "fresh and stale claim", "recent benign"}
+	if got := queued(ctx, t, st, "sighted", names...); !slices.Equal(got, want) {
+		t.Errorf("sighted %q, want %q: nothing older than %s, nothing hostile", got, want, sightedWindow)
 	}
 }
 

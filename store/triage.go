@@ -36,16 +36,23 @@ var trustedSources = []string{"bazaar", "virussign", "malshare", "vxug", "osm", 
 // Tuning carried over from the legacy registry. The windows hold each queue
 // near a thousand files in production (PLAN.md has the counts).
 const (
-	perRouteK         = 10   // highest and lowest: files per file type in one selection
-	fpTraitWindow     = 5000 // fp-trait: newest files the worst trait is counted over
-	driftCandidates   = 5000 // version-drift: newest candidates given a sibling probe
-	pinnedPerPackage  = 3    // sighted-pinned: files of one package per round
-	sightedOverfetch  = 256  // sighted: claims read past the page, for matches that fail later tests
-	day               = 24 * time.Hour
-	hostileWindow     = 12 * time.Hour
-	suspiciousWindow  = 12 * time.Hour
-	badWindow         = day
-	discordWindow     = day
+	perRouteK        = 10   // highest and lowest: files per file type in one selection
+	fpTraitWindow    = 5000 // fp-trait: newest files the worst trait is counted over
+	driftCandidates  = 5000 // version-drift: newest candidates given a sibling probe
+	pinnedPerPackage = 3    // sighted-pinned: files of one package per round
+	sightedOverfetch = 256  // sighted: claims read past the page, for matches that fail later tests
+	day              = 24 * time.Hour
+	hostileWindow    = 12 * time.Hour
+	suspiciousWindow = 12 * time.Hour
+	badWindow        = day
+	discordWindow    = day
+	// badCreated and discordCreated hold those two queues to files created this
+	// recently. Their windows above are of the scan, and a rescan renews it, so
+	// without a limit on the file's own age each held every old file the fleet
+	// rescanned in a day. On 2026-12-13 bad had ~17k files (80% created in the
+	// last 3 days) and discord ~18.7k, 14.5k of them also in bad.
+	badCreated        = 30 * day
+	discordCreated    = 30 * day
 	fpTraitWindowTime = day
 	popularWindow     = day
 	popularTailWindow = 21 * day
@@ -278,6 +285,12 @@ const (
 	stale  = ` ORDER BY sc.scanned_at, s.id`
 )
 
+// createdWithin tests that s was created within d, for a queue that holds its
+// files to a recent creation date rather than a recent scan.
+func createdWithin(d time.Duration) string {
+	return fmt.Sprintf(` AND s.created_at > now() - interval '%d hours'`, int(d.Hours()))
+}
+
 // fenced is the FROM of a queue that picks its files in two steps. pick, a
 // query of sample ids, chooses the candidates, testing only rows it joins by
 // key; the outer query joins what triageRecent does and runs the tests that
@@ -389,7 +402,8 @@ var hostileReview = hostileFresh + ` AND s.label <> 'bad'`
 var triageQueues = map[string]triageQueue{
 	// bad: labelled bad, and the floor does not convict: a miss to write
 	// traits for.
-	"bad": windowed(badWindow, `s.label = 'bad' AND `+triageSettled+` AND `+floorHostile+` = 0 AND `+floorSuspicious+` <= 1`, newest),
+	"bad": windowed(badWindow, `s.label = 'bad' AND `+triageSettled+` AND `+floorHostile+` = 0 AND `+floorSuspicious+` <= 1`+
+		createdWithin(badCreated), newest),
 
 	// unconvicted: good or unknown files the floor convicts, cut by what a
 	// mistake costs. Their -stale twins take the oldest scan first.
@@ -651,6 +665,7 @@ func discord(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 			  AND ((`+floorHostile+` >= 1 AND m.class = 'benign')
 			    OR (`+floorHostile+` = 0 AND `+floorSuspicious+` = 0 AND m.class = 'hostile'))
 			  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id AND r.report_type = 'highest')
+			  `+createdWithin(discordCreated)+`
 		), p AS (
 			SELECT id, route, strength, created_at,
 			       row_number() OVER (PARTITION BY pkg ORDER BY strength DESC, created_at DESC, id DESC) AS release
@@ -795,6 +810,10 @@ var sightedCandidate = `s.label IN ('good', 'unknown', 'sighted') AND ` + triage
 // first, to verify the claim (covers() decides which releases a claim
 // names). Files sighted-pinned serves are left to it.
 //
+// Only claims first seen within sightedWindow count, and only on files atomscan
+// does not already call hostile: a hostile verdict needs no outside claim to be
+// checked, and the review queues take it.
+//
 // A file only the tria.ge sandbox accuses (sandboxSource) comes after every
 // other: a sandbox verdict on whatever someone submitted for detonation is the
 // weakest claim the ledger holds, and on 2026-11-28 it was the only claim on
@@ -802,10 +821,12 @@ var sightedCandidate = `s.label IN ('good', 'unknown', 'sighted') AND ` + triage
 // almost nothing else. Any other claim on the same file lifts it.
 func sighted(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 	const files = ` JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = 1 LEFT JOIN scans sc ON sc.sample_id = s.id`
+	recent := ` AND g.first_seen > now() - interval '` + sightedWindow + `'`
+	notHostile := ` AND ` + defaultClassSQL("a", "") + ` <> 'hostile'`
 	digest := `SELECT x.id, g.first_seen FROM sightings g
 			CROSS JOIN LATERAL (SELECT s.id FROM samples s` + files + `
-				WHERE s.sha256 = decode(g.subject, 'hex') AND ` + sightedCandidate + `) x
-			WHERE g.claim IN ('malicious', 'suspicious') AND NOT starts_with(g.subject, 'pkg:') AND g.subject ~ '^[0-9a-f]{64}$'`
+				WHERE s.sha256 = decode(g.subject, 'hex') AND ` + sightedCandidate + notHostile + `) x
+			WHERE g.claim IN ('malicious', 'suspicious') AND NOT starts_with(g.subject, 'pkg:') AND g.subject ~ '^[0-9a-f]{64}$'` + recent
 	return sel.ids(ctx, st, `WITH digests AS (
 			`+digest+` AND g.source <> $5
 			ORDER BY g.first_seen DESC LIMIT $3::int + $4::int
@@ -815,9 +836,9 @@ func sighted(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 		), packages AS (
 			SELECT x.id, g.first_seen FROM sightings g
 			CROSS JOIN LATERAL (SELECT s.id FROM names n JOIN samples s ON s.name_id = n.id`+files+`
-				WHERE n.name = g.subject AND covers(g.affected, s.version) AND `+sightedCandidate+`
+				WHERE n.name = g.subject AND covers(g.affected, s.version) AND `+sightedCandidate+notHostile+`
 				LIMIT $3::int + $4::int) x
-			WHERE g.claim IN ('malicious', 'suspicious') AND starts_with(g.subject, 'pkg:')
+			WHERE g.claim IN ('malicious', 'suspicious') AND starts_with(g.subject, 'pkg:')`+recent+`
 			ORDER BY g.first_seen DESC LIMIT $3::int + $4::int
 		), latest AS (
 			SELECT DISTINCT ON (id) id, sandboxed, first_seen FROM (
@@ -833,6 +854,13 @@ func sighted(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 		ORDER BY l.sandboxed, l.first_seen DESC, s.created_at DESC, s.id DESC LIMIT $3`,
 		sightedOverfetch, sandboxSource)
 }
+
+// sightedWindow is how recent a claim must be to put a file in the sighted
+// queue, as an SQL interval. The ledger takes thousands of claims a day and the
+// fleet reviews a few dozen files, so with no floor the queue only grew: on
+// 2026-12-13 it held ~120k files (~42k of them for claims under 30 days old,
+// ~10k under 7). A claim older than this ages out whether or not anyone worked it.
+const sightedWindow = "7 days"
 
 // sandboxSource is the tria.ge sandbox's name in the sightings ledger.
 const sandboxSource = "triage"
