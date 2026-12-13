@@ -243,6 +243,8 @@ func TestDifferentialCanonicalization(t *testing.T) {
 		"rpm", "RPM", "deb", "apk", "alpm", "ALPM",
 		"aur", "arch", "debian", "fedora", "alpine",
 		"chrome", "vscode", "openvsx", "chrome-extension", "vscode-extension",
+		// fletch's LOWER_PATH forges and registries: namespace and name fold.
+		"github", "GitHub", "bitbucket", "brew", "hex", "luarocks", "terraform",
 	}
 	paths := []string{
 		"lodash", "Left-Pad", "%40scope/pkg", "@scope/pkg",

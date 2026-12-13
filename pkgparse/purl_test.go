@@ -282,6 +282,10 @@ func TestCanonicalizePURL(t *testing.T) {
 		// (legacy mixed-case names are grandfathered and distinct).
 		{"pkg:pypi/Ruamel.Yaml@0.18.6", "pkg:pypi/ruamel-yaml@0.18.6"},
 		{"pkg:composer/Symfony/Console@6.4.0", "pkg:composer/symfony/console@6.4.0"},
+		// A repository is case-insensitive; a tag is not, and a commit is hex.
+		{"pkg:github/ZLedgerIaC/IaC", "pkg:github/zledgeriac/iac"},
+		{"pkg:GitHub/EvilOrg/BadRepo@v1.0-RC1", "pkg:github/evilorg/badrepo@v1.0-RC1"},
+		{"pkg:bitbucket/Owner/Repo@ABC", "pkg:bitbucket/owner/repo@ABC"},
 		{"pkg:CHROME/KHKIMILADBLFHHMEFGHKPKOIKGHMDDDF", "pkg:chrome-extension/khkimiladblfhhmefghkpkoikghmdddf"},
 		{"  pkg:npm/lodash@1.0.0  ", "pkg:npm/lodash@1.0.0"},
 		{"pkg:RPM/Fedora/curl@1.0", "pkg:rpm/fedora/curl@1.0"},

@@ -45,6 +45,7 @@ func TestPrepareSightingsNormalizesSubjects(t *testing.T) {
 	got, err := PrepareSightings([]Sighting{
 		{Source: "blog", Subject: upperSHA},
 		{Source: "socket", Subject: "PKG:NPM/evil-pkg@1.2.3"}, // case + version drift
+		{Source: "osm", Subject: "pkg:github/ZLedgerIaC/IaC"}, // a repository is case-insensitive
 	}, "test")
 	if err != nil {
 		t.Fatalf("PrepareSightings: %v", err)
@@ -52,6 +53,7 @@ func TestPrepareSightingsNormalizesSubjects(t *testing.T) {
 	want := [][3]string{
 		{"blog", strings.ToLower(upperSHA), ""},
 		{"socket", "pkg:npm/evil-pkg", "1.2.3"},
+		{"osm", "pkg:github/zledgeriac/iac", ""},
 	}
 	if !slices.Equal(subjects(got), want) {
 		t.Errorf("prepared = %q, want %q", subjects(got), want)

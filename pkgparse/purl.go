@@ -909,17 +909,23 @@ func canonicalizePURL(purl string) string {
 	case "openvsx":
 		return "pkg:vscode-extension/" + asciiLower(path) + addQualifier(tail, openVSXQualifier)
 	// PyPI treats '-'/'_'/'.' as one separator and names as case-insensitive
-	// (PEP 503, the registry's own equivalence); composer names are
-	// case-insensitive per spec and lowercased, as are Terraform provider
-	// addresses, which the registry resolves case-insensitively. npm is
-	// deliberately NOT folded: legacy mixed-case names were grandfathered in
-	// and stay distinct.
+	// (PEP 503, the registry's own equivalence). npm is deliberately NOT
+	// folded: legacy mixed-case names were grandfathered in and stay distinct.
 	case "pypi":
 		return "pkg:pypi/" + pep503(path) + tail
-	case "composer":
-		return "pkg:composer/" + asciiLower(path) + tail
-	case "terraform":
-		return "pkg:terraform/" + asciiLower(path) + tail
+	// The forges and registries whose namespace and name are case-insensitive
+	// and lowercased (fletch's LOWER_PATH): GitHub and Bitbucket repositories
+	// per spec, composer per spec, Homebrew, Hex and LuaRocks, and Terraform
+	// provider addresses, which the registry resolves case-insensitively.
+	//
+	// The ledger keys sightings, and names, on this output. Without the fold,
+	// osm's pkg:github/ZLedgerIaC/IaC never met the sample forager filed as
+	// pkg:github/zledgeriac/iac, so the claim cited nothing: 181 sightings on
+	// 2026-12-12. The version is a tag or commit and keeps its case. Like fletch,
+	// the fold is Unicode-aware (purlLower), though these names are ASCII in
+	// practice.
+	case "bitbucket", "brew", "composer", "github", "hex", "luarocks", "terraform":
+		return "pkg:" + typ + "/" + purlLower(path) + tail
 	case "deb", "rpm", "apk":
 		if out := "pkg:" + typ + "/" + distroPath(typ, path, tail) + tail; out != purl {
 			return out

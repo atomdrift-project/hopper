@@ -62,6 +62,8 @@ commands:
   cascade-backfill   pass good/bad archive labels to the files inside (dry-run)
   demote-unsighted   file bad releases no claim convicts as inconclusive (-ecosystems=npm,pypi;
                      -source=promoter; look by default; -apply)
+  respell            move names and sighting subjects stored under an older canonical spelling onto
+                     today's (-types=github; look by default; -apply; once every writer spells the new way)
 `
 
 func writeStderrf(format string, args ...any) {
@@ -397,6 +399,8 @@ func run(ctx context.Context) error {
 		return cmdCascadeBackfill(ctx)
 	case "demote-unsighted":
 		return cmdDemoteUnsighted(ctx)
+	case "respell":
+		return cmdRespell(ctx)
 	default:
 		writeStderrf("%s", usageText)
 		return errors.New("unknown command: " + os.Args[1])

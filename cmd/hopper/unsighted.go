@@ -39,11 +39,11 @@ import (
 
 // unsightedSample is one bad-labelled release no claim convicts.
 type unsightedSample struct {
-	ID          int64
 	SHA256      string
 	Name        string // version-less purl, as names spells it
 	Version     string
 	LabelSource string
+	ID          int64
 }
 
 func cmdDemoteUnsighted(ctx context.Context) error {
@@ -54,7 +54,8 @@ func cmdDemoteUnsighted(ctx context.Context) error {
 	ecosystems := f.String("ecosystems", "", "comma-separated purl types to walk, e.g. npm,pypi (required)")
 	sources := f.String("source", "promoter", "comma-separated label_source values to consider; empty for every source")
 	target := f.String("target", "inconclusive", "where the misconvicted releases go: inconclusive, sighted or good")
-	types := f.String("types", strings.Join(packageFileTypes, ","), "comma-separated file types to read; the walk uses the labelled-route index, which a name filter alone cannot")
+	types := f.String("types", strings.Join(packageFileTypes, ","), "comma-separated file types to read; the walk uses the labelled-route index, "+
+		"which a name filter alone cannot")
 	apply := f.Bool("apply", false, "move the samples; default is a read-only look")
 	parseFlags(f, os.Args[2:])
 
@@ -177,7 +178,8 @@ func misconvicted(fileClaims, packageClaims []store.Sighting, version string) bo
 		return false
 	}
 	named := false
-	for _, c := range packageClaims {
+	for i := range packageClaims {
+		c := &packageClaims[i]
 		if c.Claim != string(hopper.ClaimMalicious) {
 			continue
 		}
