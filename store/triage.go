@@ -477,7 +477,12 @@ var triageQueues = map[string]triageQueue{
 	"review":         review,
 	"sighted":        sighted,
 	"sighted-pinned": sightedPinned,
-	"confusshion":    confusshion,
+	// multi-sighted-72h and multi-sighted: files at least two sources name by
+	// exact version that atomscan does not call hostile, split at
+	// multiSightedHead on the newest of those claims.
+	"multi-sighted-72h": multiSighted(true),
+	"multi-sighted":     multiSighted(false),
+	"confusshion":       confusshion,
 	// leverage: collimator's ranking of the good files that most decide the
 	// model's default false-positive budget (store/leverage.go).
 	"leverage": leverage,
@@ -868,6 +873,56 @@ func sighted(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 		                    AND s.version = ANY (exact_versions(sp.affected)) AND sp.first_seen > now() - interval '24 hours')
 		ORDER BY l.sandboxed, l.first_seen DESC, s.created_at DESC, s.id DESC LIMIT $3`,
 		sightedOverfetch, sandboxSource)
+}
+
+// multiSightedHead is how recent a file's newest corroborating claim must be
+// for multi-sighted-72h; multi-sighted holds the older ones.
+const multiSightedHead = 72 * time.Hour
+
+// multiSightedWindow bounds the claims multi-sighted counts. Like sighted's
+// window it keeps the queue from only growing: a claim older than this
+// neither counts toward the two sources nor keeps a file in the queue.
+const multiSightedWindow = 30 * day
+
+// multiSighted: releases that at least two distinct sources have called
+// malicious or suspicious BY EXACT VERSION (exact_versions()) within
+// multiSightedWindow, and that atomscan does not call hostile. Two voices on
+// the very bytes is the strongest outside evidence the ledger gives, and
+// a miss on it is a detection gap. head selects the files whose newest such
+// claim is within multiSightedHead (multi-sighted-72h, near-term); the tail
+// keeps the rest.
+//
+// Both queues drain through their own report type, and a report from either,
+// or from sighted, newer than the file's newest claim retires it: that review
+// saw this evidence. A later claim reopens it.
+func multiSighted(head bool) triageQueue {
+	cmp := "<="
+	if head {
+		cmp = ">"
+	}
+	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
+		return sel.ids(ctx, st, `WITH m AS (
+				SELECT s.id, max(g.first_seen) AS newest
+				FROM sightings g
+				JOIN names n ON n.name = g.subject
+				JOIN samples s ON s.name_id = n.id AND s.version = ANY (exact_versions(g.affected))
+				WHERE g.claim IN ('malicious', 'suspicious') AND starts_with(g.subject, 'pkg:')
+				  AND g.first_seen > now() - $4::interval
+				GROUP BY s.id
+				HAVING count(DISTINCT g.source) >= 2 AND max(g.first_seen) `+cmp+` now() - $5::interval
+			)
+			SELECT s.id FROM m
+			JOIN samples s ON s.id = m.id
+			JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = 1
+			LEFT JOIN scans sc ON sc.sample_id = s.id
+			WHERE `+triageShared+` AND `+triageServable+` AND `+triageSettled+`
+			  AND `+defaultClassSQL("a", "")+` <> 'hostile'
+			  AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
+			                  AND r.report_type IN ('multi-sighted-72h', 'multi-sighted', 'sighted')
+			                  AND r.created_at > m.newest)
+			ORDER BY m.newest DESC, s.id DESC LIMIT $3`,
+			fmt.Sprintf("%d hours", int(multiSightedWindow.Hours())), fmt.Sprintf("%d hours", int(multiSightedHead.Hours())))
+	}
 }
 
 // sightedWindow is how recent a claim must be to put a file in the sighted

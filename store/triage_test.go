@@ -789,6 +789,55 @@ func TestTriageSightedWindowAndClass(t *testing.T) {
 	}
 }
 
+// multi-sighted needs two distinct sources naming the exact version; the 72h
+// head is split from the tail on the newest claim; hostile files, single
+// sources, range claims and already-reviewed evidence stay out.
+func TestTriageMultiSighted(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	rel := func(bytes, pkg, version, class string) *fixture {
+		return with(base(bytes, "unknown"), func(f *fixture) { f.pkg, f.version, f.atomscan = pkg, version, class })
+	}
+	names := world(ctx, t, st,
+		rel("fresh pair", "pkg:npm/a", "1", "benign"),
+		rel("old pair", "pkg:npm/b", "1", "benign"),
+		rel("one source twice", "pkg:npm/c", "1", "benign"),
+		rel("range pair", "pkg:npm/d", "1", "benign"),
+		rel("hostile pair", "pkg:npm/e", "1", "hostile"),
+		rel("reviewed pair", "pkg:npm/f", "1", "benign"),
+		rel("too old pair", "pkg:npm/g", "1", "benign"),
+		rel("reopened pair", "pkg:npm/h", "1", "benign"),
+		rel("other version", "pkg:npm/a", "2", "benign"),
+	)
+	now := time.Now()
+	for _, c := range []struct {
+		subject, source, affected string
+		ago                       time.Duration
+	}{
+		{"pkg:npm/a", "x", "1", 10 * hour}, {"pkg:npm/a", "y", "1", 40 * hour},
+		{"pkg:npm/b", "x", "1", 5 * day}, {"pkg:npm/b", "y", "1", 6 * day},
+		{"pkg:npm/c", "x", "1", 2 * hour}, {"pkg:npm/c", "x", "1,9", 3 * hour},
+		{"pkg:npm/d", "x", "<2", 2 * hour}, {"pkg:npm/d", "y", "", 3 * hour},
+		{"pkg:npm/e", "x", "1", 2 * hour}, {"pkg:npm/e", "y", "1", 3 * hour},
+		{"pkg:npm/f", "x", "1", 20 * hour}, {"pkg:npm/f", "y", "1", 21 * hour},
+		{"pkg:npm/g", "x", "1", 40 * day}, {"pkg:npm/g", "y", "1", 41 * day},
+		{"pkg:npm/h", "x", "1", 50 * hour}, {"pkg:npm/h", "y", "1", 51 * hour}, {"pkg:npm/h", "z", "1", 4 * hour},
+	} {
+		if _, err := st.pool.Exec(ctx, `INSERT INTO sightings (source, subject, affected, first_seen) VALUES ($1, $2, $3, $4)`,
+			c.source, c.subject, c.affected, now.Add(-c.ago)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report(ctx, t, st, "reviewed pair", "sighted", 10*hour)
+	report(ctx, t, st, "reopened pair", "multi-sighted", 30*hour)
+	if got, want := queued(ctx, t, st, "multi-sighted-72h", names...), []string{"reopened pair", "fresh pair"}; !slices.Equal(got, want) {
+		t.Errorf("multi-sighted-72h %q, want %q", got, want)
+	}
+	if got, want := queued(ctx, t, st, "multi-sighted", names...), []string{"old pair"}; !slices.Equal(got, want) {
+		t.Errorf("multi-sighted %q, want %q", got, want)
+	}
+}
+
 func TestTriageConfusshion(t *testing.T) {
 	st := open(t)
 	ctx := t.Context()
@@ -1103,9 +1152,9 @@ func TestTriageCandidatesAndDepth(t *testing.T) {
 		t.Error("an unknown queue was accepted")
 	}
 	// The legacy registry's 24 queues, less bad-shared and stranded (PLAN.md),
-	// plus confusshion, leverage and appeal.
-	if n := len(TriageQueueNames()); n != 25 {
-		t.Errorf("%d queues, want 25", n)
+	// plus confusshion, leverage, appeal and multi-sighted(-72h).
+	if n := len(TriageQueueNames()); n != 27 {
+		t.Errorf("%d queues, want 27", n)
 	}
 }
 
