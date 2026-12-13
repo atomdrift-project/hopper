@@ -291,3 +291,28 @@ func VersionForName(filename, name string) string {
 	}
 	return ""
 }
+
+// RepairVersion corrects a version the joint [ParseFilename] guess stored for
+// a digit-bearing name: the release with the name's tail glued to its front,
+// such as "3.0-4.7.0" for release 4.7.0 of @girs/abi-3.0. It returns the
+// name-anchored version ([VersionForName]) and true only when stored is
+// exactly that version behind a tail the name ends with, so a version that is
+// merely different, such as a producer's claim or a rebuild, is never touched.
+func RepairVersion(filename, name, stored string) (string, bool) {
+	want := VersionForName(filename, name)
+	if want == "" || want == stored {
+		return "", false
+	}
+	for _, sep := range []string{"-", "_"} {
+		tail, ok := strings.CutSuffix(stored, sep+want)
+		if !ok || tail == "" {
+			continue
+		}
+		for _, joint := range []string{"-", "_", "/"} {
+			if strings.HasSuffix(name, joint+tail) {
+				return want, true
+			}
+		}
+	}
+	return "", false
+}

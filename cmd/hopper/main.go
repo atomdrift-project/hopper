@@ -64,6 +64,8 @@ commands:
                      -source=promoter; look by default; -apply)
   respell            move names and sighting subjects stored under an older canonical spelling onto
                      today's (-types=github; look by default; -apply; once every writer spells the new way)
+  repair-versions    correct releases stored with a digit-bearing name's tail glued on (3.0-4.7.0 for
+                     @girs/abi-3.0 4.7.0); look by default; -apply; -after resumes
 `
 
 func writeStderrf(format string, args ...any) {
@@ -401,6 +403,8 @@ func run(ctx context.Context) error {
 		return cmdDemoteUnsighted(ctx)
 	case "respell":
 		return cmdRespell(ctx)
+	case "repair-versions":
+		return cmdRepairVersions(ctx)
 	default:
 		writeStderrf("%s", usageText)
 		return errors.New("unknown command: " + os.Args[1])
@@ -2986,11 +2990,12 @@ func attachSidecarProvenance(s *hopper.Sample, artifactPath string) {
 	if sc.Package.Name != "" {
 		s.Package = sc.Package.Name
 	}
-	if sc.Package.Version != "" {
-		s.Version = sc.Package.Version
+	purl := pkgparse.CanonicalizePURL(sc.Package.PURL)
+	if v := cmp.Or(sc.Package.Version, pkgparse.PURLVersion(purl)); v != "" {
+		s.Version = v
 	}
-	if sc.Package.PURL != "" {
-		s.PURLBase = pkgparse.VersionlessPURL(pkgparse.CanonicalizePURL(sc.Package.PURL))
+	if purl != "" {
+		s.PURLBase = pkgparse.VersionlessPURL(purl)
 	}
 }
 

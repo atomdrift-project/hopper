@@ -3462,14 +3462,18 @@ func applySidecarClaims(sample *hopper.Sample, prov *hopper.Sidecar) {
 	}
 	sample.Ecosystem = prov.Package.Ecosystem
 	sample.Package = prov.Package.Name
-	sample.Version = prov.Package.Version
 	sample.Feed = prov.Package.Feed
 	// Project the version-less PURL into the queryable column, mirroring
 	// forager's direct-insert path — so an uploaded dependency is findable by
 	// purl_base, not just by the PURL buried in the provenance JSONB.
 	// Canonicalized first, so a purl_base is written in one spelling no matter
 	// which form the (possibly older) uploading client used.
-	sample.PURLBase = pkgparse.VersionlessPURL(pkgparse.CanonicalizePURL(prov.Package.PURL))
+	purl := pkgparse.CanonicalizePURL(prov.Package.PURL)
+	sample.PURLBase = pkgparse.VersionlessPURL(purl)
+	// A versioned PURL is a claim on the release too. Scan uploads make no
+	// other, and the filename guess it would otherwise fall to cannot split a
+	// digit-bearing name from its version ("svg-500-0.51.0.tgz").
+	sample.Version = cmp.Or(prov.Package.Version, pkgparse.PURLVersion(purl))
 }
 
 // sweepUploadTmp removes orphaned upload temp files older than uploadTmpMaxAge.

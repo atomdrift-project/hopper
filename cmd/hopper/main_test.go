@@ -92,6 +92,21 @@ func TestAttachSidecarProvenance(t *testing.T) {
 	if s3.Package != "325d52fc" {
 		t.Errorf("Package = %q, want the path's answer kept when the sidecar names none", s3.Package)
 	}
+
+	// A sidecar whose only package claim is a versioned PURL claims the
+	// release, as the upload handler reads the same record.
+	scoped := filepath.Join(dir, "svg-500-0.51.0.tgz")
+	if err := os.WriteFile(scoped, []byte("z"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scoped+sidecarSuffix, []byte(`{"schema_version":"1.0","package":{"purl":"pkg:npm/%40material-symbols/svg-500@0.51.0?checksum=sha1:315dc477"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s4 := hopper.Sample{Version: "500-0.51.0"}
+	attachSidecarProvenance(&s4, scoped)
+	if s4.Version != "0.51.0" || s4.PURLBase != "pkg:npm/%40material-symbols/svg-500" {
+		t.Errorf("PURL-only sidecar = (%q, %q), want (pkg:npm/%%40material-symbols/svg-500, 0.51.0)", s4.PURLBase, s4.Version)
+	}
 }
 
 func TestStartEnumerationSkipsSidecars(t *testing.T) {

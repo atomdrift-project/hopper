@@ -665,6 +665,22 @@ func TestUploadSampleFilenameFallback(t *testing.T) {
 		t.Errorf("claimed-version upload = (%q, %q), want (\"pg\", \"9.0.0-claimed\")", s.Package, s.Version)
 	}
 
+	// Real cases (live audit 2026-12-13): scan uploads claim only a versioned
+	// PURL, and the filename drops the scope, so the joint parse took a
+	// digit-bearing name's tail as part of the release ("500-0.51.0",
+	// "v2-to-v3-0.3.0-rc.4"). The PURL's release wins over the filename.
+	for _, tc := range []struct{ file, purl, want string }{
+		{"svg-500-0.51.0.tgz", "pkg:npm/%40material-symbols/svg-500@0.51.0?checksum=sha1:315dc477", "0.51.0"},
+		{"avi-session-format-v2-to-v3-0.3.0-rc.4.tgz", "pkg:npm/%40openkuke-ai/avi-session-format-v2-to-v3@0.3.0-rc.4", "0.3.0-rc.4"},
+		{"http-2-1.3.2.gem", "pkg:gem/http-2@1.3.2?platform=ruby", "1.3.2"},
+		{"rialo-s-loader-v4-program-0.5.0-alpha.0.crate", "pkg:cargo/rialo-s-loader-v4-program@0.5.0-alpha.0", "0.5.0-alpha.0"},
+	} {
+		s = uploadSample(sha, tc.file, "incoming/scan/pkg/x/"+tc.file, 1, &hopper.Sidecar{Package: hopper.PackageRef{PURL: tc.purl}})
+		if s.Version != tc.want {
+			t.Errorf("PURL-only upload %q = version %q, want %q", tc.file, s.Version, tc.want)
+		}
+	}
+
 	// No provenance at all: identity comes from the filename alone, and an
 	// unparseable filename stays empty rather than guessing.
 	s = uploadSample(sha, "lodash-4.17.21.tgz", "incoming/uploads/lodash-4.17.21.tgz", 1, nil)

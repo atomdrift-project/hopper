@@ -304,3 +304,33 @@ func TestNPMScopeIdentity(t *testing.T) {
 		t.Errorf("canonical scoped npm purl_base = %q", got)
 	}
 }
+
+func TestRepairVersion(t *testing.T) {
+	for _, tc := range []struct {
+		file, name, stored, want string
+		ok                       bool
+	}{
+		// Name tails the joint split absorbed, as stored in production.
+		{"@girs-abi-3.0-4.7.0.tgz", "@girs/abi-3.0", "3.0-4.7.0", "4.7.0", true},
+		{"@portrayal-arista-7010tx-48-0.1.1.tgz", "@portrayal/arista-7010tx-48", "7010tx-48-0.1.1", "0.1.1", true},
+		{"@1doc-1ds-vue-mcp-1.1.6.tgz", "@1doc/1ds-vue-mcp", "1ds-vue-mcp-1.1.6", "1.1.6", true},
+		{"@girs-webkit2webextension-4.1-4.9.0.tgz", "@girs/webkit2webextension-4.1", "4.1-4.9.0", "4.9.0", true},
+		{
+			"@central-icons-react-round-filled-radius-3-stroke-2-1.2.22.tgz",
+			"@central-icons-react/round-filled-radius-3-stroke-2", "3-stroke-2-1.2.22", "1.2.22", true,
+		},
+		// Already right: nothing to do.
+		{"@girs-abi-3.0-4.7.0.tgz", "@girs/abi-3.0", "4.7.0", "", false},
+		// A different version that is not the name's tail glued on is left alone.
+		{"@girs-abi-3.0-4.7.0.tgz", "@girs/abi-3.0", "9.9-4.7.0", "", false},
+		{"mypkg-1.0.0-beta.2.tgz", "mypkg", "1.0.0", "", false},
+		// The anchored split cannot answer: leave it.
+		{"curl-8.0.0-1.fc40.x86_64.rpm", "curl", "8.0.0-1.fc40", "", false},
+		{"x-1.0.0.tgz", "", "0-1.0.0", "", false},
+	} {
+		got, ok := RepairVersion(tc.file, tc.name, tc.stored)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("RepairVersion(%q, %q, %q) = %q, %v; want %q, %v", tc.file, tc.name, tc.stored, got, ok, tc.want, tc.ok)
+		}
+	}
+}
