@@ -76,14 +76,14 @@ func TestDefaultFPRReviewIgnoresActiveFlaggedBit(t *testing.T) {
 		if name == "override-only" {
 			class, fpr = "hostile", 0
 		}
-		put(ctx, t, st, &fixture{bytes: name, path: "pool/" + name, fileType: "npm", scanned: time.Hour, created: 2 * time.Hour, atomscan: class})
+		put(ctx, t, st, &fixture{bytes: name, path: "pool/" + name, fileType: "npm", pkg: "pkg:npm/" + name, version: "1.0.0", scanned: time.Hour, created: 2 * time.Hour, atomscan: class})
 		if _, err := st.pool.Exec(ctx, `UPDATE verdicts v SET fires_at = 1000, summary = $2::jsonb
       FROM samples s WHERE s.id = v.sample_id AND s.sha256 = $1`,
 			digestOf(name), fmt.Sprintf(`{"cutoff":%d}`, fpr)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	got, err := st.Triage(ctx, "review-72h", 10, nil, TriageFilter{})
+	got, err := st.Triage(ctx, "review-purl-72h", 10, nil, TriageFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}

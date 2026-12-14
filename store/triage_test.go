@@ -261,68 +261,23 @@ func TestTriageWindowed(t *testing.T) {
 			want: []string{"unexplained", "explained but uncited"},
 		},
 		{
-			queue: "review-72h",
+			queue: "review-purl-72h",
 			files: []*fixture{
-				with(base("fresh unknown", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 2 * hour }),
-				with(base("fresh good", "good"), func(f *fixture) { f.atomscan = "hostile"; f.created = 30 * hour }),
-				with(base("fresh bad", "bad"), func(f *fixture) { f.atomscan = "hostile"; f.created = 2 * hour }),
-				with(base("fresh suspicious", "unknown"), func(f *fixture) { f.atomscan = "suspicious"; f.created = 2 * hour }),
-				with(base("older", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 5 * 24 * hour }),
-				with(base("judged by fallout", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 2 * hour }),
+				with(base("fresh package", "unknown"), pkgAt(2*hour, "pkg:npm/fresh")),
+				with(base("fresh good package", "good"), pkgAt(30*hour, "pkg:npm/good")),
+				with(base("fresh bad package", "bad"), pkgAt(2*hour, "pkg:npm/bad")),
+				with(base("suspicious package", "unknown"), func(f *fixture) { pkgAt(2*hour, "pkg:npm/susp")(f); f.atomscan = "suspicious" }),
+				with(base("fresh loose", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 2 * hour }),
+				with(base("older package", "unknown"), pkgAt(5*24*hour, "pkg:npm/older")),
+				with(base("judged by fallout", "unknown"), pkgAt(2*hour, "pkg:npm/judged")),
+				with(base("judged by old name", "unknown"), pkgAt(2*hour, "pkg:npm/retired")),
 			},
 			after: func(ctx context.Context, t *testing.T, st *Store) {
 				t.Helper()
 				report(ctx, t, st, "judged by fallout", "fallout", 100*hour)
+				report(ctx, t, st, "judged by old name", "review-72h", 100*hour)
 			},
-			want: []string{"fresh unknown", "fresh good"},
-		},
-		{
-			queue: "review-72h",
-			files: []*fixture{
-				with(base("loose newest", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 1 * hour }),
-				with(base("package older", "unknown"), func(f *fixture) {
-					f.atomscan = "hostile"
-					f.created = 40 * hour
-					f.pkg = "pkg:npm/older"
-					f.version = "1.0.0"
-				}),
-				with(base("loose older", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 20 * hour }),
-				with(base("package newer", "unknown"), func(f *fixture) {
-					f.atomscan = "hostile"
-					f.created = 10 * hour
-					f.pkg = "pkg:npm/newer"
-					f.version = "1.0.0"
-				}),
-			},
-			want: []string{"package newer", "package older", "loose newest", "loose older"},
-		},
-		{
-			queue: "review-30d",
-			files: []*fixture{
-				with(base("older", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 5 * 24 * hour }),
-				with(base("last month", "good"), func(f *fixture) { f.atomscan = "hostile"; f.created = 20 * 24 * hour }),
-				with(base("fresh", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 2 * hour }),
-				with(base("too old", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 40 * 24 * hour }),
-				with(base("judged while fresh", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 4 * 24 * hour }),
-			},
-			after: func(ctx context.Context, t *testing.T, st *Store) {
-				t.Helper()
-				report(ctx, t, st, "judged while fresh", "review-72h", 30*hour)
-			},
-			want: []string{"older", "last month"},
-		},
-		{
-			queue: "review-30d",
-			files: []*fixture{
-				with(base("loose newer", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 5 * 24 * hour }),
-				with(base("package older", "unknown"), func(f *fixture) {
-					f.atomscan = "hostile"
-					f.created = 20 * 24 * hour
-					f.pkg = "pkg:npm/older"
-					f.version = "1.0.0"
-				}),
-			},
-			want: []string{"package older", "loose newer"},
+			want: []string{"fresh package", "fresh good package"},
 		},
 	} {
 		t.Run(tc.queue, func(t *testing.T) {
@@ -1389,5 +1344,15 @@ func TestHealthSightedWait(t *testing.T) {
 	}
 	if got := wait(); got < 10*hour-time.Minute || got > 10*hour+time.Minute {
 		t.Errorf("wait %v, want about 10h from the claim", got)
+	}
+}
+
+// pkgAt makes a fixture a hostile package release created age ago.
+func pkgAt(age time.Duration, pkg string) func(*fixture) {
+	return func(f *fixture) {
+		f.atomscan = "hostile"
+		f.created = age
+		f.pkg = pkg
+		f.version = "1.0.0"
 	}
 }

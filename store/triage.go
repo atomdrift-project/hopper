@@ -68,10 +68,9 @@ const (
 	// whole agent session. Twelve hours is four tries. A described file that
 	// nobody outside has cited is taken at once.
 	falloutDescribeHeadStart = "12 hours"
-	reviewWindow             = 3 * day  // review-72h: files created this recently; review-30d the rest
-	reviewFreshness          = 30 * day // review-30d: files created this recently
-	gauntletWindow           = 3 * day  // gauntlet-72h: observations this recent; gauntlet the rest
-	confusshionMinBytes      = 32       // confusshion: smaller files hold nothing to review
+	reviewWindow             = 3 * day // review-purl-72h: package releases created this recently
+	gauntletWindow           = 3 * day // gauntlet-72h: observations this recent; gauntlet the rest
+	confusshionMinBytes      = 32      // confusshion: smaller files hold nothing to review
 )
 
 // gauntletQueues are the queues Store.gauntlet reads, each true when it holds
@@ -312,8 +311,10 @@ const (
 
 	newest = ` ORDER BY s.created_at DESC, s.id DESC`
 	// purlFirst: files named by a package URL, then newest.
-	purlFirst = ` ORDER BY EXISTS (SELECT 1 FROM names n WHERE n.id = s.name_id AND starts_with(n.name, 'pkg:')) DESC,
+	purlFirst = ` ORDER BY ` + purlNamed + ` DESC,
 		s.created_at DESC, s.id DESC`
+	// purlNamed: the file is a package release, named by a package URL.
+	purlNamed = `EXISTS (SELECT 1 FROM names n WHERE n.id = s.name_id AND starts_with(n.name, 'pkg:'))`
 	// repair: files no sighting names first; nobody else will catch them.
 	repair = ` ORDER BY named(s.sha256, s.name_id, s.version), s.created_at DESC, s.id DESC`
 	stale  = ` ORDER BY sc.scanned_at, s.id`
@@ -418,15 +419,15 @@ var (
 // not convict: a dependency, or a release only atomscan calls hostile, where
 // there may be no rule to fix and so nothing else to take it out.
 const popularPark = `NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
-		                AND r.report_type IN ('popular', 'popular-tail', 'review-72h', 'review-30d', 'fallout', 'highest'))`
+		                AND r.report_type IN ('popular', 'popular-tail', 'review-72h', 'review-30d', 'review-purl-72h', 'fallout', 'highest'))`
 
-// hostileReviewPark retires a file fallout, review-72h, review-30d or
-// highest has judged from the first three: each asks whether a hostile call
-// stands, so one answer settles it for the others, and a file ageing from
-// review-72h into review-30d is not judged twice. highest asks it of the
+// hostileReviewPark retires a file fallout, review-purl-72h or highest has
+// judged from the first two: each asks whether a hostile call stands, so one
+// answer settles it for the others. review-72h and review-30d are the retired
+// names; their reports still count. highest asks it of the
 // model's call, the one these files mostly owe their place to.
 const hostileReviewPark = `NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
-		                AND r.report_type IN ('review-72h', 'review-30d', 'fallout', 'highest'))`
+		                AND r.report_type IN ('review-72h', 'review-30d', 'review-purl-72h', 'fallout', 'highest'))`
 
 // hostileFresh is who fallout and the review queues pick from: settled files
 // created in the window ($4), registry entries aside.
@@ -483,16 +484,13 @@ var triageQueues = map[string]triageQueue{
 		         ELSE sc.scanned_at <= now() - interval '`+falloutDescribeHeadStart+`' END
 		AND `+hostileReviewOpen, newest),
 
-	// review-72h and review-30d: prism's /review list -- atomscan calls it
-	// hostile and it is not labelled bad -- split at reviewWindow by creation.
-	// Outside any archive; a report from either, or from fallout, retires a
-	// file for good.
-	// review-72h and review-30d work package releases (a PURL name) before loose files:
-	// threat-feed hashes dominate its head by volume, and a package is the
-	// one a fix can be published against.
-	"review-72h": defaultHostileWindow(reviewWindow, hostileReview, hostileReviewOpen, purlFirst),
-	"review-30d": defaultHostileWindow(reviewFreshness, hostileReview+
-		fmt.Sprintf(` AND s.created_at <= now() - interval '%d hours'`, int(reviewWindow.Hours())), hostileReviewOpen, purlFirst),
+	// review-purl-72h: the near-term head of prism's /review list -- atomscan
+	// calls it hostile and it is not labelled bad -- package releases (a PURL
+	// name) created in the last reviewWindow. A package is the one a fix can
+	// be published against, and it is still being installed. A report from it,
+	// or from fallout, retires a file for good. The rest of the list has no
+	// queue of its own: promoter files what needs review under review/.
+	"review-purl-72h": defaultHostileWindow(reviewWindow, hostileReview+` AND `+purlNamed, hostileReviewOpen, newest),
 
 	"fp-trait":      fpTrait,
 	"version-drift": versionDrift,
