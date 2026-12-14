@@ -263,12 +263,12 @@ func topCount(crit int) string {
 // keeps a depth under a thousand.
 const unconvictedCap = 900
 
-// capped holds a queue to its first max files, in the order it ranks them: the
+// capped holds a queue to its first n files, in the order it ranks them: the
 // page and the depth count both stop there, so the queue's population is the
-// best max, and the next best come in as those are worked.
-func capped(max int, q triageQueue) triageQueue {
+// best n, and the next best come in as those are worked.
+func capped(n int, q triageQueue) triageQueue {
 	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
-		sel.n = min(sel.n, max)
+		sel.n = min(sel.n, n)
 		return q(ctx, st, sel)
 	}
 }

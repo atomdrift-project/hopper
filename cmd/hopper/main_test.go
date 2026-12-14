@@ -716,6 +716,53 @@ func TestExtractPathProvenance(t *testing.T) {
 				purl:      "pkg:npm/lodash@4.17.21",
 			},
 		},
+		// A ruling keeps everything below pending/, producer included (see
+		// rulingSubpath). Until 2026-12-13 the producer was read as the runtime:
+		// a promoted scan upload came out as ecosystem "scan", domain "pkg" and
+		// feed "cargo", and every walk overwrote the location's real feed.
+		{
+			name:  "promoted scan upload keeps its coordinate",
+			path:  "/srv/data/good/foraged-promote/scan/pkg/npm/@nocobase/cli-v1/2.2.46/cli-v1-2.2.46.tgz",
+			label: "good",
+			want: pathProvenance{
+				ecosystem: "npm",
+				pkg:       "@nocobase/cli-v1",
+				version:   "2.2.46",
+				purl:      "pkg:npm/%40nocobase/cli-v1@2.2.46",
+			},
+		},
+		{
+			name:  "quarantined forager sample keeps its feed",
+			path:  "/srv/data/bad/foraged-quarantine/forager/javascript/npmjs.org/aikido/@girs/abi-3.0/@girs-abi-3.0-4.7.0.tgz",
+			label: "bad",
+			want: pathProvenance{
+				ecosystem: "javascript",
+				domain:    "npmjs.org",
+				feed:      "aikido",
+				pkg:       "@girs/abi-3.0",
+			},
+		},
+		{
+			name:  "sighted scan upload keeps its coordinate",
+			path:  "/srv/data/sighted/foraged/scan/pkg/cargo/rialo-s-loader-v4-program/0.5.0-alpha.0/rialo-s-loader-v4-program-0.5.0-alpha.0.crate",
+			label: "sighted",
+			want: pathProvenance{
+				ecosystem: "cargo",
+				pkg:       "rialo-s-loader-v4-program",
+				version:   "0.5.0-alpha.0",
+				purl:      "pkg:cargo/rialo-s-loader-v4-program@0.5.0-alpha.0",
+			},
+		},
+		{
+			name:  "quarantined sighted fetch keeps its feed",
+			path:  "/srv/data/bad/foraged-quarantine/forager/sighted/sha256/triage/0aa82d15/0aa82d15",
+			label: "bad",
+			want: pathProvenance{
+				ecosystem: "sighted",
+				feed:      "triage",
+				pkg:       "0aa82d15",
+			},
+		},
 		{
 			name:  "reviewed upload keeps its origin domain",
 			path:  "/srv/data/review/foraged-bad-review/sha/example.com/3f/a9/3fa9c1/tool.tgz",

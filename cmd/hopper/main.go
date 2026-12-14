@@ -66,6 +66,8 @@ commands:
                      today's (-types=github; look by default; -apply; once every writer spells the new way)
   repair-versions    correct releases stored with a digit-bearing name's tail glued on (3.0-4.7.0 for
                      @girs/abi-3.0 4.7.0); look by default; -apply; -after resumes
+  repair-feeds       restore the feeds walks overwrote with the package type on ruled uploads
+                     (good/foraged-promote/scan/pkg/…); after the fixed walker; look by default; -apply
 `
 
 func writeStderrf(format string, args ...any) {
@@ -405,6 +407,8 @@ func run(ctx context.Context) error {
 		return cmdRespell(ctx)
 	case "repair-versions":
 		return cmdRepairVersions(ctx)
+	case "repair-feeds":
+		return cmdRepairFeeds(ctx)
 	default:
 		writeStderrf("%s", usageText)
 		return errors.New("unknown command: " + os.Args[1])
@@ -3194,20 +3198,10 @@ func extractPathProvenance(path, label string) pathProvenance {
 	dirs := after[:len(after)-1]
 
 	switch {
-	case marker == "foraged":
-		return parseForagedDirs(dirs)
 	case isUploadProducer(marker):
 		return parseUploadDirs(dirs)
-	case isPromotionTree(marker):
-		// Promotion keeps whatever layout the sample had where it was
-		// discovered, so the grammar is whichever wrote it: an upload tree's
-		// leading tier segment, or forager's runtime/domain/feed/name. "pkg"
-		// and "sha" are reserved — neither is ever a runtime name — so the two
-		// are told apart without guessing.
-		if len(dirs) > 0 && (dirs[0] == coordinateTier || dirs[0] == digestTier) {
-			return parseUploadDirs(dirs)
-		}
-		return parseForagedDirs(dirs)
+	case marker == "foraged", isPromotionTree(marker):
+		return parseRuledDirs(dirs)
 	}
 	return parseHarvestDirs(dirs, label)
 }
@@ -3320,6 +3314,26 @@ func parseForagedDirs(dirs []string) pathProvenance {
 		p.pkg = unknownToEmpty(strings.Join(dirs[3:], "/"))
 	}
 	return p
+}
+
+// parseRuledDirs reads the subpath below a foraged/ marker or a promotion
+// tree. A ruling keeps whatever layout the sample had where it was discovered
+// (see rulingSubpath), so the grammar is whichever wrote it: forager's
+// runtime/domain/feed/name, or an upload tree's leading tier segment. A
+// sample ruled out of a producer's pool keeps the producer too ("scan/pkg/…",
+// "forager/javascript/…", review's "foraged/…", sighted/foraged/scan/…). The
+// producers, "pkg" and "sha" are reserved, never a runtime name, so the
+// producer is dropped and the two grammars are told apart without guessing.
+// Until 2026-12-13 the producer was read as the runtime: a promoted scan
+// upload came out as feed "cargo", and every walk overwrote the real one.
+func parseRuledDirs(dirs []string) pathProvenance {
+	if len(dirs) > 1 && (isUploadProducer(dirs[0]) || dirs[0] == "foraged") {
+		dirs = dirs[1:]
+	}
+	if len(dirs) > 0 && (dirs[0] == coordinateTier || dirs[0] == digestTier) {
+		return parseUploadDirs(dirs)
+	}
+	return parseForagedDirs(dirs)
 }
 
 // parseHarvestDirs preserves the legacy harvest-layout extraction: bad

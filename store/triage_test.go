@@ -814,14 +814,23 @@ func TestTriageMultiSighted(t *testing.T) {
 		subject, source, affected string
 		ago                       time.Duration
 	}{
-		{"pkg:npm/a", "x", "1", 10 * hour}, {"pkg:npm/a", "y", "1", 40 * hour},
-		{"pkg:npm/b", "x", "1", 5 * day}, {"pkg:npm/b", "y", "1", 6 * day},
-		{"pkg:npm/c", "x", "1", 2 * hour}, {"pkg:npm/c", "x", "1,9", 3 * hour},
-		{"pkg:npm/d", "x", "<2", 2 * hour}, {"pkg:npm/d", "y", "", 3 * hour},
-		{"pkg:npm/e", "x", "1", 2 * hour}, {"pkg:npm/e", "y", "1", 3 * hour},
-		{"pkg:npm/f", "x", "1", 20 * hour}, {"pkg:npm/f", "y", "1", 21 * hour},
-		{"pkg:npm/g", "x", "1", 40 * day}, {"pkg:npm/g", "y", "1", 41 * day},
-		{"pkg:npm/h", "x", "1", 50 * hour}, {"pkg:npm/h", "y", "1", 51 * hour}, {"pkg:npm/h", "z", "1", 4 * hour},
+		{"pkg:npm/a", "x", "1", 10 * hour},
+		{"pkg:npm/a", "y", "1", 40 * hour},
+		{"pkg:npm/b", "x", "1", 5 * day},
+		{"pkg:npm/b", "y", "1", 6 * day},
+		{"pkg:npm/c", "x", "1", 2 * hour},
+		{"pkg:npm/c", "x", "1,9", 3 * hour},
+		{"pkg:npm/d", "x", "<2", 2 * hour},
+		{"pkg:npm/d", "y", "", 3 * hour},
+		{"pkg:npm/e", "x", "1", 2 * hour},
+		{"pkg:npm/e", "y", "1", 3 * hour},
+		{"pkg:npm/f", "x", "1", 20 * hour},
+		{"pkg:npm/f", "y", "1", 21 * hour},
+		{"pkg:npm/g", "x", "1", 40 * day},
+		{"pkg:npm/g", "y", "1", 41 * day},
+		{"pkg:npm/h", "x", "1", 50 * hour},
+		{"pkg:npm/h", "y", "1", 51 * hour},
+		{"pkg:npm/h", "z", "1", 4 * hour},
 	} {
 		if _, err := st.pool.Exec(ctx, `INSERT INTO sightings (source, subject, affected, first_seen) VALUES ($1, $2, $3, $4)`,
 			c.source, c.subject, c.affected, now.Add(-c.ago)); err != nil {
@@ -888,7 +897,7 @@ func TestTriageUnconvictedHostileCap(t *testing.T) {
 	ctx := t.Context()
 	const top = `[{"id":"a","crit":5}]`
 	fs := make([]*fixture, 0, unconvictedCap+5)
-	for i := 0; i < unconvictedCap+5; i++ {
+	for i := range unconvictedCap + 5 {
 		fs = append(fs, with(base(fmt.Sprintf("f%04d", i), "unknown"), func(f *fixture) {
 			f.atomscan, f.top, f.created = "hostile", top, time.Duration(72+i)*time.Minute
 		}))
