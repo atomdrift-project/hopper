@@ -279,6 +279,36 @@ func TestTriageWindowed(t *testing.T) {
 			},
 			want: []string{"fresh package", "fresh good package"},
 		},
+		{
+			queue: "near-miss-24h",
+			files: []*fixture{
+				with(base("no level", "unknown"), pkgAt(2*hour, "pkg:npm/nolevel")),
+				with(base("suspicious", "unknown"), func(f *fixture) { pkgAt(2*hour, "pkg:npm/susp")(f); f.atomscan = "suspicious" }),
+				with(base("strict but unread", "unknown"), pkgAt(3*hour, "pkg:npm/unread")),
+				with(base("strict and read", "unknown"), func(f *fixture) { pkgAt(4*hour, "pkg:npm/read")(f); f.llmReason = "steals tokens" }),
+				with(base("loose but read", "unknown"), func(f *fixture) { pkgAt(5*hour, "pkg:npm/loose")(f); f.llmReason = "steals tokens" }),
+				with(base("labelled bad", "bad"), pkgAt(2*hour, "pkg:npm/bad")),
+				with(base("benign", "unknown"), func(f *fixture) { pkgAt(2*hour, "pkg:npm/benign")(f); f.atomscan = "benign" }),
+				with(base("older package", "unknown"), pkgAt(30*hour, "pkg:npm/older")),
+				with(base("loose file", "unknown"), func(f *fixture) { f.atomscan = "hostile"; f.created = 2 * hour }),
+				with(base("judged by 72h", "unknown"), pkgAt(2*hour, "pkg:npm/judged")),
+				with(base("judged by near-miss", "unknown"), pkgAt(2*hour, "pkg:npm/answered")),
+			},
+			after: func(ctx context.Context, t *testing.T, st *Store) {
+				t.Helper()
+				// Atomscan's level, which put leaves unset: 2 clears the
+				// alone bar, 5 does not.
+				for name, level := range map[string]int{"strict but unread": 2, "strict and read": 2, "loose but read": 5} {
+					if _, err := st.pool.Exec(ctx, `UPDATE verdicts v SET fires_at = $2 FROM samples s
+						WHERE s.id = v.sample_id AND s.sha256 = $1 AND v.scanner_id = 1`, digestOf(name), level); err != nil {
+						t.Fatal(err)
+					}
+				}
+				report(ctx, t, st, "judged by 72h", "review-purl-72h", 100*hour)
+				report(ctx, t, st, "judged by near-miss", "near-miss-24h", 100*hour)
+			},
+			want: []string{"suspicious", "no level", "strict but unread", "loose but read"},
+		},
 	} {
 		t.Run(tc.queue, func(t *testing.T) {
 			st := open(t)

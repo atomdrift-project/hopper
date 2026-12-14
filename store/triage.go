@@ -69,9 +69,14 @@ const (
 	// nobody outside has cited is taken at once.
 	falloutDescribeHeadStart = "12 hours"
 	reviewWindow             = 3 * day // review-purl-72h: package releases created this recently
+	nearMissWindow           = 1 * day // near-miss-24h: package releases created this recently
 	gauntletWindow           = 3 * day // gauntlet-72h: observations this recent; gauntlet the rest
 	confusshionMinBytes      = 32      // confusshion: smaller files hold nothing to review
 )
+
+// falloutLevelAlone is prism's bar for a catch no accuser backs: atomscan's
+// level must be this strict or stricter (prism's falloutLevelAlone).
+const falloutLevelAlone = "3"
 
 // gauntletQueues are the queues Store.gauntlet reads, each true when it holds
 // the observations of the last gauntletWindow and false when it holds the
@@ -378,11 +383,17 @@ func popularOnly(q triageQueue) triageQueue {
 // rows the pick joins (s, sc, a); probes is the rest of the queue's test,
 // run once per candidate (see fenced); order ranks the survivors.
 func defaultHostileWindow(window time.Duration, where, probes, order string) triageQueue {
+	return defaultClassWindow(window, `= 'hostile'`, where, probes, order)
+}
+
+// defaultClassWindow is defaultHostileWindow over the default classes that
+// classTest ("= 'hostile'", "IN ('hostile', 'suspicious')") admits.
+func defaultClassWindow(window time.Duration, classTest, where, probes, order string) triageQueue {
 	return func(ctx context.Context, st *Store, sel triageSel) ([]int64, error) {
 		return sel.ids(ctx, st, `SELECT s.id`+fenced(`SELECT s.id FROM verdicts a
 				JOIN scans sc ON sc.sample_id = a.sample_id
 				JOIN samples s ON s.id = a.sample_id
-				WHERE a.scanner_id = 1 AND `+defaultClassSQL("a", "")+` = 'hostile'
+				WHERE a.scanner_id = 1 AND `+defaultClassSQL("a", "")+` `+classTest+`
 				  AND `+defaultClassSQL("a", "")+` <> 'benign'
 				  AND sc.scanned_at > now() - $4::interval AND `+where)+`
 			AND `+triageShared+` AND `+triageServable+` AND `+probes+order+` LIMIT $3`,
@@ -419,15 +430,15 @@ var (
 // not convict: a dependency, or a release only atomscan calls hostile, where
 // there may be no rule to fix and so nothing else to take it out.
 const popularPark = `NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
-		                AND r.report_type IN ('popular', 'popular-tail', 'review-72h', 'review-30d', 'review-purl-72h', 'fallout', 'highest'))`
+		                AND r.report_type IN ('popular', 'popular-tail', 'review-72h', 'review-30d', 'review-purl-72h', 'near-miss-24h', 'fallout', 'highest'))`
 
-// hostileReviewPark retires a file fallout, review-purl-72h or highest has
+// hostileReviewPark retires a file fallout, review-purl-72h, near-miss-24h or highest has
 // judged from the first two: each asks whether a hostile call stands, so one
 // answer settles it for the others. review-72h and review-30d are the retired
 // names; their reports still count. highest asks it of the
 // model's call, the one these files mostly owe their place to.
 const hostileReviewPark = `NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
-		                AND r.report_type IN ('review-72h', 'review-30d', 'review-purl-72h', 'fallout', 'highest'))`
+		                AND r.report_type IN ('review-72h', 'review-30d', 'review-purl-72h', 'near-miss-24h', 'fallout', 'highest'))`
 
 // hostileFresh is who fallout and the review queues pick from: settled files
 // created in the window ($4), registry entries aside.
@@ -491,6 +502,26 @@ var triageQueues = map[string]triageQueue{
 	// or from fallout, retires a file for good. The rest of the list has no
 	// queue of its own: promoter files what needs review under review/.
 	"review-purl-72h": defaultHostileWindow(reviewWindow, hostileReview+` AND `+purlNamed, hostileReviewOpen, newest),
+
+	// near-miss-24h: the near-term head of prism's /review page, which lists
+	// the traceable catches the Fallout log turns away. Prism decides that
+	// from the row (falloutMisses); this approximates it for package releases
+	// created in the last nearMissWindow that atomscan calls hostile or
+	// suspicious and no review has labelled bad (a bad label passes the grade
+	// outright). The file misses a bar when
+	//   - its level is none or past falloutLevelAlone (3), the strictest bar
+	//     a catch faces: prism also passes a lone accuser to 5 and two to any
+	//     level, from a ledger count this selector does not read, so a file
+	//     that only accusers carry over the bar is queued here and not on the
+	//     page, or
+	//   - no LLM read of ours called it hostile with a stated reason.
+	// Files review-purl-72h or fallout has already judged are retired by the
+	// shared park, so a hostile file the 72h queue took is not asked twice.
+	"near-miss-24h": defaultClassWindow(nearMissWindow, `IN ('hostile', 'suspicious')`,
+		hostileReview+` AND `+purlNamed+` AND (a.fires_at IS NULL OR a.fires_at < 0 OR a.fires_at > `+falloutLevelAlone+`
+			OR NOT EXISTS (SELECT 1 FROM verdicts lv WHERE lv.sample_id = s.id AND lv.scanner_id = 4
+			               AND lv.class = 'hostile' AND coalesce(lv.summary->>'reason', '') <> ''))`,
+		hostileReviewOpen, newest),
 
 	"fp-trait":      fpTrait,
 	"version-drift": versionDrift,
