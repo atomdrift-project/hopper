@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -142,19 +143,28 @@ func (st *Store) LocationsRecorded(ctx context.Context, sha256 []byte, first, se
 // PrepareMove records the destination of a move, and any label change, while
 // the source is still recorded: whatever happens next, the catalog names a
 // path that holds the bytes. It reports false when neither end is recorded
-// for the file. A destination path recorded for other bytes is an error; so
-// is a label other than expectedLabel, when one is given.
+// for the file. A label other than expectedLabel, when one is given, is an
+// error.
+//
+// The caller has put this file's bytes at newRel, or confirmed them there,
+// before preparing (hopper.MoveLocation publishes or hashes the destination
+// first). So a destination still recorded for other bytes is a stale row, left
+// by a move whose source row outlived it, and it passes to this file, as a walk
+// would pass it on finding these bytes there (locationSet). On 2026-12-14 one
+// such row stopped a review/ file moving onto a pending/ copy of itself.
 //
 // A label change is appended to label_events, and a file labelled bad has
 // its last scan flagged for triage. One that changes the review a lookup
 // serves is announced (OnChange) once committed.
 func (st *Store) PrepareMove(ctx context.Context, sha256 []byte, oldRel, newRel string, relabel *Relabel, expectedLabel string) (bool, error) {
 	var (
-		prepared bool
-		served   []moved
-		id       int64
+		prepared  bool
+		served    []moved
+		id        int64
+		displaced []byte // the file a stale destination row named
 	)
 	err := pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
+		displaced = nil // a retried transaction starts over
 		var label, source string
 		err := tx.QueryRow(ctx, `SELECT id, label::text, coalesce(label_source, '') FROM samples WHERE sha256 = $1 FOR NO KEY UPDATE`,
 			sha256).Scan(&id, &label, &source)
@@ -177,6 +187,12 @@ func (st *Store) PrepareMove(ctx context.Context, sha256 []byte, oldRel, newRel 
 			return nil
 		}
 		if oldHeld && oldRel != newRel {
+			err := tx.QueryRow(ctx, `DELETE FROM locations l USING samples s
+				WHERE l.path = $1 AND l.sample_id <> $2 AND s.id = l.sample_id
+				RETURNING s.sha256`, newRel, id).Scan(&displaced)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
 			tag, err := tx.Exec(ctx, `INSERT INTO locations (path, sample_id, source, feed, mtime)
 				SELECT $2, sample_id, source, feed, mtime FROM locations WHERE path = $1
 				ON CONFLICT (path) DO UPDATE SET seen_at = now() WHERE locations.sample_id = EXCLUDED.sample_id`, oldRel, newRel)
@@ -184,6 +200,8 @@ func (st *Store) PrepareMove(ctx context.Context, sha256 []byte, oldRel, newRel 
 				return err
 			}
 			if tag.RowsAffected() == 0 {
+				// Recorded for other bytes since the stale row went: a
+				// concurrent writer, not a leftover.
 				return fmt.Errorf("destination %s holds other bytes", newRel)
 			}
 		}
@@ -200,6 +218,10 @@ func (st *Store) PrepareMove(ctx context.Context, sha256 []byte, oldRel, newRel 
 			return false, err
 		}
 		return false, fmt.Errorf("store: prepare move: %w", err)
+	}
+	if displaced != nil {
+		slog.WarnContext(ctx, "store: move took over a stale location row", "path", newRel,
+			"sha256", hex.EncodeToString(sha256), "displaced_sha256", hex.EncodeToString(displaced))
 	}
 	if prepared {
 		st.notify(ctx, "label", served)
@@ -268,6 +290,54 @@ func applyRelabel(ctx context.Context, tx pgx.Tx, id int64, sha256 []byte, label
 		return nil, nil
 	}
 	return []moved{{from: servedLabel(label, source), to: servedLabel(to.Label, to.Source), id: id}}, nil
+}
+
+// ReviewCopy is a copy of a file in the review pool, and the copy that makes
+// it redundant, if there is one.
+type ReviewCopy struct {
+	Path   string
+	SHA256 string // hex
+	Label  string
+	// Keep is the file's most recently seen copy in the pool its label puts
+	// it in: good/ for good, bad/ for bad, and so on, and pending/ or
+	// incoming/, where promoter reads, for a file still unknown — never the
+	// legacy unknown/ pool, which shares the label's name but which nothing
+	// reads. Empty when it has none, and the review copy is the one to keep.
+	Keep string
+}
+
+// ReviewCopies returns the review pool's copies after the path after, in path
+// order, at most limit, each with the copy that makes it redundant.
+//
+// A ruling moves only a file's most recently seen copy, so a file with a copy
+// in pending/ as well as one in review/ came out of a bulk review→pending
+// move (2026-12-14) with its review copy still there, and a file labelled
+// through another copy keeps its review copy for good: the review queue
+// serves only unknown files, so nothing ever looks at it again.
+//
+// review/broken/ is skipped: the broken ruling files a copy there on purpose.
+func (st *Store) ReviewCopies(ctx context.Context, after string, limit int) ([]ReviewCopy, error) {
+	rows, err := st.pool.Query(ctx, `WITH w AS (
+			SELECT path, sample_id FROM locations
+			WHERE path > greatest($1, 'review/') AND path < 'review0' AND NOT starts_with(path, 'review/broken/')
+			ORDER BY path LIMIT $2)
+		SELECT w.path, encode(s.sha256, 'hex'), s.label::text, coalesce(k.path, '')
+		FROM w JOIN samples s ON s.id = w.sample_id
+		LEFT JOIN LATERAL (
+			SELECT o.path FROM locations o
+			WHERE o.sample_id = s.id
+			  AND CASE WHEN s.label = 'unknown' THEN split_part(o.path, '/', 1) IN ('pending', 'incoming')
+			           ELSE split_part(o.path, '/', 1) = s.label::text END
+			ORDER BY o.seen_at DESC, o.path LIMIT 1) k ON true
+		ORDER BY w.path`, after, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: review copies: %w", err)
+	}
+	copies, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ReviewCopy])
+	if err != nil {
+		return nil, fmt.Errorf("store: review copies: %w", err)
+	}
+	return copies, nil
 }
 
 // FinishMove retires the source of a move once its destination is recorded,

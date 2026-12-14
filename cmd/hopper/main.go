@@ -68,6 +68,8 @@ commands:
                      @girs/abi-3.0 4.7.0); look by default; -apply; -after resumes
   repair-feeds       restore the feeds walks overwrote with the package type on ruled uploads
                      (good/foraged-promote/scan/pkg/…); after the fixed walker; look by default; -apply
+  drop-redundant     remove review/ copies of files already in their label's pool (pending/ or incoming/
+                     while unknown), once the keeper's bytes are confirmed; look by default; -apply -data
 `
 
 func writeStderrf(format string, args ...any) {
@@ -409,6 +411,8 @@ func run(ctx context.Context) error {
 		return cmdRepairVersions(ctx)
 	case "repair-feeds":
 		return cmdRepairFeeds(ctx)
+	case "drop-redundant":
+		return cmdDropRedundant(ctx)
 	default:
 		writeStderrf("%s", usageText)
 		return errors.New("unknown command: " + os.Args[1])

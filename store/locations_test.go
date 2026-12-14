@@ -74,12 +74,26 @@ func TestMove(t *testing.T) {
 		}
 	})
 
-	t.Run("a destination holding other bytes is refused", func(t *testing.T) {
-		if _, err := st.PrepareMove(ctx, sha, "bad/a/sample", "pool/other", nil, ""); err == nil {
-			t.Error("the move took a path recorded for other bytes")
+	t.Run("a destination row naming other bytes is stale, and passes to the file moved there", func(t *testing.T) {
+		// The mover has put these bytes at pool/other before preparing, so
+		// the row naming "other" there is a leftover.
+		if ok, err := st.PrepareMove(ctx, sha, "bad/a/sample", "pool/other", nil, ""); err != nil || !ok {
+			t.Fatalf("prepare: %v, %v", ok, err)
+		}
+		got := paths()
+		slices.Sort(got)
+		if want := []string{"bad/a/sample", "pool/other"}; !slices.Equal(got, want) {
+			t.Errorf("paths %q, want %q", got, want)
+		}
+		if l, err := st.LabelOf(ctx, digestOf("other")); err != nil || len(l.Paths) != 0 {
+			t.Errorf("the displaced file still has %+v, %v; want no paths", l, err)
+		}
+		// Undo the move, so the subtests after this start where they did.
+		if ok, err := st.FinishMove(ctx, sha, "pool/other", "bad/a/sample"); err != nil || !ok {
+			t.Fatalf("finish: %v, %v", ok, err)
 		}
 		if got := paths(); !slices.Equal(got, []string{"bad/a/sample"}) {
-			t.Errorf("paths %q after a refused move", got)
+			t.Errorf("paths %q after the undo", got)
 		}
 	})
 
@@ -171,5 +185,48 @@ func TestQueueSiblings(t *testing.T) {
 	want := map[string]Priority{hexOf(digestOf("older sibling")): QueueRepair, hexOf(digestOf("never scanned")): QueueRepair}
 	if got := priorities(ctx, t, st); n != 2 || !maps.Equal(got, want) {
 		t.Errorf("queued %d: %v, want %v", n, got, want)
+	}
+}
+
+func TestReviewCopies(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	at := func(path string) func(*fixture) { return func(f *fixture) { f.path = path } }
+	world(ctx, t, st,
+		with(base("parked", "unknown"), at("review/a/parked")),
+		with(base("lone", "unknown"), at("review/b/lone")),
+		with(base("labelled", "good"), at("review/c/labelled")),
+		with(base("astray", "good"), at("review/d/astray")),
+		with(base("legacy", "unknown"), at("review/e/legacy")),
+		with(base("broken", "unknown"), at("review/broken/f/broken")),
+		with(base("elsewhere", "unknown"), at("pending/g/elsewhere")),
+	)
+	place(ctx, t, st, digestOf("parked"), "pending/a/parked")
+	place(ctx, t, st, digestOf("labelled"), "good/foraged-promote/c/labelled")
+	place(ctx, t, st, digestOf("astray"), "pending/d/astray") // good, but not in good/
+	place(ctx, t, st, digestOf("legacy"), "unknown/e/legacy") // promoter never reads unknown/
+	place(ctx, t, st, digestOf("broken"), "pending/f/broken")
+
+	var got []ReviewCopy
+	for after := ""; ; {
+		page, err := st.ReviewCopies(ctx, after, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		got = append(got, page...)
+		after = page[len(page)-1].Path
+	}
+	want := []ReviewCopy{
+		{Path: "review/a/parked", SHA256: hexOf(digestOf("parked")), Label: "unknown", Keep: "pending/a/parked"},
+		{Path: "review/b/lone", SHA256: hexOf(digestOf("lone")), Label: "unknown"},
+		{Path: "review/c/labelled", SHA256: hexOf(digestOf("labelled")), Label: "good", Keep: "good/foraged-promote/c/labelled"},
+		{Path: "review/d/astray", SHA256: hexOf(digestOf("astray")), Label: "good"},
+		{Path: "review/e/legacy", SHA256: hexOf(digestOf("legacy")), Label: "unknown"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("review copies\n got %+v\nwant %+v", got, want)
 	}
 }

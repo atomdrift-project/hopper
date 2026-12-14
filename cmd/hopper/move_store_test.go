@@ -230,6 +230,45 @@ func TestMoveLocationDoesNotClobberConflict(t *testing.T) {
 	}
 }
 
+// A destination that holds these very bytes, under a row still naming a file
+// that left long ago, is a duplicate, not a conflict: the move lands on it and
+// the row passes to the file that is there. On 2026-12-14 the row of a
+// promoted sample, left in pending/, stopped a review/ copy of a newrelic-cli
+// upload moving onto the identical pending/ copy.
+func TestMoveLocationTakesOverStaleRow(t *testing.T) {
+	ctx := t.Context()
+	oldRel, newRel := "review/scan/pkg/a.bin", "pending/scan/pkg/a.bin"
+	content := []byte("source")
+	st, root, sha := moveFixture(t, content, oldRel)
+	oldAbs := filepath.Join(root, filepath.FromSlash(oldRel))
+	newAbs := filepath.Join(root, filepath.FromSlash(newRel))
+	writeFile(t, newAbs, content)
+	gone := testSHA256([]byte("promoted long ago"))
+	if _, err := st.Ingest(ctx, []store.Arrival{{
+		SHA256: digestOf(gone), Size: 17, Path: newRel, Source: "scan", Label: "good", LabelSource: "promoter",
+	}}, store.QueueNew); err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+
+	if _, err := hopper.MoveLocation(ctx, storeCatalog{st}, hopper.MoveLocationOptions{
+		DataRoot: root, SHA256: sha, OldPath: oldRel, NewPath: newRel,
+	}); err != nil {
+		t.Fatalf("MoveLocation: %v", err)
+	}
+	if got, err := os.ReadFile(newAbs); err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("destination = %q, %v", got, err)
+	}
+	if _, err := os.Stat(oldAbs); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("source remains: %v", err)
+	}
+	if got := movePaths(t, st, sha); !slices.Equal(got, []string{newRel}) {
+		t.Fatalf("paths = %q, want [%s]", got, newRel)
+	}
+	if got := movePaths(t, st, gone); len(got) != 0 {
+		t.Fatalf("the stale row's file still has %q", got)
+	}
+}
+
 // Two rulings racing in opposite directions over the same pair of copies must
 // leave one of them, never neither.
 func TestOppositeMovesKeepOneCopy(t *testing.T) {
