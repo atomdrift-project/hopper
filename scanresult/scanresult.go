@@ -79,14 +79,14 @@ func (s Stamp) PolicyCutoff() *uint16 {
 
 // Ref is something a scanned artifact points at: a package or a URL.
 type Ref struct {
-	Kind string `json:"kind"` // dependency, command or url_fetch
+	Kind string `json:"kind"` // dependency, command or url_fetch, as stored
 	Name string `json:"name"` // a PURL without its version, or a URL
 	// Version is the exact version the ref is bound to: the declared one if
 	// it was exact, else the one scan resolved, else empty.
 	Version string `json:"version,omitempty"`
 	// Requested is the constraint as written, empty when it was exact.
 	Requested string `json:"requested,omitempty"`
-	// SHA256 is, for a url_fetch ref, the hex digest of what scan fetched.
+	// SHA256 is the hex digest of what scan fetched, if it fetched anything.
 	SHA256 string `json:"sha256,omitempty"`
 }
 
@@ -134,7 +134,13 @@ var Jurors = []string{"floor", "ml", "llm", "drift_heuristic", "drift_llm"}
 // rejected: a scanner is added to hopper's schema, and here, before it is sent.
 var Scanners = []string{"clamav", "malcontent", "guarddog"}
 
-var refKinds = map[string]bool{"dependency": true, "command": true, "url_fetch": true}
+// refKinds maps each spelling of a ref kind a body may use to the one hopper
+// stores. Emitters are moving to the short spellings; both are accepted.
+var refKinds = map[string]string{
+	"dependency": "dependency", "dep": "dependency",
+	"command": "command", "cmd": "command",
+	"url_fetch": "url_fetch", "url": "url_fetch",
+}
 
 // ErrMalformed is wrapped by every error that says the body itself is wrong,
 // so a caller can tell a bad upload from a failing database.
@@ -295,6 +301,11 @@ func (l *fileLine) file() (File, error) {
 		f.Refs = *l.Refs
 		if f.Refs == nil {
 			f.Refs = []Ref{}
+		}
+		for i := range f.Refs {
+			if kind, ok := refKinds[f.Refs[i].Kind]; ok {
+				f.Refs[i].Kind = kind
+			}
 		}
 	}
 	return f, nil
@@ -602,18 +613,16 @@ func members(children []int, paths []string, self, n int) error {
 	return nil
 }
 
-// Check reports whether r can be stored: a known kind and a PURL or URL name.
+// Check reports whether r can be stored: a known kind in its stored spelling
+// and a PURL or URL name.
 func (r Ref) Check() error {
-	if !refKinds[r.Kind] {
+	if stored, ok := refKinds[r.Kind]; !ok || stored != r.Kind {
 		return fmt.Errorf("kind %q", r.Kind)
 	}
 	if len(r.Name) > MaxName || len(r.Version) > MaxVersion || len(r.Requested) > MaxVersion {
 		return errors.New("name, version or requested too long")
 	}
 	if r.SHA256 != "" {
-		if r.Kind != "url_fetch" {
-			return fmt.Errorf("sha256 on a %s ref", r.Kind)
-		}
 		if _, err := digest(r.SHA256); err != nil {
 			return fmt.Errorf("sha256: %w", err)
 		}

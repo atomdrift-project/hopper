@@ -63,9 +63,9 @@ type Cited struct {
 // Record, and never stored; a conviction or acquittal anywhere shows on the
 // next lookup with no fan-out.
 //
-// A reference is resolved one hop, at the version scan pinned. A URL raises
-// when the newest file held under it is hostile, or the bytes it served when
-// scanned are. A reference back to the file itself cannot raise it. Files are
+// A reference is resolved one hop, at the version scan pinned. Any reference
+// raises when the bytes scan fetched for it are hostile, and a URL also when
+// the newest file held under it is. A reference back to the file itself cannot raise it. Files are
 // walked through contents to raiseDepth levels. A file
 // labelled good never raises: the label is the brake on a false positive in a
 // popular package, which would otherwise make every declarer hostile. Nor
@@ -152,7 +152,7 @@ func hostileTargets(scanner string) string {
 					UNION ALL
 					SELECT s.id, s.sha256, v.fires_at
 					FROM samples s` + verdict + `
-					WHERE r.kind = 'url_fetch' AND s.sha256 = r.fetched AND ` + raiseLabel
+					WHERE s.sha256 = r.fetched AND ` + raiseLabel
 }
 
 // raisingRefs returns the references of file id that resolve to something

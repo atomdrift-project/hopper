@@ -160,6 +160,16 @@ func TestRaise(t *testing.T) {
 			own:  -1, want: []string{"url_fetch:https://example.com/x.sh@"}, level: 11,
 		},
 		{
+			name: "a dependency raises by the hostile bytes scan fetched for it, whatever its name holds",
+			refs: []map[string]any{{"kind": "dependency", "name": "pkg:npm/unknown", "version": "1.0.0", "sha256": sum("served bytes")}},
+			own:  -1, want: []string{"dependency:pkg:npm/unknown@1.0.0"}, level: 11,
+		},
+		{
+			name: "fetched bytes labelled good do not, though atomscan holds them hostile",
+			refs: []map[string]any{{"kind": "dependency", "name": "pkg:npm/popular", "version": "2.0.0", "sha256": sum("popular 2.0.0")}},
+			own:  -1,
+		},
+		{
 			name:    "a hostile file inside a contained archive raises, and its own level is kept when tighter",
 			members: []string{"nested"},
 			own:     1, want: []string{"member:" + hexOf(digestOf("bad script"))[:6]}, level: 1,

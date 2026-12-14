@@ -112,6 +112,31 @@ func TestDecode(t *testing.T) {
 
 // A newer scanner may say more about itself in the header than this hopper
 // knows; its result is still taken, its known fields read as ever.
+// TestDecodeRefKinds checks that both spellings of a ref kind decode to the
+// stored one, and that a ref of any kind keeps the digest of what was fetched.
+func TestDecodeRefKinds(t *testing.T) {
+	r := archive()
+	r.files[0]["refs"] = []map[string]any{
+		{"kind": "dep", "name": "pkg:npm/left-pad", "version": "1.3.0", "sha256": sum("tarball")},
+		{"kind": "cmd", "name": "pkg:generic/curl"},
+		{"kind": "url", "name": "https://example.com/x.sh", "sha256": sum("served")},
+		{"kind": "url_fetch", "name": "https://example.com/y.sh"},
+	}
+	files, err := decodeAndCheck(r.body(t).Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Ref{
+		{Kind: "dependency", Name: "pkg:npm/left-pad", Version: "1.3.0", SHA256: sum("tarball")},
+		{Kind: "command", Name: "pkg:generic/curl"},
+		{Kind: "url_fetch", Name: "https://example.com/x.sh", SHA256: sum("served")},
+		{Kind: "url_fetch", Name: "https://example.com/y.sh"},
+	}
+	if !slices.Equal(files[0].Refs, want) {
+		t.Errorf("refs %+v, want %+v", files[0].Refs, want)
+	}
+}
+
 func TestDecodeToleratesUnknownHeaderFields(t *testing.T) {
 	r := archive()
 	r.header = strings.Replace(r.header, `"ms":40`, `"ms":40,"gpu":"none"},"shard":3,"x":{"y":1`, 1)
@@ -161,6 +186,7 @@ func TestDecodeRejects(t *testing.T) {
 		"failed, with jurors":   {func(r *result) { r.files[1]["verdict"] = map[string]any{"outcome": "timeout", "error": "60s"} }, "did not succeed"},
 		"reference to a path":   {func(r *result) { r.files[0]["refs"] = []map[string]any{{"kind": "dependency", "name": "../x"}} }, "neither a PURL"},
 		"unknown ref kind":      {func(r *result) { r.files[0]["refs"] = []map[string]any{{"kind": "import", "name": "pkg:npm/x"}} }, "kind"},
+		"empty ref kind":        {func(r *result) { r.files[0]["refs"] = []map[string]any{{"kind": "", "name": "pkg:npm/x"}} }, `kind ""`},
 		"refs on a member":      {func(r *result) { r.files[1]["refs"] = []map[string]any{} }, "member's line"},
 		"llm on a member":       {func(r *result) { r.files[1]["llm"] = map[string]any{"class": "benign"} }, "member's line"},
 		"drift_llm on a member": {func(r *result) { r.files[1]["drift_llm"] = map[string]any{"class": "benign"} }, "member's line"},
@@ -175,9 +201,6 @@ func TestDecodeRejects(t *testing.T) {
 		"scanner with a report": {func(r *result) {
 			r.files[0]["scanners"] = map[string]any{"malcontent": map[string]any{"class": "benign", "report": sum("x")}}
 		}, "report is not stored yet"},
-		"digest on a package": {func(r *result) {
-			r.files[0]["refs"] = []map[string]any{{"kind": "dependency", "name": "pkg:npm/x", "sha256": sum("x")}}
-		}, "sha256 on a dependency"},
 		"short URL digest": {func(r *result) {
 			r.files[0]["refs"] = []map[string]any{{"kind": "url_fetch", "name": "https://x", "sha256": "ab"}}
 		}, "not a sha256"},
