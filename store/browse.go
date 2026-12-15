@@ -500,6 +500,9 @@ type FeedRow struct {
 	// RegistryDownloads come from the registry record in the provenance.
 	RegistryTitle       string
 	RegistryDescription string
+	// RegistryPublished is when the registry says this release was published
+	// (the record's published_at); zero when the record gave none.
+	RegistryPublished time.Time
 	// Organization and Project are who the file says made it and what it
 	// says it is, from cleave's identity claim (a PE's version resource, a
 	// Go binary's module path); empty when it named neither, or when the
@@ -566,6 +569,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 			path, source, feed   *string
 			mlProb               *float64
 			downloads            *float64
+			published            *time.Time
 			title, desc, fname   string
 			name, fileType, ucls *string
 			labelBy              *string
@@ -573,7 +577,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 		)
 		err := row.Scan(&r.ID, &r.SHA256, &name, &r.Version, &fileType, &r.Label, &labelBy, &r.CreatedAt, &r.URL, &r.Cited,
 			&fname, &path, &source, &feed, &r.Class, &fires, &sum, &mlProb, &ucls, &llm, &scanned,
-			&title, &desc, &downloads, &r.Organization, &r.Project, &feeds, &sighted)
+			&title, &desc, &downloads, &published, &r.Organization, &r.Project, &feeds, &sighted)
 		if err != nil {
 			return r, err
 		}
@@ -585,6 +589,9 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 		r.CreatedAt, r.FiresAt, r.MLProb = r.CreatedAt.UTC(), fires, mlProb
 		if downloads != nil {
 			r.RegistryDownloads = int64(*downloads)
+		}
+		if published != nil {
+			r.RegistryPublished = published.UTC()
 		}
 		if scanned != nil {
 			r.ScannedAt = scanned.UTC()
@@ -796,6 +803,9 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 			coalesce(left(s.provenance->'registry'->'record'->>'description', 300), ''),
 			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'downloads_total') = 'number'
 				THEN (s.provenance->'registry'->'record'->>'downloads_total')::float8 END,
+			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'published_at') = 'number'
+				AND (s.provenance->'registry'->'record'->>'published_at')::float8 > 0
+				THEN to_timestamp((s.provenance->'registry'->'record'->>'published_at')::float8) END,
 			` + ident + `,
 			` + facetInputs + `
 		FROM page p

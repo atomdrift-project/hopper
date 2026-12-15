@@ -21,7 +21,7 @@ func TestBrowse(t *testing.T) {
 	ingest(ctx, t, st, QueueNew, Arrival{
 		SHA256: pkg, Size: 4000, Path: "good/npm/evil-1.0.0.tgz", Source: "walk", Feed: "npmjs.org",
 		Name: "pkg:npm/evil", Version: "1.0.0", URL: "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz", Mtime: &mtime,
-		Provenance: []byte(`{"artifact":{"filename":"evil-1.0.0.tgz"},"registry":{"record":{"title":"Evil","description":"does things","downloads_total":1234}}}`),
+		Provenance: []byte(`{"artifact":{"filename":"evil-1.0.0.tgz"},"registry":{"record":{"title":"Evil","description":"does things","downloads_total":1234,"published_at":1695686316}}}`),
 	})
 	r.write(ctx, t, st)
 
@@ -91,6 +91,7 @@ func TestBrowse(t *testing.T) {
 	f := rows[0]
 	if f.Name != "pkg:npm/evil" || f.Class != "hostile" || f.Filename != "evil-1.0.0.tgz" || f.Feed != "npmjs.org" ||
 		f.RegistryTitle != "Evil" || f.RegistryDescription != "does things" || f.RegistryDownloads != 1234 ||
+		!f.RegistryPublished.Equal(time.Unix(1695686316, 0)) ||
 		f.MLProb == nil || *f.MLProb != 0.05 || len(f.Top) != 1 || f.Reason == "" || f.ScannedAt.IsZero() {
 		t.Errorf("feed row %+v", f)
 	}
