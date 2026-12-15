@@ -60,9 +60,9 @@ commands:
                      --go-modules or --good-with-hostile
   triage             download the triage queues to /var/tmp/hopper-triage
   post-triage        apply triage verdicts: re-scan, move + flip mislabeled samples
-  mv                 relabel SHA-256s (-target=good|bad|sighted|inconclusive|dual-use|pending|review)
+  mv                 relabel SHA-256s (-target=good|bad|sighted|inconclusive|dual-use|unknown|pending|review)
   cascade-backfill   pass good/bad archive labels to the files inside (dry-run)
-  demote-unsighted   file bad releases no claim convicts as inconclusive (-ecosystems=npm,pypi;
+  demote-unsighted   unlabel bad releases convicted by claims about other releases (-ecosystems=npm,pypi;
                      -source=promoter; look by default; -apply)
   respell            move names and sighting subjects stored under an older canonical spelling onto
                      today's (-types=github; look by default; -apply; once every writer spells the new way)

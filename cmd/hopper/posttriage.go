@@ -264,6 +264,11 @@ func rulingPlan(_ *hopper.Sample, oldRel, ruling string) (placement, bool) {
 		return placement{newRel: filepath.Join(inconclusiveTree, sub), label: "inconclusive", source: "triage"}, true
 	case "dual-use":
 		return placement{newRel: filepath.Join(dualUseTree, sub), label: "dual-use", source: "triage"}, true
+	case "unknown":
+		// Takes a label off: the file returns to the pending pool, which
+		// promoter walks, so a wrongly ruled sample is triaged again instead
+		// of parked. The source is cleared — nobody has ruled on it now.
+		return placement{newRel: filepath.Join(pendingPool, sub), label: "unknown"}, true
 	case "pending":
 		return workflowPlan(oldRel, pendingPool, false)
 	case "review":
@@ -656,6 +661,8 @@ func alreadyRuled(label, oldRel string, verdict triageVerdict) bool {
 		return label == "inconclusive" && strings.HasPrefix(oldRel, inconclusiveTree+"/")
 	case verdict.Ruling == "dual-use":
 		return label == "dual-use" && strings.HasPrefix(oldRel, dualUseTree+"/")
+	case verdict.Ruling == "unknown":
+		return label == "unknown" && strings.HasPrefix(oldRel, pendingPool+"/")
 	}
 	return false
 }
@@ -722,7 +729,7 @@ func (*apiServer) triagePlan(samp *hopper.Sample, oldRel string, v triageVerdict
 	if v.Ruling != "" {
 		plan, ok := rulingPlan(samp, oldRel, v.Ruling)
 		if !ok {
-			return placement{}, errors.New(`ruling must be "good", "bad", "sighted", "inconclusive", "dual-use", "pending", "review", or "broken"` +
+			return placement{}, errors.New(`ruling must be "good", "bad", "sighted", "inconclusive", "dual-use", "unknown", "pending", "review", or "broken"` +
 				` ("purgatory" aliases "inconclusive")`)
 		}
 		if workflowRuling(v.Ruling) && samp.Label != "unknown" {

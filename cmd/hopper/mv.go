@@ -44,7 +44,9 @@ import (
 //     preserved. Reviewed inconclusive and dual-use samples must not train either
 //     way. "pending", "review" and "broken" are path-only workflow moves and
 //     the master rejects them for anything not currently labeled "unknown";
-//     "broken" files the sample under review/broken/.
+//     "broken" files the sample under review/broken/. "unknown" takes the
+//     label off any sample and returns its file to pending/, where promoter
+//     triages it again.
 //
 // Correcting a mislabeled sample is the first flow, which is why -target=good
 // and -target=bad send a verdict rather than the identically-spelled ruling.
@@ -55,13 +57,14 @@ var mvTargets = map[string]string{
 	"purgatory":    "ruling",
 	"inconclusive": "ruling",
 	"dual-use":     "ruling",
+	"unknown":      "ruling",
 	"pending":      "ruling",
 	"review":       "ruling",
 	"broken":       "ruling",
 }
 
 func mvTargetNames() string {
-	return "good, bad, sighted, inconclusive, dual-use, pending, review, broken (purgatory is an alias for inconclusive)"
+	return "good, bad, sighted, inconclusive, dual-use, unknown, pending, review, broken (purgatory is an alias for inconclusive)"
 }
 
 func cmdMv(ctx context.Context) error {

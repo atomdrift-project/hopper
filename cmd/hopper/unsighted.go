@@ -11,8 +11,8 @@ package main
 // given ecosystems whose package carries malicious claims, every one of them
 // naming other exact releases, and that no claim convicts under hopper's own
 // rule (hopper.AssessRelease: the claim names the file, names this release, or
-// says every release). It files them under -target, inconclusive by default,
-// so that they train neither way until something looks at them again.
+// says every release). It takes their label off (-target=unknown, the
+// default), returning them to pending/ so promoter triages them again.
 //
 // Two kinds of release are left alone. One whose package no feed accuses was
 // convicted on other evidence (a hostile scan, a pulled package), which the
@@ -53,7 +53,7 @@ func cmdDemoteUnsighted(ctx context.Context) error {
 	baseURL := f.String("url", "http://hopper-api:8081/", "hopper master API base URL") //nolint:revive // unsecure-url-scheme: internal cluster HTTP
 	ecosystems := f.String("ecosystems", "", "comma-separated purl types to walk, e.g. npm,pypi (required)")
 	sources := f.String("source", "promoter", "comma-separated label_source values to consider; empty for every source")
-	target := f.String("target", "inconclusive", "where the misconvicted releases go: inconclusive, sighted or good")
+	target := f.String("target", "unknown", "where the misconvicted releases go: unknown (back to pending/ for triage), inconclusive, sighted or good")
 	types := f.String("types", strings.Join(packageFileTypes, ","), "comma-separated file types to read; the walk uses the labelled-route index, "+
 		"which a name filter alone cannot")
 	apply := f.Bool("apply", false, "move the samples; default is a read-only look")
@@ -64,9 +64,9 @@ func cmdDemoteUnsighted(ctx context.Context) error {
 		return errors.New("demote-unsighted: -ecosystems is required (e.g. npm,pypi)")
 	}
 	switch *target {
-	case "inconclusive", "sighted", "good":
+	case "unknown", "inconclusive", "sighted", "good":
 	default:
-		return fmt.Errorf("demote-unsighted: -target %q: want inconclusive, sighted or good", *target)
+		return fmt.Errorf("demote-unsighted: -target %q: want unknown, inconclusive, sighted or good", *target)
 	}
 	fileTypes := splitList(*types)
 	if len(fileTypes) == 0 {
@@ -93,7 +93,10 @@ func cmdDemoteUnsighted(ctx context.Context) error {
 
 	verdicts := make([]triageVerdict, 0, len(found))
 	for _, s := range found {
-		v := triageVerdict{SHA256: s.SHA256, Source: "demote-unsighted"}
+		v := triageVerdict{SHA256: s.SHA256}
+		if *target != "unknown" {
+			v.Source = "demote-unsighted"
+		}
 		if *target == "good" {
 			v.Verdict = "good"
 		} else {

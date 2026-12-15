@@ -62,6 +62,8 @@ func TestRulingPlanPreservesSubpath(t *testing.T) {
 		{"dual-use to inconclusive", "dual-use/" + sub, "inconclusive", "inconclusive/" + sub},
 		{"dual-use to good", "dual-use/" + sub, "good", "good/foraged-promote/" + sub},
 		{"inconclusive to bad", "inconclusive/" + sub, "bad", "bad/foraged-quarantine/" + sub},
+		{"inconclusive to unknown", "inconclusive/" + sub, "unknown", "pending/" + sub},
+		{"quarantine to unknown", "bad/foraged-quarantine/" + sub, "unknown", "pending/" + sub},
 		{"mislabeled to sighted", "good/mislabeled-bad/" + sub, "sighted", "sighted/foraged/mislabeled-bad/" + sub},
 		{"mislabeled acquit", "bad/mislabeled-good/" + sub, "good", "good/foraged-promote/mislabeled-good/" + sub},
 		// Any other unenumerated pool tree keeps its subpath the same way.
@@ -867,6 +869,50 @@ func TestHandleTriageRulings(t *testing.T) {
 	bad := callTriage(t, api, triageRequest{Verdicts: []triageVerdict{{SHA256: repeat("4")}}})
 	if bad.Failed != 1 {
 		t.Fatalf("empty item: failed=%d results=%+v", bad.Failed, bad.Results)
+	}
+}
+
+// The unknown ruling takes the label off a labelled sample and returns its
+// file to pending/, where promoter triages it again; nobody is left recorded
+// as having ruled on it.
+func TestHandleTriageUnknownRulingUnlabels(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	db := newCatalog(t)
+	api := &apiServer{results: db.st, dataRoot: root, tracker: newWorkerTracker()}
+	sub := filepath.Join("npm", "devkit-17.2.8.tgz")
+	rel := filepath.Join("inconclusive", sub)
+	abs := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, []byte(sub), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sha := testSHA256([]byte(sub))
+	if err := db.InsertSample(ctx, &hopper.Sample{
+		SHA256: sha, Source: "test", Path: rel, Label: "inconclusive", LabelSource: "demote-unsighted",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp := callTriage(t, api, triageRequest{Verdicts: []triageVerdict{{SHA256: sha, Ruling: "unknown"}}})
+	if resp.Moved != 1 || resp.Failed != 0 {
+		t.Fatalf("moved=%d failed=%d results=%+v", resp.Moved, resp.Failed, resp.Results)
+	}
+	want := filepath.Join("pending", sub)
+	if _, err := os.Stat(filepath.Join(root, want)); err != nil {
+		t.Fatalf("moved file missing: %v", err)
+	}
+	samp, err := db.SampleBySHA256(ctx, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if samp.Label != "unknown" || samp.LabelSource != "" || samp.Path != want {
+		t.Fatalf("row label=%q source=%q path=%q", samp.Label, samp.LabelSource, samp.Path)
+	}
+	again := callTriage(t, api, triageRequest{Verdicts: []triageVerdict{{SHA256: sha, Ruling: "unknown"}}})
+	if again.Noop != 1 || again.Moved != 0 {
+		t.Fatalf("re-run noop=%d moved=%d", again.Noop, again.Moved)
 	}
 }
 
