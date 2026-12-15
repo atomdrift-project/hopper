@@ -14,7 +14,7 @@ import (
 // sdwatchdog.go wires hopper to the systemd service watchdog (WatchdogSec=).
 //
 // The pings are self-attesting: hopper sends WATCHDOG=1 only after a GET
-// /healthz against its own listener succeeds over a *fresh* TCP connection.
+// /_/health against its own listener succeeds over a *fresh* TCP connection.
 // That exercises the exact path that died in the 2026-07-09 incident — the
 // accept loop starved under cgroup memory pressure while established
 // keep-alive connections (worker polls, Prometheus scrapes) kept being
@@ -40,7 +40,7 @@ func runSDWatchdog(ctx context.Context, dashAddr string) {
 		if after, found := strings.CutPrefix(dashAddr, "0.0.0.0:"); found {
 			dashAddr = "127.0.0.1:" + after
 		}
-		probeURL = "http://" + dashAddr + "/healthz"
+		probeURL = "http://" + dashAddr + "/_/health"
 	}
 	client := &http.Client{
 		// Well under the ping cadence so a hung probe can't make us skip

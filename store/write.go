@@ -421,6 +421,9 @@ func (w *writer) sameAs(i int, s *storedOpinion) bool {
 	if cutoff := f.Scan.PolicyCutoff(); cutoff != nil {
 		line["cutoff"] = float64(*cutoff)
 	}
+	if formula, shape := moleculeOf(f.ReportLine); shape != "" {
+		line["mol"], line["shape"] = formula, shape
+	}
 	var stored map[string]any
 	if s.summary != nil && json.Unmarshal(s.summary, &stored) != nil {
 		return false
@@ -755,16 +758,21 @@ func (w *writer) fileRows(i int, r *verdictRows) error {
 	}
 	// What the scan says about itself rides on atomscan's row: the engine,
 	// and the level it ran at when that is not the one implied. The worker
-	// is logged with the result and not stored.
+	// is logged with the result and not stored. So does the report's
+	// molecule, which the feed groups and searches by without reading the
+	// report (sameAs adds it alike).
 	level := f.Scan.Level
 	if level == impliedLevel {
 		level = 0
 	}
+	formula, shape := moleculeOf(f.ReportLine)
 	extra, err := json.Marshal(struct {
 		Cutoff *uint16 `json:"cutoff,omitempty"`
 		Engine string  `json:"eng,omitempty"`
+		Mol    string  `json:"mol,omitempty"`
+		Shape  string  `json:"shape,omitempty"`
 		Level  int     `json:"level,omitempty"`
-	}{f.Scan.PolicyCutoff(), f.Scan.Engine, level})
+	}{f.Scan.PolicyCutoff(), f.Scan.Engine, formula, shape, level})
 	if err != nil {
 		return err
 	}

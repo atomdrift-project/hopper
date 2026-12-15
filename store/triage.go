@@ -315,9 +315,6 @@ const (
 		WHERE true`
 
 	newest = ` ORDER BY s.created_at DESC, s.id DESC`
-	// purlFirst: files named by a package URL, then newest.
-	purlFirst = ` ORDER BY ` + purlNamed + ` DESC,
-		s.created_at DESC, s.id DESC`
 	// purlNamed: the file is a package release, named by a package URL.
 	purlNamed = `EXISTS (SELECT 1 FROM names n WHERE n.id = s.name_id AND starts_with(n.name, 'pkg:'))`
 	// repair: files no sighting names first; nobody else will catch them.

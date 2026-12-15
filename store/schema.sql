@@ -198,6 +198,12 @@ END)), sample_id)
 	ELSE 'benign'
 END) <> 'benign';
 
+-- atomscan's verdicts by the shape of their molecule (summary.shape, which
+-- Write copies out of the report): the feed's mol: search and prism's waves.
+-- Verdicts with no molecule stay out. The definition is also in store/mol.go.
+CREATE INDEX verdicts_shape ON verdicts ((summary->>'shape'), sample_id)
+	WHERE scanner_id = 1 AND summary ? 'shape';
+
 -- What a file says it is: the analyzer's identity block (a version resource,
 -- a bundle manifest, a code signature) as the last scan that read the file
 -- found it, kept whole in ident. It is a claim, not a fact: an unsigned file

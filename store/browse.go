@@ -438,8 +438,11 @@ type FeedQuery struct {
 	// signer's claim sits inside its installers.
 	ClaimName   string
 	ClaimSigner string
-	Label       string
-	Names       []string
+	// Shape keeps files whose molecule has this shape, as mol.Shape spells
+	// it: a formula is matched by its shape, whatever its counts.
+	Shape string
+	Label string
+	Names []string
 	// FPR is an exact caller override. Nil uses each verdict's recorded default.
 	FPR *uint16
 	// Classes are the classes to keep: atomscan's at that budget, or one a review
@@ -504,6 +507,11 @@ type FeedRow struct {
 	Organization string
 	Project      string
 	Top          []Finding // atomscan's strongest findings
+	// Mol is the malecule formula of atomscan's report, and Shape its shape
+	// (mol.Shape); both empty when the report states none, or was stored
+	// before writers copied them out (FillShapes).
+	Mol   string
+	Shape string
 	// Facets are what it is filed under, as facetsOf names them: what the
 	// feed's eco: and source: filters match.
 	Facets            []string
@@ -583,7 +591,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 		}
 		var atom summary
 		if len(sum) > 0 && json.Unmarshal(sum, &atom) == nil {
-			r.Reason, r.Top = atom.Reason, atom.Top
+			r.Reason, r.Top, r.Mol, r.Shape = atom.Reason, atom.Top, atom.Mol, atom.Shape
 		}
 		var in struct {
 			Conf   *float64 `json:"conf"`
@@ -715,6 +723,10 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 				" OR s.provenance->'artifact'->>'filename' ILIKE "+bind(pattern)+
 				" OR EXISTS (SELECT 1 FROM locations x WHERE x.sample_id = s.id AND x.path ILIKE "+bind(pattern)+"))")
 		}
+	}
+	if filter.Shape != "" {
+		// The partial predicate is spelled out so verdicts_shape serves it.
+		where = append(where, "v.summary ? 'shape' AND v.summary->>'shape' = "+bind(filter.Shape))
 	}
 	if filter.Label != "" {
 		// The enum, not its text, so samples_label can serve it, and spelled

@@ -79,6 +79,9 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		{"samples_label", `CREATE INDEX CONCURRENTLY samples_label ON samples (label, id)`},
 		{"samples_labeled_route", `CREATE INDEX CONCURRENTLY samples_labeled_route ON samples (file_type, id)
 			WHERE label IN ('bad', 'good')`},
+		// 2026-12-14: the feed's shape filter (store/mol.go). Built here, by
+		// the restart `make deploy` does; a replica gets it from `make replica`.
+		{"verdicts_shape", shapeIndexDDL},
 	} {
 		if err := st.concurrentIndex(ctx, step.name, step.ddl); err != nil {
 			return fmt.Errorf("store: upgrade: %s: %w", step.name, err)

@@ -50,6 +50,8 @@ commands:
                      (--unfinished-only; --dry-run; --store)
   backfill-facets    file every scanned file under its ecosystem and sources, the feed's filters
                      (verdict store; resumable with -after)
+  backfill-shapes    copy each report's malecule formula and shape into its verdict, the feed's
+                     mol: filter and waves (verdict store; resumable with -after)
   drop-orphan-leaves drop the leaves scan uploaded with no parent (since 2026-12-03); writes their
                      stored paths for removal (look by default; -apply; only once no client uploads them)
   drop-fetched       drop the pages scan fetched from -domain since -since, and the members only they
@@ -389,6 +391,8 @@ func run(ctx context.Context) error {
 		return cmdReopenAcquisitions(ctx)
 	case "backfill-facets":
 		return cmdBackfillFacets(ctx)
+	case "backfill-shapes":
+		return cmdBackfillShapes(ctx)
 	case "drop-orphan-leaves":
 		return cmdDropOrphanLeaves(ctx)
 	case "drop-fetched":
@@ -1105,7 +1109,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	}
 	// Feed the systemd watchdog (no-op outside a watchdog-armed unit). Started
 	// after the listener so the self-probe tests a socket that should exist.
-	// It probes /healthz, which lives on the API listener.
+	// It probes /_/health, which lives on the API listener.
 	go runSDWatchdog(ctx, *apiAddr)
 	// Carve the delegated workers/ cgroup before anything spawns children, so
 	// postdoc's worker and walkers land under the kernel-enforced budget from the start.

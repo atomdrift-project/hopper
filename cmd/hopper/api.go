@@ -922,7 +922,7 @@ func handleWorkerRouteRefusal(w http.ResponseWriter, _ *http.Request) {
 // With this, a reader can tell the two apart and reach for ?fresh=1 when the
 // replica is too far behind to be believed about an absence.
 //
-// Separate from /healthz on purpose: that one touches no database so its
+// Separate from /_/health on purpose: that one touches no database so its
 // failure isolates the serving loop. This one asks the database, which is the
 // entire point of it.
 func (s *apiServer) handleReplicaStatus(w http.ResponseWriter, r *http.Request) {

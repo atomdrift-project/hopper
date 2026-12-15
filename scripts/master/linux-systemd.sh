@@ -457,7 +457,7 @@ Restart=on-failure
 RestartSec=10s
 TimeoutStopSec=60s
 
-# Self-attesting watchdog. hopper sends WATCHDOG=1 only after a GET /healthz
+# Self-attesting watchdog. hopper sends WATCHDOG=1 only after a GET /_/health
 # against its own listener succeeds over a FRESH TCP connection (see
 # sdwatchdog.go) — the exact path that silently died in the 2026-07-09
 # incident while every established keep-alive connection (worker polls,

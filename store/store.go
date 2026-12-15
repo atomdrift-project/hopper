@@ -131,12 +131,17 @@ var reviewedGood = `(c.label = 'good' AND ` + reviewedBy("c") + `)`
 // most 1 KB and stored inline, and recordColumns leave the report out, so
 // serving a record never reads one.
 type summary struct {
-	Cutoff     *uint16   `json:"cutoff"`
-	DefaultFPR *uint16   `json:"default_fpr"`
-	By         string    `json:"by"`
-	Engine     string    `json:"eng"`
-	Reason     string    `json:"reason"`
-	Top        []Finding `json:"top"`
+	Cutoff     *uint16 `json:"cutoff"`
+	DefaultFPR *uint16 `json:"default_fpr"`
+	By         string  `json:"by"`
+	Engine     string  `json:"eng"`
+	Reason     string  `json:"reason"`
+	// Mol is the malecule formula atomscan's report states, and Shape its
+	// shape (mol.Shape); both empty when it states none. Write copies them
+	// out of the report, which no lookup or feed reads.
+	Mol   string    `json:"mol"`
+	Shape string    `json:"shape"`
+	Top   []Finding `json:"top"`
 }
 
 // Store reads and writes the verdict schema through a connection pool.
