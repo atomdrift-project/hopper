@@ -53,7 +53,8 @@ func cmdDemoteUnsighted(ctx context.Context) error {
 	baseURL := f.String("url", "http://hopper-api:8081/", "hopper master API base URL") //nolint:revive // unsecure-url-scheme: internal cluster HTTP
 	ecosystems := f.String("ecosystems", "", "comma-separated purl types to walk, e.g. npm,pypi (required)")
 	sources := f.String("source", "promoter", "comma-separated label_source values to consider; empty for every source")
-	target := f.String("target", "unknown", "where the misconvicted releases go: unknown (back to pending/ for triage), inconclusive, sighted or good")
+	target := f.String("target", "unknown", "where the misconvicted releases go: unknown (back to pending/ for triage), "+
+		"inconclusive, sighted or good")
 	types := f.String("types", strings.Join(packageFileTypes, ","), "comma-separated file types to read; the walk uses the labelled-route index, "+
 		"which a name filter alone cannot")
 	apply := f.Bool("apply", false, "move the samples; default is a read-only look")

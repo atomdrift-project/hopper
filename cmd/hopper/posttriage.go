@@ -729,8 +729,8 @@ func (*apiServer) triagePlan(samp *hopper.Sample, oldRel string, v triageVerdict
 	if v.Ruling != "" {
 		plan, ok := rulingPlan(samp, oldRel, v.Ruling)
 		if !ok {
-			return placement{}, errors.New(`ruling must be "good", "bad", "sighted", "inconclusive", "dual-use", "unknown", "pending", "review", or "broken"` +
-				` ("purgatory" aliases "inconclusive")`)
+			return placement{}, errors.New(`ruling must be "good", "bad", "sighted", "inconclusive", ` +
+				`"dual-use", "unknown", "pending", "review", or "broken" ("purgatory" aliases "inconclusive")`)
 		}
 		if workflowRuling(v.Ruling) && samp.Label != "unknown" {
 			return placement{}, errors.New(`workflow ruling requires label "unknown"`)

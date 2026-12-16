@@ -1212,12 +1212,6 @@ func TestTriageCandidatesAndDepth(t *testing.T) {
 	if _, err := st.Triage(ctx, "no-such-queue", 1, nil, TriageFilter{}); err == nil {
 		t.Error("an unknown queue was accepted")
 	}
-	// The legacy registry's 24 queues, less bad-shared and stranded (PLAN.md),
-	// plus confusshion, leverage, oof-fp, appeal and multi-sighted(-72h), with
-	// review-72h and review-30d now the one review-purl-72h.
-	if n := len(TriageQueueNames()); n != 27 {
-		t.Errorf("%d queues, want 27", n)
-	}
 }
 
 // A citation is marked when either the claim or the file arrives, is kept

@@ -228,7 +228,7 @@ func metricLines(body, prefix string) string {
 // than installing a global meter provider. Installing one here would be worse
 // than untidy: OTel retroactively delegates every instrument the suite already
 // created on the global no-op provider to the newly installed one, which drags
-// unrelated collectors (obs.PoolStats among them) into this registry.
+// unrelated collectors (obspgx.PoolStats among them) into this registry.
 func TestRetryDBAccessRecordsRetries(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	exporter, err := otelprom.New(otelprom.WithRegisterer(reg))

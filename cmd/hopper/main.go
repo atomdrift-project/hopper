@@ -36,6 +36,7 @@ import (
 	"github.com/atomdrift-project/hopper/pkgparse"
 	"github.com/atomdrift-project/hopper/store"
 	"github.com/atomdrift-project/obs"
+	"github.com/atomdrift-project/obs/obspgx"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -669,7 +670,7 @@ func cmdServeReplica(ctx context.Context) error {
 		}
 		_, _ = w.Write([]byte("ok")) //nolint:errcheck // best-effort HTTP response
 	})
-	if err := obs.PoolStats("hopper-replica", pool); err != nil {
+	if err := obspgx.PoolStats("hopper-replica", pool); err != nil {
 		slog.Warn("serve-replica: pool stats registration", "error", err)
 	}
 
@@ -1315,7 +1316,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 			go bl.Run(ctx)
 		}
 		api.results = st
-		if err := obs.PoolStats("hopper-store", pool); err != nil {
+		if err := obspgx.PoolStats("hopper-store", pool); err != nil {
 			slog.Warn("Store pool stats registration", "error", err)
 		}
 		slog.Info("verdict store open", "schema", *storeSchema, "max_conns", pool.Config().MaxConns)

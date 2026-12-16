@@ -427,7 +427,8 @@ var (
 // not convict: a dependency, or a release only atomscan calls hostile, where
 // there may be no rule to fix and so nothing else to take it out.
 const popularPark = `NOT EXISTS (SELECT 1 FROM reports r WHERE r.sample_id = s.id
-		                AND r.report_type IN ('popular', 'popular-tail', 'review-72h', 'review-30d', 'review-purl-72h', 'near-miss-24h', 'fallout', 'highest'))`
+		                AND r.report_type IN ('popular', 'popular-tail', 'review-72h', 'review-30d',
+		                        'review-purl-72h', 'near-miss-24h', 'fallout', 'highest'))`
 
 // hostileReviewPark retires a file fallout, review-purl-72h, near-miss-24h or highest has
 // judged from the first two: each asks whether a hostile call stands, so one
