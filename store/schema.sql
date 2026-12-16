@@ -542,6 +542,19 @@ CREATE TABLE leverage_ranks (
 	updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Collimator's out-of-fold training FP ranking: good training files (buckets
+-- 64-255) flagged at or stricter than the default level. See store/oof_fp.go.
+CREATE TABLE oof_fp_ranks (
+	sample_id  bigint PRIMARY KEY,
+	rank       integer NOT NULL,
+	fires_at   double precision NOT NULL,
+	margin     double precision NOT NULL,
+	filetype   text NOT NULL,
+	detail     text NOT NULL,
+	source     text NOT NULL,
+	updated_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- Gauntlet's published scan runs, carried over as they are: keyed by text
 -- sha256 because the history outlives the corpus (pruning samples must not
 -- erase it). See gauntlet_schema.sql.

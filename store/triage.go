@@ -555,6 +555,9 @@ var triageQueues = map[string]triageQueue{
 	// leverage: collimator's ranking of the good files that most decide the
 	// model's default false-positive budget (store/leverage.go).
 	"leverage": leverage,
+	// oof-fp: collimator's out-of-fold training-partition benign FPs at the
+	// default level (store/oof_fp.go).
+	"oof-fp": oofFp,
 	// appeal: files a customer says atomscan wrongly flagged, with the
 	// appeal still open (store/appeal.go).
 	"appeal": appeal,

@@ -53,6 +53,8 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		{"leverage_ranks", leverageRanksDDL},
 		// 2026-12-11: customers' false-positive appeals (store/appeal.go).
 		{"appeals", appealsDDL},
+		// 2026-12-16: collimator's out-of-fold training FP ranking (store/oof_fp.go).
+		{"oof_fp_ranks", oofFpRanksDDL},
 	} {
 		var missing bool
 		if err := st.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NULL`, step.name).Scan(&missing); err != nil {
