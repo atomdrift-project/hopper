@@ -4,8 +4,8 @@
 # table hopper adds to its schema replicates without anyone naming it here:
 # replica-heal.sh, on its timer, adds it to the publication, creates it on the
 # replica from the publisher's catalog and backfills it. Sourced by setup.sh,
-# promote.sh, rebuild.sh, watch.sh and replica-heal.sh, beside which
-# install-heal.sh installs it as hopper-replicated-tables.sh.
+# promote.sh, rebuild.sh, watch.sh, replica-heal.sh and replica-textfile.sh,
+# beside which install-heal.sh installs it as hopper-replicated-tables.sh.
 #
 # The tables live in schema REPLICA_SCHEMA on both sides. Logical replication
 # matches relations by schema-qualified name, so the replica's copy is in the

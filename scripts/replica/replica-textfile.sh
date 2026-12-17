@@ -18,9 +18,23 @@
 # is gone", and alert on staleness here via node_textfile_mtime_seconds.
 #
 # Overridable via env: LOCAL_DB, SUBSCRIPTION (auto-detected), PUBLICATION,
-# REMOTE_HOST, REMOTE_USER, REMOTE_DB, PGPASSFILE, HOST_MON_TEXTFILE_DIR.
+# REMOTE_HOST, REMOTE_USER, REMOTE_DB, PGPASSFILE, HOST_MON_TEXTFILE_DIR,
+# REPLICA_SKIP_INDEXES.
 
 set -eu
+
+# Load REPLICA_SKIP_INDEXES from replicated-tables.sh in a checkout, or the copy
+# install-heal.sh puts beside the installed emitter. Missing is non-fatal so
+# metrics keep flowing even if invoked standalone.
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+for tables_sh in "$SCRIPT_DIR/replicated-tables.sh" "$SCRIPT_DIR/hopper-replicated-tables.sh" ""; do
+    [ -r "$tables_sh" ] && break
+done
+if [ -n "$tables_sh" ]; then
+    # shellcheck disable=SC1090
+    . "$tables_sh"
+fi
+REPLICA_SKIP_INDEXES="${REPLICA_SKIP_INDEXES:-}"
 
 LOCAL_DB="${LOCAL_DB:-hopper}"
 SUBSCRIPTION="${SUBSCRIPTION:-}"
@@ -75,12 +89,15 @@ tbl_ready=$(num "$(q "SELECT count(*)::int FROM pg_subscription_rel r
 # than failing the whole emit, so subscription state still reaches the alerts
 # when the publisher is the thing that is down.
 #
-# Index parity: the replica carries every index the publisher has on a
-# published table (readers query it as they would the publisher). DDL does not
-# replicate, so an index added upstream never arrives on its own, and one left
-# out by an interrupted fast-sync rebuild stays out. Indexes are compared by
-# schema.table.name: 'missing' are the publisher's absent here, 'extra' are
-# this replica's on subscribed tables that the publisher lacks.
+# Index parity: the replica carries every valid index the publisher has on a
+# published table except the primary-only secondary indexes named in
+# REPLICA_SKIP_INDEXES (matches indexes.sh; PK, unique, and constraint-backed
+# indexes are never skipped). DDL does not replicate, so an index added
+# upstream never arrives on its own, and one left out by an interrupted
+# fast-sync rebuild stays out. Indexes are compared by schema.table.name:
+# 'missing' are expected publisher indexes absent (or invalid) here, 'extra'
+# are this replica's indexes on subscribed tables that are not in the expected
+# set (including unslimmed REPLICA_SKIP_INDEXES).
 pub_reachable=0
 lag_bytes=""
 index_known=0
@@ -97,11 +114,22 @@ if [ -n "${PGPASSFILE:-}" ] || [ -r "$HOME/.pgpass" ]; then
         esac
     fi
     remote_idx=$(PGCONNECT_TIMEOUT=5 psql -h "$REMOTE_HOST" -U "$REMOTE_USER" -d "$REMOTE_DB" -tAX \
-        -v pub="$PUBLICATION" 2>/dev/null <<'SQL' | LC_ALL=C sort -u || true
-SELECT i.schemaname || '.' || i.tablename || '.' || i.indexname
-  FROM pg_indexes i
-  JOIN pg_publication_tables p ON p.schemaname = i.schemaname AND p.tablename = i.tablename
- WHERE p.pubname = :'pub';
+        -v pub="$PUBLICATION" -v skip="$REPLICA_SKIP_INDEXES" 2>/dev/null <<'SQL' | LC_ALL=C sort -u || true
+SELECT n.nspname || '.' || t.relname || '.' || c.relname
+  FROM pg_publication_tables pt
+  JOIN pg_namespace n ON n.nspname = pt.schemaname
+  JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = pt.tablename
+  JOIN pg_index i ON i.indrelid = t.oid
+  JOIN pg_class c ON c.oid = i.indexrelid
+ WHERE pt.pubname = :'pub'
+   AND i.indisvalid
+   AND i.indisready
+   AND NOT (
+         NOT i.indisprimary
+     AND NOT i.indisunique
+     AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid)
+     AND c.relname = ANY (string_to_array(:'skip', ' '))
+   );
 SQL
     )
     # Every published table has a primary key, so an empty local list means
@@ -114,7 +142,8 @@ SELECT n.nspname || '.' || t.relname || '.' || c.relname
   JOIN pg_namespace n ON n.oid = t.relnamespace
  WHERE i.indrelid IN (SELECT r.srrelid FROM pg_subscription_rel r
                         JOIN pg_subscription s ON s.oid = r.srsubid
-                       WHERE s.subname = :'sub');
+                       WHERE s.subname = :'sub')
+   AND i.indisvalid;
 SQL
     )
     if [ -n "$remote_idx" ] && [ -n "$local_idx" ]; then
@@ -155,11 +184,11 @@ mkdir -p "$OUT_DIR"
   printf '# TYPE hopper_replica_index_policy_known gauge\n'
   printf 'hopper_replica_index_policy_known %s\n' "$index_known"
 
-  printf '# HELP hopper_replica_index_policy_missing Publisher indexes on published tables absent from this replica\n'
+  printf '# HELP hopper_replica_index_policy_missing Expected publisher indexes (excluding REPLICA_SKIP_INDEXES) absent from this replica\n'
   printf '# TYPE hopper_replica_index_policy_missing gauge\n'
   printf 'hopper_replica_index_policy_missing %s\n' "$(num "$index_missing")"
 
-  printf '# HELP hopper_replica_index_policy_extra Indexes on subscribed tables that the publisher does not have\n'
+  printf '# HELP hopper_replica_index_policy_extra Replica indexes on subscribed tables not in the expected policy set\n'
   printf '# TYPE hopper_replica_index_policy_extra gauge\n'
   printf 'hopper_replica_index_policy_extra %s\n' "$(num "$index_extra")"
 
