@@ -235,7 +235,7 @@ filename guesses. Only npm documents are understood today.
 # nothing is uploaded. The description is shown ahead of the LLM's reading
 # while the sample keeps this label (required unless sending it back with
 # unknown, pending or review). Repeating an mv replaces the description.
-./hopper mv -url "$HOPPER_URL" -target=bad -description "dropper fetching a second stage" <sha256>
+./hopper mv -url "$HOPPER_URL" -target=bad -identity "evil 1.0.0 postinstall script" -description "dropper fetching a second stage" <sha256>
 ./hopper mv -url "$HOPPER_URL" -target=good -description "signed vendor updater" -dry-run <sha256>
 
 # Record a careful but inconclusive review, outside binary training.

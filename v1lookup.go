@@ -65,9 +65,11 @@ type LookupRecord struct {
 	// by it — a sample first seen minutes ago may yet be found out — and a
 	// record not about bytes hopper holds leaves it out.
 	IngestedAt *string `json:"ingested_at,omitempty"`
-	// Reason is the sentence a person reads about the artifact: the
-	// description an operator gave when ruling on it (store.Describe), while
-	// the artifact keeps the label that ruling left, else the analysis's own.
+	// Reason is the sentence a person reads about the artifact: what an
+	// operator said it is when ruling on it (store.Describe), while the
+	// artifact keeps the label that ruling left, else the analysis's own. A
+	// ruling's is "<identity>: <description>", or for a file ruled good its
+	// identity alone (store.Reason).
 	Reason *string `json:"reason"`
 	// Reviewed is the review that settled these bytes, absent when none did.
 	Reviewed *LookupReview   `json:"reviewed,omitempty"`
@@ -190,7 +192,7 @@ func RecordOfStore(r *store.Record) *LookupRecord {
 		}
 		out.PURL = &purl
 	}
-	reason := cmp.Or(r.Description, r.Reason) // a reviewer's description outranks the analysis's sentence
+	reason := cmp.Or(store.Reason(r.Label, r.Identity, r.Description), r.Reason) // a reviewer's description outranks the analysis's
 	for dst, v := range map[**string]string{&out.EngineVersion: r.Engine, &out.TraitsVersion: r.Ruleset, &out.Reason: reason} {
 		if v != "" {
 			*dst = &v

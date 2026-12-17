@@ -36,6 +36,9 @@ func (st *Store) Upgrade(ctx context.Context) error {
 	if err := st.admissions(ctx); err != nil {
 		return fmt.Errorf("store: upgrade: %w", err)
 	}
+	if err := st.describedIdentity(ctx); err != nil {
+		return fmt.Errorf("store: upgrade: %w", err)
+	}
 	// 2026-11-27: the queue read from its newest end, what QueueDescribe
 	// remembers, the LLM inputs it hands out, and the scans its sweep walks.
 	for _, step := range []struct{ name, ddl string }{
@@ -185,6 +188,26 @@ func (st *Store) admissions(ctx context.Context) error {
 		return fmt.Errorf("scans.llm_admission: %w", err)
 	}
 	slog.InfoContext(ctx, "store: upgrade: added", "column", "scans.llm_admission", "took", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// describedIdentity gives descriptions made on 2026-12-17, before it named
+// what a file is, its identity column: empty, as for a description given
+// without one. A table the loop below creates has it already. The column is
+// last, so a table altered and one created alike match schema.sql.
+func (st *Store) describedIdentity(ctx context.Context) error {
+	var missing bool
+	if err := st.pool.QueryRow(ctx, `SELECT to_regclass('descriptions') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_attribute
+		WHERE attrelid = to_regclass('descriptions') AND attname = 'identity' AND NOT attisdropped)`).Scan(&missing); err != nil {
+		return fmt.Errorf("descriptions.identity: %w", err)
+	}
+	if !missing {
+		return nil
+	}
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE descriptions ADD COLUMN identity text NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("descriptions.identity: %w", err)
+	}
+	slog.InfoContext(ctx, "store: upgrade: added", "column", "descriptions.identity")
 	return nil
 }
 

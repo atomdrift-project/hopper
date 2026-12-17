@@ -90,9 +90,11 @@ type Record struct {
 	Feed      string
 	Engine    string
 	Reason    string
-	// Description is what the operator who ruled on the file said it is,
-	// while the file keeps the label that ruling left (store.Describe).
+	// Description and Identity are what the operator who ruled on the file
+	// said it is, while the file keeps the label that ruling left
+	// (store.Describe); Sentence joins them.
 	Description string
+	Identity    string
 	Findings    []Finding
 	SHA256      []byte
 	ID          int64
@@ -207,7 +209,7 @@ const recordColumns = `s.id, s.sha256, coalesce(n.name, ''), coalesce(s.version,
 	coalesce(v.class::text, ''), coalesce(sc.ruleset, v.ruleset, ''),
 	CASE WHEN v.sample_id IS NOT NULL THEN coalesce(sc.scanned_at, v.formed_at) END,
 	coalesce(sc.engine, ''), v.fires_at, v.summary, rs.committed_at, coalesce(rs.feed, ''),
-	s.label::text, coalesce(s.label_source, ''), s.created_at, coalesce(d.description, '')`
+	s.label::text, coalesce(s.label_source, ''), s.created_at, coalesce(d.description, ''), coalesce(d.identity, '')`
 
 // rulesetJoin names when the record's ruleset was committed.
 const rulesetJoin = `LEFT JOIN rulesets rs ON rs.ruleset = coalesce(sc.ruleset, v.ruleset)`
@@ -264,7 +266,7 @@ func (st *Store) record(ctx context.Context, query string, args ...any) (*Record
 	)
 	err := st.pool.QueryRow(ctx, query, args...).Scan(
 		&r.ID, &r.SHA256, &r.Name, &r.Version, &r.Class, &r.Ruleset, &scanned, &engine, &r.FiresAt, &raw,
-		&committed, &r.Feed, &r.Label, &r.LabelSource, &ingested, &r.Description)
+		&committed, &r.Feed, &r.Label, &r.LabelSource, &ingested, &r.Description, &r.Identity)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

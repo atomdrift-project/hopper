@@ -177,8 +177,12 @@ type triageVerdict struct {
 	Ruling  string `json:"ruling,omitempty"`
 	Source  string `json:"source,omitempty"`   // overrides the recorded label_source (e.g. "cyclotron:bad")
 	OldPath string `json:"old_path,omitempty"` // exact catalog location; required by storage lifecycle clients
-	// Description says what the sample is, for readers to show ahead of the
-	// LLM's reading (store.Describe). Optional; recorded once the ruling holds.
+	// Identity says what the sample is ("RegScale compliance CLI") and
+	// Description why it got this ruling ("shell commands come only from its
+	// own config"), for readers to show ahead of the LLM's reading
+	// (store.Describe). Optional, and Identity only with Description; recorded
+	// once the ruling holds.
+	Identity    string `json:"identity,omitempty"`
 	Description string `json:"description,omitempty"`
 }
 
@@ -428,19 +432,32 @@ func (s *apiServer) handleTriage(w http.ResponseWriter, r *http.Request) {
 // description that cannot be recorded fails the result, so the caller repeats
 // it. One that could never be recorded is refused before anything moves.
 func (s *apiServer) applyRuling(ctx context.Context, v triageVerdict, dryRun bool) triageResult {
-	v.Description = strings.TrimSpace(v.Description)
-	if len(v.Description) > store.MaxDescription || !utf8.ValidString(v.Description) || strings.ContainsRune(v.Description, 0) {
-		msg := fmt.Sprintf("description must be UTF-8 text of at most %d bytes", store.MaxDescription)
+	v.Identity, v.Description = strings.TrimSpace(v.Identity), strings.TrimSpace(v.Description)
+	if msg := describable(v.Identity, v.Description); msg != "" {
 		return triageResult{SHA256: v.SHA256, Status: "error", Error: msg}
 	}
 	res := s.relocateTriaged(ctx, v, dryRun)
 	if v.Description == "" || dryRun || (res.Status != "moved" && res.Status != "noop") {
 		return res
 	}
-	if err := s.results.Describe(ctx, digestOf(res.SHA256), v.Description); err != nil {
+	if err := s.results.Describe(ctx, digestOf(res.SHA256), v.Identity, v.Description); err != nil {
 		res.Status, res.Error = "error", "record description: "+err.Error()
 	}
 	return res
+}
+
+// describable says why a ruling's identity and description could not be
+// recorded, "" when they can (or when there are none).
+func describable(identity, description string) string {
+	for _, text := range []string{identity, description} {
+		if len(text) > store.MaxDescription || !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+			return fmt.Sprintf("identity and description must be UTF-8 text of at most %d bytes", store.MaxDescription)
+		}
+	}
+	if identity != "" && description == "" {
+		return "an identity needs a description: say why the sample got this ruling"
+	}
+	return ""
 }
 
 // relocateTriaged resolves one exact catalog location, then delegates the

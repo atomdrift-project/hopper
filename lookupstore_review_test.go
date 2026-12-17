@@ -74,12 +74,16 @@ func TestRecordOfStoreRelaysAFindingsDescription(t *testing.T) {
 // A reviewer's description is the reason a lookup serves: callers have only
 // ever read a description from reason. Without one, the analysis's stands.
 func TestRecordOfStoreServesTheDescriptionAsReason(t *testing.T) {
-	for _, tc := range []struct{ description, reason, want string }{
-		{"dropper fetching a second stage", "legitimate vendor file", "dropper fetching a second stage"},
-		{"", "legitimate vendor file", "legitimate vendor file"},
-		{"dropper", "", "dropper"},
+	for _, tc := range []struct{ label, identity, description, reason, want string }{
+		{"bad", "", "dropper fetching a second stage", "legitimate vendor file", "dropper fetching a second stage"},
+		{"bad", "vendor.dll", "dropper fetching a second stage", "legitimate vendor file", "vendor.dll: dropper fetching a second stage"},
+		{"good", "RegScale compliance CLI", "shell commands come only from its own config", "Runs shell commands.", "RegScale compliance CLI"},
+		{"bad", "", "", "legitimate vendor file", "legitimate vendor file"},
+		{"bad", "", "dropper", "", "dropper"},
 	} {
-		out := RecordOfStore(&store.Record{SHA256: make([]byte, 32), Reason: tc.reason, Description: tc.description})
+		out := RecordOfStore(&store.Record{
+			SHA256: make([]byte, 32), Label: tc.label, Reason: tc.reason, Identity: tc.identity, Description: tc.description,
+		})
 		if out.Reason == nil || *out.Reason != tc.want {
 			t.Errorf("description %q, reason %q: served %v, want %q", tc.description, tc.reason, out.Reason, tc.want)
 		}

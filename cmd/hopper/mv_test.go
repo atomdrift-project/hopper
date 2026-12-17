@@ -42,6 +42,7 @@ func TestCmdMvArgValidation(t *testing.T) {
 		{name: "not a sha", args: []string{"hopper", "mv", "-target", "bad", "-description", "x", "deadbeef"}},
 		{name: "missing description", args: []string{"hopper", "mv", "-target", "bad", sha}},
 		{name: "blank description", args: []string{"hopper", "mv", "-target", "dual-use", "-description", "  ", sha}},
+		{name: "identity without description", args: []string{"hopper", "mv", "-target", "review", "-identity", "x", sha}},
 		{name: "long description", args: []string{"hopper", "mv", "-target", "bad", "-description", strings.Repeat("x", store.MaxDescription+1), sha}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -355,9 +356,9 @@ func TestCmdMvDescription(t *testing.T) {
 	describedAs(store.DescribedByRuling, "dropper fetching a second stage")
 
 	// Repeating the ruling changes nothing on disk but corrects the text.
-	mv("-target", "bad", "-description", "dropper for a banking trojan", sha)
+	mv("-target", "bad", "-identity", "vendor.dll", "-description", "dropper for a banking trojan", sha)
 	describedAs(store.DescribedByRuling, "dropper for a banking trojan")
-	reason("dropper for a banking trojan")
+	reason("vendor.dll: dropper for a banking trojan")
 
 	// A relabel by anything else leaves the description stale.
 	if _, err := st.SetLabel(ctx, digest, store.Relabel{Label: "dual-use", Source: "cyclotron:dual-use"}); err != nil {

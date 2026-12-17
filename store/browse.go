@@ -85,8 +85,11 @@ type Sample struct {
 	// Description is what readers show for the file: an operator's ruling
 	// description while it holds, else the LLM's reading; empty when there is
 	// neither. DescribedBy says which (DescribedByRuling, DescribedByLLM).
+	// Identity is what the ruling said the file is, "" otherwise: Sentence
+	// joins the two as a lookup serves them.
 	Description string
 	DescribedBy string
+	Identity    string
 	// Ident is the identity block the file claims (claims.ident); nil when
 	// no scan has read one.
 	Ident json.RawMessage
@@ -148,7 +151,7 @@ func (st *Store) Sample(ctx context.Context, sha256 []byte) (*Sample, error) {
 	err := st.pool.QueryRow(ctx, `SELECT s.id, s.sha256, coalesce(s.size_bytes, 0), s.file_type, s.label::text,
 			s.label_source, s.created_at, n.name, s.version, s.published_at, coalesce(s.url, ''), s.fetched_at,
 			s.provenance, s.cited, c.ident, sc.scanned_at, sc.ruleset, sc.engine, sc.flagged,
-			l.path, l.source, l.feed, l.mtime, l.seen_at, coalesce(d.description, '')
+			l.path, l.source, l.feed, l.mtime, l.seen_at, coalesce(d.description, ''), coalesce(d.identity, '')
 		FROM samples s
 		LEFT JOIN names n ON n.id = s.name_id
 		LEFT JOIN claims c ON c.sample_id = s.id
@@ -158,7 +161,7 @@ func (st *Store) Sample(ctx context.Context, sha256 []byte) (*Sample, error) {
 		WHERE s.sha256 = $1`, sha256).Scan(&s.ID, &s.SHA256, &s.Size, &fileType, &s.Label,
 		&labelBy, &s.CreatedAt, &name, &s.Version, &published, &s.URL, &fetched,
 		&provenance, &s.Cited, &ident, &scanned, &ruleset, &engine, &flagged,
-		&path, &source, &feed, &mtime, &seen, &ruling)
+		&path, &source, &feed, &mtime, &seen, &ruling, &s.Identity)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -507,8 +510,10 @@ type FeedRow struct {
 	// Description is what readers show for the file: an operator's ruling
 	// description while it holds, else LLMWhy. DescribedBy says which
 	// (DescribedByRuling, DescribedByLLM); both are empty when neither says.
+	// Identity is what the ruling said the file is, "" otherwise.
 	Description string
 	DescribedBy string
+	Identity    string
 	// RegistryTitle, RegistryDescription (up to 300 characters) and
 	// RegistryDownloads come from the registry record in the provenance.
 	RegistryTitle       string
@@ -590,7 +595,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 			feeds, sighted       []string
 		)
 		err := row.Scan(&r.ID, &r.SHA256, &name, &r.Version, &fileType, &r.Label, &labelBy, &r.CreatedAt, &r.URL, &r.Cited,
-			&fname, &path, &source, &feed, &r.Class, &fires, &sum, &mlProb, &ucls, &llm, &ruling, &scanned,
+			&fname, &path, &source, &feed, &r.Class, &fires, &sum, &mlProb, &ucls, &llm, &ruling, &r.Identity, &scanned,
 			&title, &desc, &downloads, &published, &r.Organization, &r.Project, &feeds, &sighted)
 		if err != nil {
 			return r, err
@@ -813,7 +818,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 			coalesce(s.provenance->'artifact'->>'filename', ''), l.path, l.source, l.feed,
 			coalesce(` + effective + `::text, ''), v.fires_at, v.summary,
 			CASE WHEN jsonb_typeof(ml.summary->'prob') = 'number' THEN (ml.summary->>'prob')::float8 END,
-			llm.class::text, llm.summary, coalesce(d.description, ''), sc.scanned_at,
+			llm.class::text, llm.summary, coalesce(d.description, ''), coalesce(d.identity, ''), sc.scanned_at,
 			coalesce(s.provenance->'registry'->'record'->>'title', ''),
 			coalesce(left(s.provenance->'registry'->'record'->>'description', 300), ''),
 			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'downloads_total') = 'number'

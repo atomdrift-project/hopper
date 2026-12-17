@@ -31,7 +31,6 @@ import (
 	"strings"
 
 	"github.com/atomdrift-project/hopper"
-	"github.com/atomdrift-project/hopper/store"
 )
 
 // mvTargets maps the -target value to the field of triageVerdict that carries
@@ -76,8 +75,9 @@ func cmdMv(ctx context.Context) error {
 	f := flag.NewFlagSet("mv", flag.ExitOnError)
 	baseURL := f.String("url", "http://hopper-api:8081/", "hopper master API base URL") //nolint:revive // unsecure-url-scheme: internal cluster HTTP
 	target := f.String("target", "", "corrected label: "+mvTargetNames())
+	identity := f.String("identity", "", `what the sample is, e.g. "RegScale compliance CLI" (optional)`)
 	description := f.String("description", "",
-		"what the sample is, shown ahead of the LLM's reading (required unless -target is unknown, pending or review)")
+		"why the sample gets this ruling, shown ahead of the LLM's reading (required unless -target is unknown, pending or review)")
 	source := f.String("source", "", "override the recorded label_source (default: triage/promoter)")
 	dryRun := f.Bool("dry-run", false, "ask the master to report the planned move without touching anything")
 	parseFlags(f, os.Args[2:])
@@ -100,15 +100,15 @@ func cmdMv(ctx context.Context) error {
 		return fmt.Errorf("mv: %q is not a SHA-256", f.Arg(0))
 	}
 
-	desc := strings.TrimSpace(*description)
+	ident, desc := strings.TrimSpace(*identity), strings.TrimSpace(*description)
 	if desc == "" && !mvParking[label] {
-		return fmt.Errorf("mv: -description is required for -target %s: say what the sample is", label)
+		return fmt.Errorf("mv: -description is required for -target %s: say why the sample gets it", label)
 	}
-	if len(desc) > store.MaxDescription {
-		return fmt.Errorf("mv: -description is %d bytes, at most %d", len(desc), store.MaxDescription)
+	if msg := describable(ident, desc); msg != "" {
+		return errors.New("mv: " + msg)
 	}
 
-	v := triageVerdict{SHA256: sha, Source: *source, Description: desc}
+	v := triageVerdict{SHA256: sha, Source: *source, Identity: ident, Description: desc}
 	if kind == "verdict" {
 		v.Verdict = label
 	} else {

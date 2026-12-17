@@ -4,9 +4,41 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
+
+// A lookup names a file ruled good by its identity alone, and gives any other
+// ruling's reason after it.
+func TestReason(t *testing.T) {
+	for _, c := range []struct{ label, identity, description, want string }{
+		{"good", "RegScale compliance CLI", "shell commands come only from its own config", "RegScale compliance CLI"},
+		{"good", "", "signed vendor updater", "signed vendor updater"},
+		{"bad", "evil 1.0.0 postinstall", "fetches and runs a second stage", "evil 1.0.0 postinstall: fetches and runs a second stage"},
+		{"dual-use", "sqlmap", "automates SQL injection", "sqlmap: automates SQL injection"},
+		{"good", "orphan identity", "", ""},
+	} {
+		if got := Reason(c.label, c.identity, c.description); got != c.want {
+			t.Errorf("Reason(%q, %q, %q) = %q, want %q", c.label, c.identity, c.description, got, c.want)
+		}
+	}
+}
+
+func TestSentence(t *testing.T) {
+	for _, c := range []struct{ identity, description, want string }{
+		{
+			"RegScale compliance CLI", "shell commands come only from its own config",
+			"RegScale compliance CLI: shell commands come only from its own config",
+		},
+		{"", "dropper", "dropper"},
+		{"orphan identity", "", ""},
+	} {
+		if got := Sentence(c.identity, c.description); got != c.want {
+			t.Errorf("Sentence(%q, %q) = %q, want %q", c.identity, c.description, got, c.want)
+		}
+	}
+}
 
 // A file's description is the ruling's while the file keeps the label it
 // had then, else the LLM's reading, in both the sample and the feed.
@@ -55,10 +87,10 @@ func TestDescription(t *testing.T) {
 	if _, err := st.SetLabel(ctx, digestOf("vendor"), Relabel{Label: "bad", Source: "triage"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Describe(ctx, digestOf("vendor"), "dropper"); err != nil {
+	if err := st.Describe(ctx, digestOf("vendor"), "", "dropper"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Describe(ctx, digestOf("plain"), "a test fixture"); err != nil {
+	if err := st.Describe(ctx, digestOf("plain"), "", "a test fixture"); err != nil {
 		t.Fatal(err)
 	}
 	described("vendor", DescribedByRuling, "dropper")
@@ -67,13 +99,24 @@ func TestDescription(t *testing.T) {
 	// A description alone changes what a lookup serves, so it is announced
 	// as a review's change, which beamline flushes ahead of rescans.
 	announced = nil
-	if err := st.Describe(ctx, digestOf("vendor"), "dropper for a banking trojan"); err != nil {
+	if err := st.Describe(ctx, digestOf("vendor"), "evil 1.0.0 postinstall", "dropper for a banking trojan"); err != nil {
 		t.Fatal(err)
 	}
 	if len(announced) != 1 || announced[0].Why != "label" || !bytes.Equal(announced[0].SHA256, digestOf("vendor")) {
 		t.Errorf("announced %+v, want one label change of vendor", announced)
 	}
 	described("vendor", DescribedByRuling, "dropper for a banking trojan")
+	if s, err := st.Sample(ctx, digestOf("vendor")); err != nil || s.Identity != "evil 1.0.0 postinstall" {
+		t.Errorf("sample identity %q, %v; want the ruling's", s.Identity, err)
+	}
+	if rec, err := st.BySHA256(ctx, digestOf("vendor")); err != nil || rec.Identity != "evil 1.0.0 postinstall" {
+		t.Errorf("record identity %q, %v; want the ruling's", rec.Identity, err)
+	}
+	if rows, err := st.Feed(ctx, &FeedQuery{Limit: 10}); err != nil || !slices.ContainsFunc(rows, func(r FeedRow) bool {
+		return r.Identity == "evil 1.0.0 postinstall"
+	}) {
+		t.Errorf("no feed row carries the ruling's identity, %v", err)
+	}
 
 	// A relabel by anything else makes the description stale.
 	if _, err := st.SetLabel(ctx, digestOf("vendor"), Relabel{Label: "good", Source: "harvest"}); err != nil {
@@ -81,13 +124,16 @@ func TestDescription(t *testing.T) {
 	}
 	described("vendor", DescribedByLLM, "legitimate vendor file")
 
-	if err := st.Describe(ctx, digestOf("absent"), "x"); !errors.Is(err, ErrNotFound) {
+	if err := st.Describe(ctx, digestOf("absent"), "", "x"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("describing a file hopper does not hold: %v, want ErrNotFound", err)
 	}
 	for _, text := range []string{"", strings.Repeat("x", MaxDescription+1)} {
-		if err := st.Describe(ctx, digestOf("plain"), text); err == nil {
+		if err := st.Describe(ctx, digestOf("plain"), "", text); err == nil {
 			t.Errorf("a %d-byte description was taken", len(text))
 		}
+	}
+	if err := st.Describe(ctx, digestOf("plain"), strings.Repeat("x", MaxDescription+1), "fixture"); err == nil {
+		t.Error("an over-long identity was taken")
 	}
 }
 
@@ -118,5 +164,15 @@ func TestUpgradeDescriptions(t *testing.T) {
 	}
 	if got := def(); got != fresh {
 		t.Errorf("upgraded table:\n%s\nwant what schema.sql makes:\n%s", got, fresh)
+	}
+	// The table as 2026-12-17 first made it, before identity.
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE descriptions DROP COLUMN identity`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Upgrade(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := def(); got != fresh {
+		t.Errorf("table given its identity:\n%s\nwant what schema.sql makes:\n%s", got, fresh)
 	}
 }
