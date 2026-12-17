@@ -70,3 +70,21 @@ func TestRecordOfStoreRelaysAFindingsDescription(t *testing.T) {
 		t.Errorf("findings %+v, want %+v", out.Findings, want)
 	}
 }
+
+// A reviewer's description is the reason a lookup serves: callers have only
+// ever read a description from reason. Without one, the analysis's stands.
+func TestRecordOfStoreServesTheDescriptionAsReason(t *testing.T) {
+	for _, tc := range []struct{ description, reason, want string }{
+		{"dropper fetching a second stage", "legitimate vendor file", "dropper fetching a second stage"},
+		{"", "legitimate vendor file", "legitimate vendor file"},
+		{"dropper", "", "dropper"},
+	} {
+		out := RecordOfStore(&store.Record{SHA256: make([]byte, 32), Reason: tc.reason, Description: tc.description})
+		if out.Reason == nil || *out.Reason != tc.want {
+			t.Errorf("description %q, reason %q: served %v, want %q", tc.description, tc.reason, out.Reason, tc.want)
+		}
+	}
+	if out := RecordOfStore(&store.Record{SHA256: make([]byte, 32)}); out.Reason != nil {
+		t.Errorf("no reason at all: served %q, want null", *out.Reason)
+	}
+}

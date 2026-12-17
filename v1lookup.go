@@ -1,6 +1,7 @@
 package hopper
 
 import (
+	"cmp"
 	"encoding/hex"
 	"strings"
 	"time"
@@ -64,7 +65,10 @@ type LookupRecord struct {
 	// by it — a sample first seen minutes ago may yet be found out — and a
 	// record not about bytes hopper holds leaves it out.
 	IngestedAt *string `json:"ingested_at,omitempty"`
-	Reason     *string `json:"reason"`
+	// Reason is the sentence a person reads about the artifact: the
+	// description an operator gave when ruling on it (store.Describe), while
+	// the artifact keeps the label that ruling left, else the analysis's own.
+	Reason *string `json:"reason"`
 	// Reviewed is the review that settled these bytes, absent when none did.
 	Reviewed *LookupReview   `json:"reviewed,omitempty"`
 	Findings []LookupFinding `json:"findings"`
@@ -84,10 +88,11 @@ type LookupRecord struct {
 // LookupReview is a person's ruling on an artifact, which outranks what the
 // scanners measured: ReviewGood sets FiresAt to -1 and ReviewBad to 0, while
 // ReviewDualUse leaves the level as measured — the artifact does what it
-// looks like, and whether that is acceptable is the caller's to say. Reason,
+// looks like, and whether that is acceptable is the caller's to say.
 // OwnFiresAt and RaisedBy still say what the analysis measured and found, so
 // a reader can tell a ruling that confirms the analysis from one that
-// overturns it.
+// overturns it. Reason does too, unless the reviewer described the artifact:
+// then it is their description (see [LookupRecord]).
 type LookupReview struct {
 	// Label is ReviewGood, ReviewBad or ReviewDualUse.
 	Label string `json:"label"`
@@ -185,7 +190,8 @@ func RecordOfStore(r *store.Record) *LookupRecord {
 		}
 		out.PURL = &purl
 	}
-	for dst, v := range map[**string]string{&out.EngineVersion: r.Engine, &out.TraitsVersion: r.Ruleset, &out.Reason: r.Reason} {
+	reason := cmp.Or(r.Description, r.Reason) // a reviewer's description outranks the analysis's sentence
+	for dst, v := range map[**string]string{&out.EngineVersion: r.Engine, &out.TraitsVersion: r.Ruleset, &out.Reason: reason} {
 		if v != "" {
 			*dst = &v
 		}

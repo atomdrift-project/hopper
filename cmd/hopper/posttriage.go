@@ -177,6 +177,9 @@ type triageVerdict struct {
 	Ruling  string `json:"ruling,omitempty"`
 	Source  string `json:"source,omitempty"`   // overrides the recorded label_source (e.g. "cyclotron:bad")
 	OldPath string `json:"old_path,omitempty"` // exact catalog location; required by storage lifecycle clients
+	// Description says what the sample is, for readers to show ahead of the
+	// LLM's reading (store.Describe). Optional; recorded once the ruling holds.
+	Description string `json:"description,omitempty"`
 }
 
 // Promotion pool layout. hopper owns where a ruled sample lands; the client
@@ -400,7 +403,7 @@ func (s *apiServer) handleTriage(w http.ResponseWriter, r *http.Request) {
 
 	resp := triageResponse{Results: make([]triageResult, 0, len(req.Verdicts))}
 	for _, v := range req.Verdicts {
-		res := s.relocateTriaged(r.Context(), v, req.DryRun)
+		res := s.applyRuling(r.Context(), v, req.DryRun)
 		switch res.Status {
 		case "moved", "plan":
 			resp.Moved++
@@ -416,6 +419,28 @@ func (s *apiServer) handleTriage(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp) //nolint:errcheck,errchkjson // best-effort response
+}
+
+// applyRuling applies one ruling, then records the description it carries.
+// The description is recorded after the ruling so that it is tied to the
+// label the ruling left. A ruling with nothing left to change ("noop") still
+// records it, so repeating a ruling adds or corrects its description, and a
+// description that cannot be recorded fails the result, so the caller repeats
+// it. One that could never be recorded is refused before anything moves.
+func (s *apiServer) applyRuling(ctx context.Context, v triageVerdict, dryRun bool) triageResult {
+	v.Description = strings.TrimSpace(v.Description)
+	if len(v.Description) > store.MaxDescription || !utf8.ValidString(v.Description) || strings.ContainsRune(v.Description, 0) {
+		msg := fmt.Sprintf("description must be UTF-8 text of at most %d bytes", store.MaxDescription)
+		return triageResult{SHA256: v.SHA256, Status: "error", Error: msg}
+	}
+	res := s.relocateTriaged(ctx, v, dryRun)
+	if v.Description == "" || dryRun || (res.Status != "moved" && res.Status != "noop") {
+		return res
+	}
+	if err := s.results.Describe(ctx, digestOf(res.SHA256), v.Description); err != nil {
+		res.Status, res.Error = "error", "record description: "+err.Error()
+	}
+	return res
 }
 
 // relocateTriaged resolves one exact catalog location, then delegates the

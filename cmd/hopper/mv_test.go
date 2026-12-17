@@ -10,72 +10,8 @@ import (
 
 	"github.com/atomdrift-project/hopper"
 	"github.com/atomdrift-project/hopper/store"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-func TestCollectMvSHAs(t *testing.T) {
-	a := strings.Repeat("a", 64)
-	b := strings.Repeat("b", 64)
-
-	tests := []struct {
-		name    string
-		args    []string
-		stdin   string
-		want    []string
-		wantErr bool
-	}{
-		{name: "args", args: []string{a, b}, want: []string{a, b}},
-		{
-			// Hashes get pasted out of a report in whatever case it printed
-			// them, and a list assembled by hand repeats entries.
-			name: "normalizes case and drops repeats",
-			args: []string{strings.ToUpper(a), a, "  " + b + "  "},
-			want: []string{a, b},
-		},
-		{
-			name:  "reads stdin on bare dash",
-			args:  []string{"-"},
-			stdin: a + "\n" + b + "\n",
-			want:  []string{a, b},
-		},
-		{
-			// `hopper mv -target=bad < shas.txt` with no positional args.
-			name:  "reads stdin when no args",
-			stdin: a + " " + b + "\n",
-			want:  []string{a, b},
-		},
-		{
-			// A truncated or mistyped identifier must stop the run rather than
-			// silently relabel a shorter list than the operator asked for.
-			name:    "rejects a non-sha argument",
-			args:    []string{a, "deadbeef"},
-			wantErr: true,
-		},
-		{name: "empty", args: []string{}, stdin: "", want: nil},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := collectMvSHAs(tc.args, strings.NewReader(tc.stdin))
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got %v", got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("collectMvSHAs: %v", err)
-			}
-			if len(got) != len(tc.want) {
-				t.Fatalf("got %v, want %v", got, tc.want)
-			}
-			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Fatalf("got %v, want %v", got, tc.want)
-				}
-			}
-		})
-	}
-}
 
 // A sha the master has never catalogued reports not_found, which counts as a
 // failure so a scripted run stops instead of reporting success over a typo.
@@ -84,14 +20,14 @@ func TestCmdMvUnknownSHAFails(t *testing.T) {
 	root := t.TempDir()
 	_, url := mvTestServer(t, root)
 
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", "bad", strings.Repeat("c", 64)}, func() {
+	withArgs([]string{"hopper", "mv", "-description", "test", "-url", url, "-target", "bad", strings.Repeat("c", 64)}, func() {
 		if err := cmdMv(ctx); err == nil {
 			t.Fatal("expected an error for an unknown sha256")
 		}
 	})
 }
 
-func TestCmdMvTargetValidation(t *testing.T) {
+func TestCmdMvArgValidation(t *testing.T) {
 	ctx := t.Context()
 	sha := strings.Repeat("a", 64)
 
@@ -99,25 +35,18 @@ func TestCmdMvTargetValidation(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "missing target", args: []string{"hopper", "mv", sha}},
-		{name: "unknown target", args: []string{"hopper", "mv", "-target", "hostile", sha}},
-		{name: "no shas", args: []string{"hopper", "mv", "-target", "bad"}},
+		{name: "missing target", args: []string{"hopper", "mv", "-description", "x", sha}},
+		{name: "unknown target", args: []string{"hopper", "mv", "-target", "hostile", "-description", "x", sha}},
+		{name: "no sha", args: []string{"hopper", "mv", "-target", "bad", "-description", "x"}},
+		{name: "two shas", args: []string{"hopper", "mv", "-target", "bad", "-description", "x", sha, strings.Repeat("b", 64)}},
+		{name: "not a sha", args: []string{"hopper", "mv", "-target", "bad", "-description", "x", "deadbeef"}},
+		{name: "missing description", args: []string{"hopper", "mv", "-target", "bad", sha}},
+		{name: "blank description", args: []string{"hopper", "mv", "-target", "dual-use", "-description", "  ", sha}},
+		{name: "long description", args: []string{"hopper", "mv", "-target", "bad", "-description", strings.Repeat("x", store.MaxDescription+1), sha}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withArgs(tc.args, func() {
-				// "no shas" would otherwise block reading the real stdin.
-				if tc.name == "no shas" {
-					restore := os.Stdin
-					r, w, err := os.Pipe()
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := w.Close(); err != nil {
-						t.Fatal(err)
-					}
-					os.Stdin = r
-					defer func() { os.Stdin = restore }()
-				}
+			// The url is unroutable: each case must fail before any request.
+			withArgs(append(tc.args[:2:2], append([]string{"-url", "http://127.0.0.1:1/"}, tc.args[2:]...)...), func() {
 				if err := cmdMv(ctx); err == nil {
 					t.Fatal("expected an error")
 				}
@@ -138,14 +67,21 @@ func TestCmdMvReviewedPools(t *testing.T) {
 // verdict store and data root, and returns its base URL.
 func mvTestServer(t *testing.T, root string) (st *store.Store, url string) {
 	t.Helper()
-	api, st, _ := verdictAPI(t)
+	st, url, _ = mvTestServerPool(t, root)
+	return st, url
+}
+
+// mvTestServerPool is mvTestServer that also returns the store's pool.
+func mvTestServerPool(t *testing.T, root string) (st *store.Store, url string, pool *pgxpool.Pool) {
+	t.Helper()
+	api, st, pool := verdictAPI(t)
 	api.dataRoot = root
 	api.ready.Store(true)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/triage/rulings", api.handleTriage)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return st, srv.URL
+	return st, srv.URL, pool
 }
 
 // writeMvSample lays content down at rel under root and catalogues it with label.
@@ -195,7 +131,7 @@ func TestCmdMvVerdictMovesAndRelabels(t *testing.T) {
 
 	sha := writeMvSample(t, st, root, filepath.Join("good", "sample.js"), "good", "payload")
 
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", "bad", sha}, func() {
+	withArgs([]string{"hopper", "mv", "-description", "test", "-url", url, "-target", "bad", sha}, func() {
 		if err := cmdMv(ctx); err != nil {
 			t.Fatalf("cmdMv: %v", err)
 		}
@@ -223,7 +159,7 @@ func TestCmdMvRulingUsesPoolTree(t *testing.T) {
 
 	sha := writeMvSample(t, st, root, filepath.Join("bad", "foraged", "npm", "pkg.tgz"), "bad", "sighted-bytes")
 
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", "sighted", sha}, func() {
+	withArgs([]string{"hopper", "mv", "-description", "test", "-url", url, "-target", "sighted", sha}, func() {
 		if err := cmdMv(ctx); err != nil {
 			t.Fatalf("cmdMv: %v", err)
 		}
@@ -247,7 +183,7 @@ func TestCmdMvDryRunDoesNotMove(t *testing.T) {
 	oldRel := filepath.Join("good", "keep.bin")
 	sha := writeMvSample(t, st, root, oldRel, "good", "dry-run-bytes")
 
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", "bad", "-dry-run", sha}, func() {
+	withArgs([]string{"hopper", "mv", "-description", "test", "-url", url, "-target", "bad", "-dry-run", sha}, func() {
 		if err := cmdMv(ctx); err != nil {
 			t.Fatalf("cmdMv: %v", err)
 		}
@@ -271,7 +207,7 @@ func testCmdMvReviewedPool(t *testing.T, target string) {
 	oldRel := filepath.Join("good", "datasets", "PE", "dual-use.exe")
 	sha := writeMvSample(t, st, root, oldRel, "good", "greyware-bytes")
 
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", target, "-dry-run", sha}, func() {
+	withArgs([]string{"hopper", "mv", "-description", "test", "-url", url, "-target", target, "-dry-run", sha}, func() {
 		if err := cmdMv(ctx); err != nil {
 			t.Fatalf("cmdMv preview: %v", err)
 		}
@@ -283,7 +219,7 @@ func testCmdMvReviewedPool(t *testing.T, target string) {
 	if _, err := os.Stat(filepath.Join(root, oldRel)); err != nil {
 		t.Fatalf("preview disturbed source: %v", err)
 	}
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", target, sha}, func() {
+	withArgs([]string{"hopper", "mv", "-description", "test", "-url", url, "-target", target, sha}, func() {
 		if err := cmdMv(ctx); err != nil {
 			t.Fatalf("cmdMv: %v", err)
 		}
@@ -303,7 +239,7 @@ func testCmdMvReviewedPool(t *testing.T, target string) {
 	}
 
 	// Idempotent: a re-submitted ruling is a noop, not a second move.
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", target, sha}, func() {
+	withArgs([]string{"hopper", "mv", "-description", "test", "-url", url, "-target", target, sha}, func() {
 		if err := cmdMv(ctx); err != nil {
 			t.Fatalf("cmdMv re-run: %v", err)
 		}
@@ -327,7 +263,7 @@ func TestCmdMvPurgatoryRoundTrip(t *testing.T) {
 	sha := writeMvSample(t, st, root,
 		filepath.Join("purgatory", "npm", "pkg.tgz"), "purgatory", "round-trip-bytes")
 
-	withArgs([]string{"hopper", "mv", "-url", url, "-target", "bad", sha}, func() {
+	withArgs([]string{"hopper", "mv", "-description", "test", "-url", url, "-target", "bad", sha}, func() {
 		if err := cmdMv(ctx); err != nil {
 			t.Fatalf("cmdMv: %v", err)
 		}
@@ -349,7 +285,7 @@ func TestCmdMvBetweenReviewedPools(t *testing.T) {
 	st, url := mvTestServer(t, root)
 	sha := writeMvSample(t, st, root, "inconclusive/npm/pkg.tgz", "inconclusive", "reviewed-bytes")
 	for _, target := range []string{"dual-use", "inconclusive", "sighted"} {
-		withArgs([]string{"hopper", "mv", "-url", url, "-target", target, sha}, func() {
+		withArgs([]string{"hopper", "mv", "-description", "test", "-url", url, "-target", target, sha}, func() {
 			if err := cmdMv(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -362,5 +298,86 @@ func TestCmdMvBetweenReviewedPools(t *testing.T) {
 		if sample.Label != target || sample.Path != wantPath {
 			t.Fatalf("move to %s: %+v", target, sample)
 		}
+	}
+}
+
+// A ruling's description is what readers get for the sample, ahead of the
+// LLM's reading, until something else relabels it. A parking move needs none.
+func TestCmdMvDescription(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	st, url, pool := mvTestServerPool(t, root)
+	sha := writeMvSample(t, st, root, filepath.Join("good", "vendor.dll"), "good", "dropper-bytes")
+	digest := digestOf(sha)
+	if _, err := pool.Exec(ctx, `INSERT INTO verdicts (sample_id, formed_at, outcome, class, scanner_id, ruleset, summary)
+		SELECT id, now(), 'ok', 'benign', 4, 'r1', '{"reason": "legitimate vendor file"}' FROM samples WHERE sha256 = $1`, digest); err != nil {
+		t.Fatal(err)
+	}
+	describedAs := func(wantBy, want string) {
+		t.Helper()
+		s, err := st.Sample(ctx, digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.DescribedBy != wantBy || s.Description != want {
+			t.Fatalf("described by %q as %q, want %q as %q", s.DescribedBy, s.Description, wantBy, want)
+		}
+	}
+	mv := func(args ...string) {
+		t.Helper()
+		withArgs(append([]string{"hopper", "mv", "-url", url}, args...), func() {
+			if err := cmdMv(ctx); err != nil {
+				t.Fatalf("cmdMv %v: %v", args, err)
+			}
+		})
+	}
+	describedAs(store.DescribedByLLM, "legitimate vendor file")
+	reason := func(want string) {
+		t.Helper()
+		rec, err := hopper.LookupStore(ctx, st, sha, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		if rec.Reason != nil {
+			got = *rec.Reason
+		}
+		if got != want {
+			t.Fatalf("/v1/lookup reason %q, want %q", got, want)
+		}
+	}
+	reason("")
+
+	mv("-target", "bad", "-description", "dropper", "-dry-run", sha)
+	describedAs(store.DescribedByLLM, "legitimate vendor file")
+
+	mv("-target", "bad", "-description", "  dropper fetching a second stage  ", sha)
+	describedAs(store.DescribedByRuling, "dropper fetching a second stage")
+
+	// Repeating the ruling changes nothing on disk but corrects the text.
+	mv("-target", "bad", "-description", "dropper for a banking trojan", sha)
+	describedAs(store.DescribedByRuling, "dropper for a banking trojan")
+	reason("dropper for a banking trojan")
+
+	// A relabel by anything else leaves the description stale.
+	if _, err := st.SetLabel(ctx, digest, store.Relabel{Label: "dual-use", Source: "cyclotron:dual-use"}); err != nil {
+		t.Fatal(err)
+	}
+	describedAs(store.DescribedByLLM, "legitimate vendor file")
+	reason("")
+}
+
+func TestCmdMvParkingNeedsNoDescription(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	st, url := mvTestServer(t, root)
+	sha := writeMvSample(t, st, root, filepath.Join("unknown", "npm", "pkg.tgz"), "unknown", "parked-bytes")
+	withArgs([]string{"hopper", "mv", "-url", url, "-target", "review", sha}, func() {
+		if err := cmdMv(ctx); err != nil {
+			t.Fatalf("cmdMv: %v", err)
+		}
+	})
+	if s := mvSample(t, st, sha); !strings.HasPrefix(s.Path, "review/") {
+		t.Fatalf("not parked: %+v", s)
 	}
 }

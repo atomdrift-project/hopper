@@ -61,7 +61,7 @@ commands:
                      --go-modules or --good-with-hostile
   triage             download the triage queues to /var/tmp/hopper-triage
   post-triage        apply triage verdicts: re-scan, move + flip mislabeled samples
-  mv                 relabel SHA-256s (-target=good|bad|sighted|inconclusive|dual-use|unknown|pending|review)
+  mv                 relabel one SHA-256 and describe it (-target=good|bad|sighted|inconclusive|dual-use|unknown|pending|review -description=...)
   cascade-backfill   pass good/bad archive labels to the files inside (dry-run)
   demote-unsighted   unlabel bad releases convicted by claims about other releases (-ecosystems=npm,pypi;
                      -source=promoter; look by default; -apply)

@@ -518,6 +518,17 @@ CREATE TABLE appeals (
 	PRIMARY KEY (sample_id, oid)
 );
 
+-- What the operator who last ruled on a file said it is (hopper mv
+-- -description), tied to the label the file then carried. Readers show it
+-- ahead of the LLM's reading while the file still carries that label. One row
+-- per file. See store/description.go.
+CREATE TABLE descriptions (
+	sample_id    bigint NOT NULL PRIMARY KEY REFERENCES samples (id) ON DELETE CASCADE,
+	label        label  NOT NULL,
+	description  text   NOT NULL,
+	described_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- The most-used packages by name, refreshed from registry download counts;
 -- the popular queues order by rank. Carried over as it is: keyed by the name
 -- spelled as names spells it.

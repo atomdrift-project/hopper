@@ -230,15 +230,22 @@ filename guesses. Only npm documents are understood today.
 # Skip anything scanned in the last two days:
 ./hopper rescan --db "$DATABASE_URL" --purl pkg:pypi --unsighted --unlabeled --class hostile --min-age 48h
 
-# Relabel by SHA-256. The master moves the bytes into the corrected pool
-# bucket and flips the label in one operation; nothing is uploaded.
-./hopper mv -url "$HOPPER_URL" -target=bad <sha256> <sha256>
-./hopper mv -url "$HOPPER_URL" -target=good -dry-run < shas.txt
+# Relabel one sample by SHA-256, and say what it is. The master moves the
+# bytes into the corrected pool bucket and flips the label in one operation;
+# nothing is uploaded. The description is shown ahead of the LLM's reading
+# while the sample keeps this label (required unless sending it back with
+# unknown, pending or review). Repeating an mv replaces the description.
+./hopper mv -url "$HOPPER_URL" -target=bad -description "dropper fetching a second stage" <sha256>
+./hopper mv -url "$HOPPER_URL" -target=good -description "signed vendor updater" -dry-run <sha256>
 
 # Record a careful but inconclusive review, outside binary training.
-./hopper mv -url "$HOPPER_URL" -target=inconclusive < shas.txt
+./hopper mv -url "$HOPPER_URL" -target=inconclusive -description "obfuscated, no payload found" <sha256>
 # Separately classify reviewed dual-use tooling.
-./hopper mv -url "$HOPPER_URL" -target=dual-use < dual-use-shas.txt
+./hopper mv -url "$HOPPER_URL" -target=dual-use -description "credential dumper (pentest tool)" <sha256>
+# A list: one sha and its description per line, tab-separated.
+while IFS=$'\t' read -r sha desc; do
+  ./hopper mv -url "$HOPPER_URL" -target=bad -description "$desc" "$sha"
+done < rulings.tsv
 
 # Audit hot samples queries for seq-scan regressions (needs production-like stats):
 HOPPER_PLAN_DSN="$DATABASE_URL" go test ./... -run TestPlanAudit -count=1

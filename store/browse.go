@@ -82,6 +82,11 @@ type Sample struct {
 	Opinions map[string]Opinion
 	// Provenance is how the bytes arrived (fetch, package, artifact, registry).
 	Provenance json.RawMessage
+	// Description is what readers show for the file: an operator's ruling
+	// description while it holds, else the LLM's reading; empty when there is
+	// neither. DescribedBy says which (DescribedByRuling, DescribedByLLM).
+	Description string
+	DescribedBy string
 	// Ident is the identity block the file claims (claims.ident); nil when
 	// no scan has read one.
 	Ident json.RawMessage
@@ -138,20 +143,22 @@ func (st *Store) Sample(ctx context.Context, sha256 []byte) (*Sample, error) {
 		ident, provenance       []byte
 		published, fetched      *time.Time
 		name, fileType, labelBy *string
+		ruling                  string
 	)
 	err := st.pool.QueryRow(ctx, `SELECT s.id, s.sha256, coalesce(s.size_bytes, 0), s.file_type, s.label::text,
 			s.label_source, s.created_at, n.name, s.version, s.published_at, coalesce(s.url, ''), s.fetched_at,
 			s.provenance, s.cited, c.ident, sc.scanned_at, sc.ruleset, sc.engine, sc.flagged,
-			l.path, l.source, l.feed, l.mtime, l.seen_at
+			l.path, l.source, l.feed, l.mtime, l.seen_at, coalesce(d.description, '')
 		FROM samples s
 		LEFT JOIN names n ON n.id = s.name_id
 		LEFT JOIN claims c ON c.sample_id = s.id
 		LEFT JOIN scans sc ON sc.sample_id = s.id
+		`+descriptionJoin+`
 		`+newestLocation+`
 		WHERE s.sha256 = $1`, sha256).Scan(&s.ID, &s.SHA256, &s.Size, &fileType, &s.Label,
 		&labelBy, &s.CreatedAt, &name, &s.Version, &published, &s.URL, &fetched,
 		&provenance, &s.Cited, &ident, &scanned, &ruleset, &engine, &flagged,
-		&path, &source, &feed, &mtime, &seen)
+		&path, &source, &feed, &mtime, &seen, &ruling)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -172,6 +179,7 @@ func (st *Store) Sample(ctx context.Context, sha256 []byte) (*Sample, error) {
 		return nil, err
 	}
 	s.Opinions = opinions[s.ID]
+	s.Description, s.DescribedBy = described(ruling, s.Opinions["llm"].Summary)
 	return &s, nil
 }
 
@@ -496,6 +504,11 @@ type FeedRow struct {
 	Reason   string // atomscan's sentence, when it gave one
 	LLMClass string // the interpreter's grade
 	LLMWhy   string // the interpreter's reading
+	// Description is what readers show for the file: an operator's ruling
+	// description while it holds, else LLMWhy. DescribedBy says which
+	// (DescribedByRuling, DescribedByLLM); both are empty when neither says.
+	Description string
+	DescribedBy string
 	// RegistryTitle, RegistryDescription (up to 300 characters) and
 	// RegistryDownloads come from the registry record in the provenance.
 	RegistryTitle       string
@@ -566,6 +579,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 			fires                *int
 			scanned              *time.Time
 			sum, llm             []byte
+			ruling               string
 			path, source, feed   *string
 			mlProb               *float64
 			downloads            *float64
@@ -576,7 +590,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 			feeds, sighted       []string
 		)
 		err := row.Scan(&r.ID, &r.SHA256, &name, &r.Version, &fileType, &r.Label, &labelBy, &r.CreatedAt, &r.URL, &r.Cited,
-			&fname, &path, &source, &feed, &r.Class, &fires, &sum, &mlProb, &ucls, &llm, &scanned,
+			&fname, &path, &source, &feed, &r.Class, &fires, &sum, &mlProb, &ucls, &llm, &ruling, &scanned,
 			&title, &desc, &downloads, &published, &r.Organization, &r.Project, &feeds, &sighted)
 		if err != nil {
 			return r, err
@@ -607,6 +621,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 		if len(llm) > 0 && json.Unmarshal(llm, &in) == nil {
 			r.LLMWhy, r.LLMConf = in.Reason, in.Conf
 		}
+		r.Description, r.DescribedBy = described(ruling, llm)
 		return r, nil
 	})
 	if err != nil {
@@ -798,7 +813,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 			coalesce(s.provenance->'artifact'->>'filename', ''), l.path, l.source, l.feed,
 			coalesce(` + effective + `::text, ''), v.fires_at, v.summary,
 			CASE WHEN jsonb_typeof(ml.summary->'prob') = 'number' THEN (ml.summary->>'prob')::float8 END,
-			llm.class::text, llm.summary, sc.scanned_at,
+			llm.class::text, llm.summary, coalesce(d.description, ''), sc.scanned_at,
 			coalesce(s.provenance->'registry'->'record'->>'title', ''),
 			coalesce(left(s.provenance->'registry'->'record'->>'description', 300), ''),
 			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'downloads_total') = 'number'
@@ -815,6 +830,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 		LEFT JOIN names n ON n.id = s.name_id
 		LEFT JOIN verdicts ml ON ml.sample_id = s.id AND ml.scanner_id = 3
 		LEFT JOIN verdicts llm ON llm.sample_id = s.id AND llm.scanner_id = 4
+		` + descriptionJoin + `
 		` + claims + `
 		` + newestLocation + `
 		ORDER BY p.id DESC`

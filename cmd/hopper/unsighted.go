@@ -218,3 +218,15 @@ func splitList(s string) []string {
 	}
 	return out
 }
+
+// chunkVerdicts yields consecutive slices of at most size elements.
+func chunkVerdicts(verdicts []triageVerdict, size int) func(func([]triageVerdict) bool) {
+	return func(yield func([]triageVerdict) bool) {
+		for start := 0; start < len(verdicts); start += size {
+			end := min(start+size, len(verdicts))
+			if !yield(verdicts[start:end]) {
+				return
+			}
+		}
+	}
+}

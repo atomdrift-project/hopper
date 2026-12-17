@@ -166,9 +166,9 @@ func placeFindings(findings []LookupFinding, report []byte) {
 
 // applyReview settles a record a review ruled on (store.Served), on top of
 // everything measured and raised; see [LookupReview]. The ruling travels as
-// its label, which a reader renders in its own words; the reason stays the
-// analysis's, which is what describes the artifact. A pool's label changes
-// nothing.
+// its label, which a reader renders in its own words; the reason is the
+// reviewer's description when they gave one (RecordOfStore), else the
+// analysis's. A pool's label changes nothing.
 func applyReview(out *LookupRecord, label, source string) {
 	switch store.Served(label, source) {
 	case ReviewGood:

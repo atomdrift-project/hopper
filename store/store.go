@@ -90,9 +90,12 @@ type Record struct {
 	Feed      string
 	Engine    string
 	Reason    string
-	Findings  []Finding
-	SHA256    []byte
-	ID        int64
+	// Description is what the operator who ruled on the file said it is,
+	// while the file keeps the label that ruling left (store.Describe).
+	Description string
+	Findings    []Finding
+	SHA256      []byte
+	ID          int64
 	// Analyzed is false when the bytes are known but nothing has scanned them.
 	Analyzed bool
 }
@@ -204,7 +207,7 @@ const recordColumns = `s.id, s.sha256, coalesce(n.name, ''), coalesce(s.version,
 	coalesce(v.class::text, ''), coalesce(sc.ruleset, v.ruleset, ''),
 	CASE WHEN v.sample_id IS NOT NULL THEN coalesce(sc.scanned_at, v.formed_at) END,
 	coalesce(sc.engine, ''), v.fires_at, v.summary, rs.committed_at, coalesce(rs.feed, ''),
-	s.label::text, coalesce(s.label_source, ''), s.created_at`
+	s.label::text, coalesce(s.label_source, ''), s.created_at, coalesce(d.description, '')`
 
 // rulesetJoin names when the record's ruleset was committed.
 const rulesetJoin = `LEFT JOIN rulesets rs ON rs.ruleset = coalesce(sc.ruleset, v.ruleset)`
@@ -217,6 +220,7 @@ func (st *Store) BySHA256(ctx context.Context, sha256 []byte) (*Record, error) {
 		LEFT JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2
 		LEFT JOIN scans sc ON sc.sample_id = s.id
 		`+rulesetJoin+`
+		`+descriptionJoin+`
 		WHERE s.sha256 = $1`, sha256, atomscan)
 }
 
@@ -236,6 +240,7 @@ func (st *Store) ByRelease(ctx context.Context, name, version string) (*Record, 
 		JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2
 		LEFT JOIN scans sc ON sc.sample_id = s.id
 		` + rulesetJoin + `
+		` + descriptionJoin + `
 		WHERE n.name = $1 AND s.file_type IS DISTINCT FROM 'registry'`
 	if version == "" {
 		return st.record(ctx, query+` ORDER BY s.id DESC LIMIT 1`, name, atomscan) // samples_name, newest first
@@ -259,7 +264,7 @@ func (st *Store) record(ctx context.Context, query string, args ...any) (*Record
 	)
 	err := st.pool.QueryRow(ctx, query, args...).Scan(
 		&r.ID, &r.SHA256, &r.Name, &r.Version, &r.Class, &r.Ruleset, &scanned, &engine, &r.FiresAt, &raw,
-		&committed, &r.Feed, &r.Label, &r.LabelSource, &ingested)
+		&committed, &r.Feed, &r.Label, &r.LabelSource, &ingested, &r.Description)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
