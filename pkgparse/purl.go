@@ -1,6 +1,7 @@
 package pkgparse
 
 import (
+	"cmp"
 	"net/url"
 	"slices"
 	"strings"
@@ -431,7 +432,8 @@ func buildOCIPURL(name, version string) (string, bool) {
 	return renderPURL("oci", "", img, digest, qualifier), true
 }
 
-// storeType renders the packages of a store whose PURL type is not its key.
+// storeType renders the packages of a store whose PURL type is not its key, or
+// whose names need reading first.
 type storeType struct {
 	typ       string
 	namespace string // one every package shares, such as Homebrew's cask tap
@@ -450,12 +452,17 @@ var storeTypes = map[string]storeType{
 	// A cask may share a formula's name; its tap tells the two apart.
 	"homebrew_cask":      {typ: "brew", namespace: "homebrew/cask", lower: true},
 	"nixpkgs":            {typ: "nix"},
+	"openbsd":            {typ: "openbsd"}, // see splitOpenBSDFile
 	"powershell_gallery": {typ: "powershell"},
 }
 
 func (t storeType) render(name, version string) (string, bool) {
 	if t.lower {
 		name = asciiLower(name)
+	}
+	if t.typ == "openbsd" {
+		pkg, held := splitOpenBSDFile(name)
+		name, version = pkg, cmp.Or(version, held)
 	}
 	if !t.pair {
 		return renderPURL(t.typ, t.namespace, lastSegment(name), version, ""), true
@@ -916,6 +923,20 @@ func misplacedVersion(qualifiers string) (rest, version string, ok bool) {
 	return rest, version, true
 }
 
+// splitOpenBSDFile splits an OpenBSD package file's name, escaped or not, into
+// the package's name and its version: "curl-8.10.1" is curl at 8.10.1. By
+// packages-specs(7) the version starts at the first digit after a hyphen, so no
+// package is named that. A flavor stays with the version ("2.1p1-nbs"), since
+// it tells two builds of one version apart. version is "" when name holds none.
+func splitOpenBSDFile(name string) (pkg, version string) {
+	for i := strings.LastIndexByte(name, '/') + 2; i < len(name)-1; i++ {
+		if name[i] == '-' && purlDigit(name[i+1]) {
+			return name[:i], name[i+1:]
+		}
+	}
+	return name, ""
+}
+
 // typeAlias is what another name for a type folds onto.
 type typeAlias struct {
 	typ       string
@@ -988,6 +1009,13 @@ func canonicalizePURL(purl string) string {
 			path = alias.namespace + "/" + lastSegment(path)
 		}
 		tail = addQualifier(tail, alias.qualifier)
+	}
+	if typ == "openbsd" {
+		name, version := splitOpenBSDFile(path)
+		if decoded, ok := unescapePURL(version); ok && version != "" && !strings.HasPrefix(tail, "@") {
+			tail = "@" + escapePURL(decoded) + tail
+		}
+		path = name
 	}
 
 	switch typ {

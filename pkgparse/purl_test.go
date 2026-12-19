@@ -208,6 +208,9 @@ var storePURLs = []struct{ store, name, version, want string }{
 	{"macports", "git", "2.56.1", "pkg:macports/git@2.56.1"},
 	{"macupdate", "Carbon Copy Cloner", "7.1", "pkg:macupdate/Carbon%20Copy%20Cloner@7.1"},
 	{"nixpkgs", "python3Packages.requests", "2.32.5", "pkg:nix/python3Packages.requests@2.32.5"},
+	{"openbsd", "curl", "8.10.1", "pkg:openbsd/curl@8.10.1"},
+	{"openbsd", "curl-8.10.1", "", "pkg:openbsd/curl@8.10.1"},
+	{"openbsd", "ttyp0-2.1p1-nbs", "", "pkg:openbsd/ttyp0@2.1p1-nbs"},
 	{"portableapps", "7-zip-portable", "25.01", "pkg:portableapps/7-zip-portable@25.01"},
 	{"powershell_gallery", "Pester", "5.7.1", "pkg:powershell/Pester@5.7.1"},
 	{"scoop", "7zip", "25.01", "pkg:scoop/7zip@25.01"},
@@ -257,6 +260,14 @@ func TestTypeAliases(t *testing.T) {
 		"pkg:go/github.com/google/uuid":      "pkg:golang/github.com/google/uuid",
 		"pkg:pip/Ruamel.Yaml":                "pkg:pypi/ruamel-yaml",
 		"pkg:cursor/Anthropic/claude-code":   "pkg:vscode-extension/anthropic/claude-code?repository_url=https:%2F%2Fmarketplace.cursorapi.com",
+		// An OpenBSD file name holds the version; a package name does not.
+		"pkg:openbsd/vegeta-12.13.0":                 "pkg:openbsd/vegeta@12.13.0",
+		"pkg:openbsd/vegeta-12.13.0@12.13.0":         "pkg:openbsd/vegeta@12.13.0",
+		"pkg:openbsd/rtl_433-25.12":                  "pkg:openbsd/rtl_433@25.12",
+		"pkg:openbsd/libsigc++-3.6.0?arch=amd64":     "pkg:openbsd/libsigc%2B%2B@3.6.0?arch=amd64",
+		"pkg:openbsd/firefox-esr-i18n-en-GB-153.9.0": "pkg:openbsd/firefox-esr-i18n-en-GB@153.9.0",
+		"pkg:openbsd/bash-completion":                "pkg:openbsd/bash-completion",
+		"pkg:netbsd/foo-2":                           "pkg:netbsd/foo-2",
 		// No category, no ebuild: left as it was written.
 		"pkg:gentoo/ani-cli": "pkg:gentoo/ani-cli",
 	} {
