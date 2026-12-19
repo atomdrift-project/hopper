@@ -64,6 +64,17 @@ func probeFletch(t *testing.T, bin, purl string) fletchProbe {
 	return p
 }
 
+// Every store's PURL is one fletch spells the same way, so scan looks a
+// package up under the name hopper filed it by.
+func TestFletchKeepsStorePURLs(t *testing.T) {
+	bin := fletchBin(t)
+	for _, tt := range storePURLs {
+		if p := probeFletch(t, bin, tt.want); p.Normalized != tt.want {
+			t.Errorf("%s: fletch spells %q as %q", tt.store, tt.want, p.Normalized)
+		}
+	}
+}
+
 func TestFletchReadsGeneratedPURLs(t *testing.T) {
 	bin := fletchBin(t)
 	cases := []struct {
@@ -245,6 +256,14 @@ func TestDifferentialCanonicalization(t *testing.T) {
 		"chrome", "vscode", "openvsx", "chrome-extension", "vscode-extension",
 		// fletch's LOWER_PATH forges and registries: namespace and name fold.
 		"github", "GitHub", "bitbucket", "brew", "hex", "luarocks", "terraform",
+		// The stores the spec has no definition for, and the other names of
+		// every store that has some (typeAliases).
+		"appflare", "aqua", "asdf", "chocolatey", "ebuild", "edge-extension",
+		"macports", "macupdate", "nix", "ollama", "portableapps", "powershell",
+		"scoop", "spack", "winget",
+		"cask", "choco", "crates", "Cursor", "edge", "firefox-addon", "gentoo",
+		"go", "homebrew", "Homebrew-Cask", "mozilla", "nixpkgs", "packagist", "pip",
+		"portage", "PowerShellGallery", "psgallery", "rubygems", "wordpress-plugin",
 	}
 	paths := []string{
 		"lodash", "Left-Pad", "%40scope/pkg", "@scope/pkg",

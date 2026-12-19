@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -75,6 +76,18 @@ func TestIntakeRoutesFromStore(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT n.name FROM samples s JOIN names n ON n.id = s.name_id WHERE s.sha256 = decode($1, 'hex')`,
 		pkg).Scan(&name); err != nil || name != "pkg:npm/left-pad" {
 		t.Errorf("release %q, %v; want the sidecar's", name, err)
+	}
+	// Another package ships the same bytes: the file keeps its release, and is
+	// found under the other too.
+	copied := *prov
+	copied.Package.PURL = "pkg:npm/left-pad-copy@1.3.0"
+	if ok, err := api.refreshProvenance(ctx, &copied); err != nil || !ok {
+		t.Fatalf("refresh provenance from another package: %v, %v", ok, err)
+	}
+	for _, release := range []string{"pkg:npm/left-pad", "pkg:npm/left-pad-copy"} {
+		if r, err := st.ByRelease(ctx, release, "1.3.0"); err != nil || hex.EncodeToString(r.SHA256) != pkg {
+			t.Errorf("ByRelease(%s) = %+v, %v; want the package", release, r, err)
+		}
 	}
 	prov.Artifact.SHA256 = nowhere
 	if ok, err := api.refreshProvenance(ctx, prov); err != nil || ok {

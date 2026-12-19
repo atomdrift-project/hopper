@@ -228,7 +228,9 @@ func (st *Store) BySHA256(ctx context.Context, sha256 []byte) (*Record, error) {
 
 // ByRelease returns the record for a package release. A release can hold
 // several files; the one that fires at the tightest level is returned, then a
-// clean one, then one with no level, newest scan first within each.
+// clean one, then one with no level, newest scan first within each. Its files
+// are those named for it and those first seen in another release
+// (sample_releases); either way the record carries the release asked for.
 //
 // With an empty version it returns the newest file of the name: the last
 // one hopper learned of.
@@ -236,23 +238,34 @@ func (st *Store) ByRelease(ctx context.Context, name, version string) (*Record, 
 	if name == "" {
 		return nil, ErrNotFound
 	}
-	const query = `SELECT ` + recordColumns + `
-		FROM names n
-		JOIN samples s ON s.name_id = n.id
+	const (
+		columns = `SELECT ` + recordColumns + ` FROM names n `
+		newest  = `JOIN samples s ON s.name_id = n.id`
+		release = `CROSS JOIN LATERAL (
+				SELECT id FROM samples WHERE name_id = n.id AND version = $3
+				UNION SELECT sample_id FROM sample_releases WHERE name_id = n.id AND version = $3) f
+			JOIN samples s ON s.id = f.id`
+		rest = `
 		JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2
 		LEFT JOIN scans sc ON sc.sample_id = s.id
 		` + rulesetJoin + `
 		` + descriptionJoin + `
 		WHERE n.name = $1 AND s.file_type IS DISTINCT FROM 'registry'`
+	)
 	if version == "" {
-		return st.record(ctx, query+` ORDER BY s.id DESC LIMIT 1`, name, atomscan) // samples_name, newest first
+		return st.record(ctx, columns+newest+rest+` ORDER BY s.id DESC LIMIT 1`, name, atomscan) // samples_name, newest first
 	}
 	// A release holds a handful of files, so sorting them is cheaper than an
 	// index that every rescan would have to maintain.
-	return st.record(ctx, query+` AND s.version = $3
+	r, err := st.record(ctx, columns+release+rest+`
 		ORDER BY (CASE WHEN v.fires_at > -1 THEN 0 WHEN v.fires_at = -1 THEN 1 ELSE 2 END),
 		         (CASE WHEN v.fires_at > -1 THEN v.fires_at ELSE 0 END),
 		         coalesce(sc.scanned_at, v.formed_at) DESC, s.sha256 LIMIT 1`, name, atomscan, version)
+	if err != nil {
+		return nil, err
+	}
+	r.Version = version
+	return r, nil
 }
 
 func (st *Store) record(ctx context.Context, query string, args ...any) (*Record, error) {

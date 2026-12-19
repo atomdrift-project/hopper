@@ -250,6 +250,13 @@ func (r *RespellReport) apply(ctx context.Context, tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM refs WHERE name_id = ANY ($1)`, oldIDs); err != nil {
 			return fmt.Errorf("refs: %w", err)
 		}
+		if _, err := tx.Exec(ctx, `WITH old AS (DELETE FROM sample_releases WHERE name_id = ANY ($1) RETURNING name_id, version, sample_id)
+			INSERT INTO sample_releases (name_id, version, sample_id)
+			SELECT DISTINCT m.new_id, o.version, o.sample_id
+			FROM old o JOIN unnest($1::bigint[], $2::bigint[]) AS m(old_id, new_id) ON o.name_id = m.old_id
+			ON CONFLICT DO NOTHING`, oldIDs, intoIDs); err != nil {
+			return fmt.Errorf("releases: %w", err)
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM names WHERE id = ANY ($1)`, oldIDs); err != nil {
 			return fmt.Errorf("names: %w", err)
 		}

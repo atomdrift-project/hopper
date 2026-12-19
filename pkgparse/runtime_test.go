@@ -1,6 +1,7 @@
 package pkgparse
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -161,6 +162,24 @@ func TestPURLEcosystem(t *testing.T) {
 		"npm": "javascript", "pypi": "python", "gem": "ruby", "cargo": "rust", "golang": "go",
 		"maven": "java", "nuget": "dotnet", "composer": "php", "github": "github", "oci": "container",
 		"GEM": "ruby", "nonsense": "",
+	} {
+		if got := PURLEcosystem(typ); got != want {
+			t.Errorf("PURLEcosystem(%q) = %q, want %q", typ, got, want)
+		}
+	}
+}
+
+// Every store's PURL says what its packages run on.
+func TestStorePURLEcosystem(t *testing.T) {
+	for _, tt := range storePURLs {
+		typ, _, _ := strings.Cut(strings.TrimPrefix(tt.want, "pkg:"), "/")
+		if PURLEcosystem(typ) == "" {
+			t.Errorf("%s: PURLEcosystem(%q) is empty", tt.store, typ)
+		}
+	}
+	for typ, want := range map[string]string{
+		"brew": "macos", "homebrew": "macos", "homebrew-cask": "macos", "nix": "macos", "ebuild": "gentoo",
+		"powershell": "powershell", "edge-extension": "edge", "go": "go", "winget": "windows",
 	} {
 		if got := PURLEcosystem(typ); got != want {
 			t.Errorf("PURLEcosystem(%q) = %q, want %q", typ, got, want)

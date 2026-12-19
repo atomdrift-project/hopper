@@ -326,6 +326,18 @@ CREATE TABLE locations (
 ) WITH (autovacuum_vacuum_insert_scale_factor = 0.01); -- as samples
 CREATE INDEX locations_sample ON locations (sample_id);
 
+-- The releases a file has also arrived in, besides its own (samples.name_id,
+-- version): the same bytes ship in many, and a sample row keeps the first
+-- (store/releases.go). Its key serves the one question asked of it, which files
+-- a release holds. No foreign keys, see the note at the top: a row whose sample
+-- was dropped leads nowhere, and readers join samples.
+CREATE TABLE sample_releases (
+	name_id   bigint NOT NULL,
+	version   text   NOT NULL,
+	sample_id bigint NOT NULL,
+	PRIMARY KEY (name_id, version, sample_id)
+) WITH (autovacuum_vacuum_insert_scale_factor = 0.01); -- as samples
+
 -- What a feed is filtered by without walking it: a scanned file's ecosystem
 -- and every source it came from, each named as the query token that asks for
 -- it ("eco:vscode", "source:openvsx"; store/facets.go). facets is the

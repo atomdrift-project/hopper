@@ -36,6 +36,21 @@ func TestSidecarMergeRefresh(t *testing.T) {
 		t.Error("a newer sidecar without a registry must not erase the existing one")
 	}
 
+	// A prior sidecar that named no package URL takes the newer one's package,
+	// keeping its own discovery channel; one that did name it stands.
+	unnamed := Sidecar{Package: PackageRef{Name: "@std/path", Feed: "jsr"}}
+	named := PackageRef{Ecosystem: "jsr", Name: "@std/path", Version: "1.1.4", PURL: "pkg:jsr/%40std/path@1.1.4", Feed: "scan"}
+	unnamed.MergeRefresh(&Sidecar{Package: named})
+	want := named
+	want.Feed = "jsr"
+	if unnamed.Package != want {
+		t.Errorf("package = %+v, want %+v", unnamed.Package, want)
+	}
+	unnamed.MergeRefresh(&Sidecar{Package: PackageRef{Name: "other", PURL: "pkg:npm/other@1"}})
+	if unnamed.Package != want {
+		t.Errorf("package = %+v, want the first one named, %+v", unnamed.Package, want)
+	}
+
 	// A prior sidecar without a fetch URL adopts one observed later, without overwriting an existing one.
 	noURL := Sidecar{}
 	noURL.MergeRefresh(&Sidecar{Fetch: Fetch{URL: "http://198.51.100.7/dropper"}})

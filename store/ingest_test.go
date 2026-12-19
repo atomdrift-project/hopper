@@ -234,6 +234,51 @@ func TestIngestIdentity(t *testing.T) {
 	}
 }
 
+// A sidecar that names no package leaves the release a guess, and the first one
+// that does name it settles it. JSR and Gentoo files held since before forager
+// named those registries stood as pkg:npm and pkg:github releases otherwise,
+// and forager, asking for them by their own names, fetched them every poll.
+func TestIngestClaimSupersedesGuessWithSidecar(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	sha := digestOf("jsr release")
+	first := Arrival{
+		SHA256: sha, Size: 100, Path: "good/01edu__api-0.2.11.tgz", Name: "pkg:npm/%4001edu/api", Version: "0.2.11",
+		Provenance: []byte(`{"fetch":{"category":"good"},"package":{"name":"@01edu/api","feed":"jsr.io"}}`),
+	}
+	ingest(ctx, t, st, QueueNew, first)
+
+	claimed := first
+	claimed.Name, claimed.Path = "pkg:jsr/%4001edu/api", "incoming/01edu__api-0.2.11.tgz"
+	claimed.Provenance = []byte(`{"fetch":{"category":"new"},"package":{"name":"@01edu/api","purl":"pkg:jsr/%4001edu/api@0.2.11"}}`)
+	if got := ingest(ctx, t, st, QueueNew, claimed); got.Updated != 1 {
+		t.Errorf("%+v, want the claimed release taken", got)
+	}
+	if got := sampleOf(ctx, t, st, sha); got.name != "pkg:jsr/%4001edu/api" || got.version != "0.2.11" {
+		t.Errorf("sample %+v, want the claimed release", got)
+	}
+	var category, purl string
+	if err := st.pool.QueryRow(ctx, `SELECT provenance->'fetch'->>'category', provenance->'package'->>'purl'
+		FROM samples WHERE sha256 = $1`, sha).Scan(&category, &purl); err != nil {
+		t.Fatal(err)
+	}
+	if category != "good" || purl != "pkg:jsr/%4001edu/api@0.2.11" {
+		t.Errorf("provenance fetched as %q, purl %q; want the first fetch kept and the package taken", category, purl)
+	}
+	if got := ingest(ctx, t, st, QueueNew, claimed); got != (Ingested{}) {
+		t.Errorf("%+v: shown again, want nothing written", got)
+	}
+
+	// Two claims disagree when two releases hold the same file. The first stays,
+	// or a file in both would change its name each time either was shown.
+	other := claimed
+	other.Name, other.Version = "pkg:npm/other", "9.9.9"
+	other.Provenance = []byte(`{"package":{"purl":"pkg:npm/other@9.9.9"}}`)
+	if got := ingest(ctx, t, st, QueueNew, other); got.Updated != 0 {
+		t.Errorf("%+v: a second claim replaced the first", got)
+	}
+}
+
 // A file a scan fetched is handed out marked so, which turns off following
 // its URLs again; one a collector fetched is not.
 func TestCandidatesMarkFetchedByScan(t *testing.T) {

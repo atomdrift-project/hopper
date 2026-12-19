@@ -61,6 +61,9 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		// 2026-12-17: operators' descriptions of the files they rule on
 		// (store/description.go).
 		{"descriptions", descriptionsDDL},
+		// 2026-12-19: the other releases a file is in (store/releases.go).
+		// The daily full walk reads every sidecar, so it fills this.
+		{"sample_releases", sampleReleasesDDL},
 	} {
 		var missing bool
 		if err := st.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NULL`, step.name).Scan(&missing); err != nil {

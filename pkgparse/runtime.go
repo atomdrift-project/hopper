@@ -35,6 +35,7 @@ var runtimeMap = map[string]string{
 	// Language registries.
 	"npm":                "javascript",
 	"jsr":                "javascript",
+	"appflare":           "javascript", // Workers bundles
 	"pypi":               "python",
 	"conda":              "python",
 	"rubygems":           "ruby",
@@ -55,6 +56,7 @@ var runtimeMap = map[string]string{
 	// Application hosts.
 	"vscode":    "vscode",
 	"openvsx":   "vscode",
+	"cursor":    "vscode",
 	"jetbrains": "jetbrains",
 	"chrome":    "chrome",
 	"edge":      "edge",
@@ -73,6 +75,11 @@ var runtimeMap = map[string]string{
 	// OS targets. Distros keep their own identity; *_source variants fold
 	// into their base distro.
 	"homebrew":       "macos",
+	"homebrew_cask":  "macos",
+	"macports":       "macos",
+	"nixpkgs":        "macos", // forager collects the Darwin builds
+	"aqua":           "macos",
+	"asdf":           "macos",
 	"macupdate":      "macos",
 	"freebsd":        "freebsd",
 	"freebsd_source": "freebsd",
@@ -252,12 +259,18 @@ var purlTypeAliases = map[string]string{
 	"gem": "rubygems", "cargo": "crates", "composer": "packagist",
 	// The purl-spec's extension types, which buildTyped emits.
 	"chrome-extension": "chrome", "vscode-extension": "vscode",
+	"edge-extension": "edge",
+	// Stores whose type is the spec's name for them, not ours.
+	"brew": "homebrew", "ebuild": "gentoo", "nix": "nixpkgs", "powershell": "powershell_gallery",
 }
 
 // PURLEcosystem returns the runtime ecosystem of a package URL type ("npm",
 // "gem", …), or "" for a type it does not know.
 func PURLEcosystem(purlType string) string {
 	t := strings.ToLower(purlType)
+	if alias, ok := typeAliases[t]; ok {
+		t = alias.typ
+	}
 	if alias, ok := purlTypeAliases[t]; ok {
 		t = alias
 	}

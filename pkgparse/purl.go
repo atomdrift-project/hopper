@@ -81,6 +81,9 @@ func SourcePURL(ecosystem, domain, name, version, arch string) (string, bool) {
 
 	// VS Code / Open VSX share the ecosystem "vscode"; the registry is only
 	// distinguishable by where it was downloaded from.
+	if eco == "cursor" {
+		return buildTyped(eco, name, version, arch)
+	}
 	if eco == "vscode" || eco == "openvsx" {
 		if dom == "open-vsx.org" {
 			return buildTyped("openvsx", name, version, arch)
@@ -122,8 +125,13 @@ func ecosystemType(eco string) (string, bool) {
 		"hex", "cran", "cpan", "pub", "clojars",
 		"arch", "aur", "debian", "ubuntu", "fedora", "opensuse", "rpmfusion",
 		"alpine", "wolfi", "netbsd", "freebsd", "openbsd", "clawhub", "skills_sh",
-		"terraform", "comfyui", "dify", "ollama":
+		"terraform", "comfyui", "dify", "ollama", "hackage", "luarocks", "appflare",
+		"homebrew", "homebrew_cask", "macports", "nixpkgs", "aqua", "asdf", "macupdate",
+		"edge", "winget", "scoop", "chocolatey", "portableapps", "powershell_gallery":
 		return eco, true
+	// GURU is the overlay forager reads; its ebuilds are named as Gentoo's are.
+	case "gentoo", "guru":
+		return "gentoo", true
 	// GitHub-hosted code under every label forager and the walker use for it
 	// (release downloads, actions, repo archives, agent plugins pinned to a
 	// commit, and the samples.ecosystem value they all normalize to). The
@@ -230,7 +238,7 @@ func domainType(dom string) (string, bool) {
 // the emitted PURL type follows the purl-spec where one exists — deb/rpm/apk/alpm
 // with the distro as namespace, chrome-extension, vscode-extension (Open VSX via a
 // repository_url qualifier) — and an invented type where the spec defines none
-// (firefox, wordpress, jetbrains, snap, homebrew, the BSDs). arch is emitted as
+// (firefox, wordpress, jetbrains, snap, scoop, the BSDs). arch is emitted as
 // the spec's `arch` qualifier on the distro types that define it; every other
 // type ignores it.
 func buildTyped(key, name, version, arch string) (string, bool) {
@@ -266,7 +274,11 @@ func buildTyped(key, name, version, arch string) (string, bool) {
 			return renderPURL(key, name[:i], name[i+1:], version, ""), true
 		}
 		return renderPURL(key, "", name, version, ""), true
-	case "huggingface":
+	case "huggingface", "luarocks":
+		if key == "luarocks" {
+			// A rock outside the root manifest is user/name, in any case.
+			name = asciiLower(name)
+		}
 		if owner, model, found := strings.Cut(name, "/"); found {
 			return renderPURL(key, owner, model, version, ""), true
 		}
@@ -346,12 +358,11 @@ func buildTyped(key, name, version, arch string) (string, bool) {
 	// same type distinguished by a repository_url qualifier (it defaults to the
 	// Microsoft marketplace). Id is "publisher.name" (marketplace) or
 	// "publisher/name" (Open VSX), lowercased to canonical form.
-	case "vscode":
+	// Cursor's marketplace is told apart likewise: it serves the same extensions,
+	// and builds neither of the others has under the same version.
+	case "vscode", "openvsx", "cursor":
 		pub, ext := splitExtensionID(name)
-		return renderPURL("vscode-extension", pub, ext, version, ""), true
-	case "openvsx":
-		pub, ext := splitExtensionID(name)
-		return renderPURL("vscode-extension", pub, ext, version, openVSXQualifier), true
+		return renderPURL("vscode-extension", pub, ext, version, marketplaces[key]), true
 
 	// Chrome Web Store → the ratified pkg:chrome-extension type (no namespace).
 	case "chrome":
@@ -375,9 +386,13 @@ func buildTyped(key, name, version, arch string) (string, bool) {
 			}
 			return renderPURL(d.typ, d.namespace, d.name(name), version, q), true
 		}
-		// Registries the spec doesn't cover (firefox, wordpress, jetbrains, snap,
-		// homebrew, the BSDs, and the language registries gem/cargo/nuget/hex/
-		// cran/cpan/pub/conda/clojars): emit pkg:<key>/<name>, last segment only.
+		if st, ok := storeTypes[key]; ok {
+			return st.render(name, version)
+		}
+		// Everything named by its key: registries whose type is the key
+		// (gem/cargo/nuget/hex/cran/cpan/pub/conda/hackage), and the stores the
+		// spec doesn't cover (firefox, wordpress, jetbrains, snap, clojars, the
+		// BSDs, macports, scoop, …): emit pkg:<key>/<name>, last segment only.
 		return renderPURL(key, "", lastSegment(name), version, ""), true
 	}
 }
@@ -414,6 +429,42 @@ func buildOCIPURL(name, version string) (string, bool) {
 		}
 	}
 	return renderPURL("oci", "", img, digest, qualifier), true
+}
+
+// storeType renders the packages of a store whose PURL type is not its key.
+type storeType struct {
+	typ       string
+	namespace string // one every package shares, such as Homebrew's cask tap
+	pair      bool   // names are two parts, "owner/repo", and need both
+	lower     bool   // names are read without regard to case
+}
+
+// storeTypes spells those types as the spec does where it registers one (brew),
+// holds the name for one (ebuild, nix) or has one proposed (powershell), and
+// Edge's after chrome-extension.
+var storeTypes = map[string]storeType{
+	"aqua":     {typ: "aqua", pair: true},
+	"edge":     {typ: "edge-extension", lower: true},
+	"gentoo":   {typ: "ebuild", pair: true},
+	"homebrew": {typ: "brew", lower: true},
+	// A cask may share a formula's name; its tap tells the two apart.
+	"homebrew_cask":      {typ: "brew", namespace: "homebrew/cask", lower: true},
+	"nixpkgs":            {typ: "nix"},
+	"powershell_gallery": {typ: "powershell"},
+}
+
+func (t storeType) render(name, version string) (string, bool) {
+	if t.lower {
+		name = asciiLower(name)
+	}
+	if !t.pair {
+		return renderPURL(t.typ, t.namespace, lastSegment(name), version, ""), true
+	}
+	first, second, found := strings.Cut(name, "/")
+	if !found || first == "" || second == "" || strings.Contains(second, "/") {
+		return "", false
+	}
+	return renderPURL(t.typ, first, second, version, ""), true
 }
 
 // distroPURL is the purl-spec rendering of a distro registry key: the type, the
@@ -681,11 +732,11 @@ const (
 // the whole module path.
 func purlNamespaceRequirement(typ string) int {
 	switch typ {
-	case "alpm", "apk", "bitbucket", "composer", "deb", "git", "github",
-		"huggingface", "maven", "ollama", "qpkg", "rpm", "swift", "terraform", "vscode-extension":
+	case "alpm", "apk", "aqua", "bitbucket", "composer", "deb", "ebuild", "git", "github",
+		"huggingface", "maven", "ollama", "qpkg", "rpm", "spack", "swift", "terraform", "vscode-extension":
 		return purlNamespaceRequired
 	case "bazel", "bitnami", "cargo", "chrome-extension", "cocoapods", "conda", "cran",
-		"gem", "hackage", "julia", "mlflow", "nuget", "oci", "opam", "otp", "pub",
+		"edge-extension", "gem", "hackage", "julia", "mlflow", "nuget", "oci", "opam", "otp", "pub",
 		"pypi", "vcpkg":
 		return purlNamespaceForbidden
 	default:
@@ -865,6 +916,41 @@ func misplacedVersion(qualifiers string) (rest, version string, ok bool) {
 	return rest, version, true
 }
 
+// typeAlias is what another name for a type folds onto.
+type typeAlias struct {
+	typ       string
+	namespace string // replaces the coordinate's own, when set
+	qualifier string // added when the coordinate has none of its key
+}
+
+// typeAliases maps the names a store goes by onto the type its packages are
+// keyed under: forager's own registry names, which it wrote as types until
+// 2026-12-19, and those other tools write (Syft's portage and
+// wordpress-plugin). What is accepted is generous so that what is stored can
+// be one spelling. fletch's fold_legacy is its twin; the crosscheck tests hold
+// the two together.
+var typeAliases = map[string]typeAlias{
+	"cask":              {typ: "brew", namespace: "homebrew/cask"},
+	"choco":             {typ: "chocolatey"},
+	"crates":            {typ: "cargo"},
+	"cursor":            {typ: "vscode-extension", qualifier: cursorQualifier},
+	"edge":              {typ: "edge-extension"},
+	"firefox-addon":     {typ: "firefox"},
+	"gentoo":            {typ: "ebuild"},
+	"go":                {typ: "golang"},
+	"homebrew":          {typ: "brew"},
+	"homebrew-cask":     {typ: "brew", namespace: "homebrew/cask"},
+	"mozilla":           {typ: "firefox"},
+	"nixpkgs":           {typ: "nix"},
+	"packagist":         {typ: "composer"},
+	"pip":               {typ: "pypi"},
+	"portage":           {typ: "ebuild"},
+	"powershellgallery": {typ: "powershell"},
+	"psgallery":         {typ: "powershell"},
+	"rubygems":          {typ: "gem"},
+	"wordpress-plugin":  {typ: "wordpress"},
+}
+
 func canonicalizePURL(purl string) string {
 	// The `pkg` scheme and the type are case-insensitive per spec (and pasted
 	// purls arrive padded), so fold their case and trim before anything else —
@@ -896,6 +982,13 @@ func canonicalizePURL(purl string) string {
 	if !ok {
 		return purl
 	}
+	if alias, ok := typeAliases[typ]; ok {
+		typ = alias.typ
+		if alias.namespace != "" {
+			path = alias.namespace + "/" + lastSegment(path)
+		}
+		tail = addQualifier(tail, alias.qualifier)
+	}
 
 	switch typ {
 	// The extension types are case-insensitive per spec (store ids are
@@ -924,7 +1017,7 @@ func canonicalizePURL(purl string) string {
 	// 2026-12-12. The version is a tag or commit and keeps its case. Like fletch,
 	// the fold is Unicode-aware (purlLower), though these names are ASCII in
 	// practice.
-	case "bitbucket", "brew", "composer", "github", "hex", "luarocks", "terraform":
+	case "bitbucket", "brew", "composer", "edge-extension", "github", "hex", "luarocks", "terraform":
 		return "pkg:" + typ + "/" + purlLower(path) + tail
 	case "deb", "rpm", "apk":
 		if out := "pkg:" + typ + "/" + distroPath(typ, path, tail) + tail; out != purl {
@@ -1127,6 +1220,13 @@ func cutQualifier(tail, key string) (value, rest string, found bool) {
 // which share the vscode-extension type. The value is written pre-encoded
 // because that is the canonical spelling — see canonicalQualifiers.
 const openVSXQualifier = "repository_url=https:%2F%2Fopen-vsx.org"
+
+// cursorQualifier distinguishes Cursor's marketplace in the same way.
+const cursorQualifier = "repository_url=https:%2F%2Fmarketplace.cursorapi.com"
+
+// marketplaces is the qualifier each VS Code extension store's PURLs carry.
+// The Visual Studio Marketplace is the type's default and carries none.
+var marketplaces = map[string]string{"openvsx": openVSXQualifier, "cursor": cursorQualifier}
 
 func canonicalQualifiers(tail string) string {
 	ver, quals, ok := strings.Cut(tail, "?")

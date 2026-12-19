@@ -203,13 +203,20 @@ func (sc *Sidecar) Validate() error {
 // re-fetch of a known dependency updates its registry facts without rewriting its
 // discovery history. A discovery channel this sidecar lacks is adopted from newer
 // (a feed observed only later is not dropped); a newer capture that carries no
-// registry leaves the existing snapshot intact. Callers Finalize afterward.
+// registry leaves the existing snapshot intact. A sidecar that named no package
+// URL, from before its producer knew how to name the registry, takes the newer
+// one's package. Callers Finalize afterward.
 func (sc *Sidecar) MergeRefresh(newer *Sidecar) {
 	if newer.Registry != nil {
 		sc.Registry = newer.Registry
 	}
 	if sc.Feed == nil && newer.Feed != nil {
 		sc.Feed = newer.Feed
+	}
+	if sc.Package.PURL == "" && newer.Package.PURL != "" {
+		feed := sc.Package.Feed
+		sc.Package = newer.Package
+		sc.Package.Feed = feed
 	}
 	if sc.Package.Feed == "" && newer.Package.Feed != "" {
 		sc.Package.Feed = newer.Package.Feed

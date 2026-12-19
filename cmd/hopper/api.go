@@ -3076,7 +3076,13 @@ func (s *apiServer) refreshProvenance(ctx context.Context, prov *hopper.Sidecar)
 	// Reuse the upload projection (provenance JSONB + scalar identity columns,
 	// including purl_base); SetProvenance only reads those, never the
 	// path/label/source fields, so the existing row's bytes and verdict are safe.
-	return s.setProvenance(ctx, uploadSample(sha, toStore.Artifact.Filename, "", toStore.Artifact.SizeBytes, toStore))
+	found, err := s.setProvenance(ctx, uploadSample(sha, toStore.Artifact.Filename, "", toStore.Artifact.SizeBytes, toStore))
+	if err != nil || !found || toStore == prov {
+		return found, err
+	}
+	// The stored sidecar keeps the package it named first. The incoming one may
+	// name another that ships the same bytes.
+	return true, s.addRelease(ctx, uploadSample(sha, prov.Artifact.Filename, "", prov.Artifact.SizeBytes, prov))
 }
 
 // storeProvenanceOnly attaches or refreshes a provenance sidecar on a sample

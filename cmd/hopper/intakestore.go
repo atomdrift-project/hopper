@@ -41,6 +41,16 @@ func (s *apiServer) setProvenance(ctx context.Context, sample *hopper.Sample) (b
 	return s.results.SetProvenance(ctx, digest, sample.Provenance, sample.PURLBase, sample.Version, sample.URL)
 }
 
+// addRelease records the release sample's sidecar claims for a file that may
+// already have one of its own.
+func (s *apiServer) addRelease(ctx context.Context, sample *hopper.Sample) error {
+	digest, err := hex.DecodeString(sample.SHA256)
+	if err != nil {
+		return fmt.Errorf("add release: %w", err)
+	}
+	return s.results.AddRelease(ctx, digest, sample.Provenance, sample.PURLBase, sample.Version)
+}
+
 // held returns the digests among shas whose bytes hopper can produce.
 func (s *apiServer) held(ctx context.Context, shas []string) ([]string, error) {
 	digests := make([][]byte, 0, len(shas))

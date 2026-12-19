@@ -57,6 +57,21 @@ func TestIntake(t *testing.T) {
 	if s, err = st.Sample(ctx, pkg); err != nil || s.Name != "pkg:npm/left-pad" || s.Version != "1.3.0" || s.URL != "https://example.test/left-pad-1.3.0.tgz" {
 		t.Errorf("release after a refresh %q %q url=%q (%v), want the first sidecar's kept", s.Name, s.Version, s.URL, err)
 	}
+	// A sidecar that names no package URL leaves the release a guess; the first
+	// that names one settles it, and the next does not.
+	good := digestOf("good bytes")
+	for _, c := range []struct{ sidecar, name, want string }{
+		{`{"fetch":{}}`, "pkg:npm/%40std/path", "pkg:npm/%40std/path"},
+		{`{"package":{"purl":"pkg:jsr/%40std/path@2.0.0"}}`, "pkg:jsr/%40std/path", "pkg:jsr/%40std/path"},
+		{`{"package":{"purl":"pkg:npm/other@2.0.0"}}`, "pkg:npm/other", "pkg:jsr/%40std/path"},
+	} {
+		if ok, err := st.SetProvenance(ctx, good, []byte(c.sidecar), c.name, "2.0.0", ""); err != nil || !ok {
+			t.Fatalf("set provenance %s: %v, %v", c.sidecar, ok, err)
+		}
+		if s, err := st.Sample(ctx, good); err != nil || s.Name != c.want || s.Version != "2.0.0" {
+			t.Errorf("release after %s: %q %q (%v), want %q", c.sidecar, s.Name, s.Version, err, c.want)
+		}
+	}
 	if ok, err := st.SetProvenance(ctx, nowhere, []byte(`{}`), "", "", ""); err != nil || ok {
 		t.Errorf("set provenance of an unknown file: %v, %v; want false", ok, err)
 	}

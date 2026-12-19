@@ -189,6 +189,83 @@ func TestSourcePURL(t *testing.T) {
 	}
 }
 
+// storePURLs is the PURL each store forager collects from gives its packages:
+// one store, one type, whoever asks.
+var storePURLs = []struct{ store, name, version, want string }{
+	{"appflare", "rdyrct", "1.0.0", "pkg:appflare/rdyrct@1.0.0"},
+	{"aqua", "mozilla/sccache", "v0.21.0", "pkg:aqua/mozilla/sccache@v0.21.0"},
+	{"asdf", "nodejs", "", "pkg:asdf/nodejs"},
+	{"chocolatey", "git", "2.52.0", "pkg:chocolatey/git@2.52.0"},
+	{"cursor", "anthropic.claude-code", "2.1.313", "pkg:vscode-extension/anthropic/claude-code@2.1.313?repository_url=https:%2F%2Fmarketplace.cursorapi.com"},
+	{"edge", "odfafepnkmbhccpbejgmiehpchacaeak", "", "pkg:edge-extension/odfafepnkmbhccpbejgmiehpchacaeak"},
+	{"guru", "app-misc/ani-cli", "1.3.0", "pkg:ebuild/app-misc/ani-cli@1.3.0"},
+	{"hackage", "aeson", "2.1.0.0", "pkg:hackage/aeson@2.1.0.0"},
+	{"homebrew", "wget", "1.25.0", "pkg:brew/wget@1.25.0"},
+	{"homebrew", "python@3.13", "3.13.1", "pkg:brew/python%403.13@3.13.1"},
+	{"homebrew_cask", "firefox", "162.0", "pkg:brew/homebrew/cask/firefox@162.0"},
+	{"luarocks", "lua-resty-http", "0.17.2-0", "pkg:luarocks/lua-resty-http@0.17.2-0"},
+	{"luarocks", "Hisham/LuaFileSystem", "1.8.0-1", "pkg:luarocks/hisham/luafilesystem@1.8.0-1"},
+	{"macports", "git", "2.56.1", "pkg:macports/git@2.56.1"},
+	{"macupdate", "Carbon Copy Cloner", "7.1", "pkg:macupdate/Carbon%20Copy%20Cloner@7.1"},
+	{"nixpkgs", "python3Packages.requests", "2.32.5", "pkg:nix/python3Packages.requests@2.32.5"},
+	{"portableapps", "7-zip-portable", "25.01", "pkg:portableapps/7-zip-portable@25.01"},
+	{"powershell_gallery", "Pester", "5.7.1", "pkg:powershell/Pester@5.7.1"},
+	{"scoop", "7zip", "25.01", "pkg:scoop/7zip@25.01"},
+	{"winget", "Microsoft.PowerToys", "0.96.0", "pkg:winget/Microsoft.PowerToys@0.96.0"},
+}
+
+func TestStorePURLs(t *testing.T) {
+	for _, tt := range storePURLs {
+		// The host that served the bytes does not change whose they are.
+		for _, domain := range []string{"", "github.com"} {
+			got, ok := SourcePURL(tt.store, domain, tt.name, tt.version, "")
+			if !ok || got != tt.want {
+				t.Errorf("SourcePURL(%s, %q, %s) = %q, %v; want %q", tt.store, domain, tt.name, got, ok, tt.want)
+			}
+		}
+		if got := CanonicalizePURL(tt.want); got != tt.want {
+			t.Errorf("%s: %s is not canonical: %s", tt.store, tt.want, got)
+		}
+	}
+	// Half a two-part name is no name.
+	for _, store := range []string{"guru", "aqua"} {
+		for _, name := range []string{"", "x", "x/", "/x", "a/b/c"} {
+			if got, ok := SourcePURL(store, "github.com", name, "1", ""); ok {
+				t.Errorf("SourcePURL(%s, %q) = %q, want none", store, name, got)
+			}
+		}
+	}
+}
+
+// Another name for a type folds onto it, onto something no alias names, so
+// one pass is enough.
+func TestTypeAliases(t *testing.T) {
+	for name, alias := range typeAliases {
+		if _, again := typeAliases[alias.typ]; again {
+			t.Errorf("%s folds onto %s, itself an alias", name, alias.typ)
+		}
+	}
+	for in, want := range map[string]string{
+		"pkg:homebrew/wget@1.25.0":           "pkg:brew/wget@1.25.0",
+		"pkg:homebrew-cask/Firefox@162.0":    "pkg:brew/homebrew/cask/firefox@162.0",
+		"pkg:cask/firefox":                   "pkg:brew/homebrew/cask/firefox",
+		"pkg:nixpkgs/jq@1.8.2":               "pkg:nix/jq@1.8.2",
+		"pkg:gentoo/app-misc/ani-cli@1.3.0":  "pkg:ebuild/app-misc/ani-cli@1.3.0",
+		"pkg:portage/app-misc/ani-cli@1.3.0": "pkg:ebuild/app-misc/ani-cli@1.3.0",
+		"pkg:PSGallery/Pester@5.7.1":         "pkg:powershell/Pester@5.7.1",
+		"pkg:wordpress-plugin/akismet":       "pkg:wordpress/akismet",
+		"pkg:go/github.com/google/uuid":      "pkg:golang/github.com/google/uuid",
+		"pkg:pip/Ruamel.Yaml":                "pkg:pypi/ruamel-yaml",
+		"pkg:cursor/Anthropic/claude-code":   "pkg:vscode-extension/anthropic/claude-code?repository_url=https:%2F%2Fmarketplace.cursorapi.com",
+		// No category, no ebuild: left as it was written.
+		"pkg:gentoo/ani-cli": "pkg:gentoo/ani-cli",
+	} {
+		if got := CanonicalizePURL(in); got != want {
+			t.Errorf("CanonicalizePURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestCanonicalizePURL(t *testing.T) {
 	cases := []struct{ in, want string }{
 		// Legacy fletch spellings fold onto the spec form.

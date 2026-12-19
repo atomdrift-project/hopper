@@ -57,6 +57,21 @@ type Ingested struct {
 const labelRank = `(CASE %s WHEN 'inconclusive' THEN 4 WHEN 'dual-use' THEN 4 WHEN 'purgatory' THEN 4
 	WHEN 'bad' THEN 3 WHEN 'good' THEN 2 WHEN 'sighted' THEN 1 ELSE 0 END)`
 
+// namesRelease is whether an arrival's sidecar is the first to say what release
+// the file is: the stored row has no sidecar, or has one that names no package
+// URL and this one does. Producers learn to name a registry after they start
+// collecting from it, so without the second half a guess made then stood
+// forever: JSR packages stayed pkg:npm, and Gentoo ebuilds pkg:github.
+//
+// The releases are compared first, in a CASE so that order holds, because a
+// file is mostly shown again under the release it has, and reading two
+// sidecars to learn that would cost every walk.
+const namesRelease = `CASE
+		WHEN (old.name_id, old.version) IS NOT DISTINCT FROM (new.name_id, new.version) THEN false
+		WHEN old.provenance IS NULL THEN new.provenance IS NOT NULL
+		ELSE coalesce(new.provenance->'package'->>'purl', '') <> ''
+			AND coalesce(old.provenance->'package'->>'purl', '') = '' END`
+
 // resolved is what each column of a known sample becomes when the file is
 // shown again, in terms of the stored row (old) and the arrival (new). The
 // rules:
@@ -66,8 +81,8 @@ const labelRank = `(CASE %s WHEN 'inconclusive' THEN 4 WHEN 'dual-use' THEN 4 WH
 //     label returns when the marker is gone.
 //   - Good and bad pools disagreeing is bad, with the source "conflict".
 //   - Otherwise the label that claims more wins.
-//   - The first sidecar supersedes an identity guessed from a filename; after
-//     that an arrival only fills what is missing.
+//   - A release a sidecar claims supersedes one guessed from a filename or a
+//     path (namesRelease); after that an arrival only fills what is missing.
 var resolved = []struct{ column, value string }{
 	{"label", `CASE
 		WHEN old.label IN ('inconclusive', 'dual-use', 'purgatory') THEN old.label
@@ -84,10 +99,10 @@ var resolved = []struct{ column, value string }{
 		WHEN ` + fmt.Sprintf(labelRank, "new.label") + ` > ` + fmt.Sprintf(labelRank, "old.label") + ` THEN new.label_source
 		ELSE old.label_source END`},
 	{"name_id", `CASE WHEN new.name_id IS NOT NULL
-		AND (old.name_id IS NULL OR (old.provenance IS NULL AND new.provenance IS NOT NULL))
+		AND (old.name_id IS NULL OR ` + namesRelease + `)
 		THEN new.name_id ELSE old.name_id END`},
 	{"version", `CASE WHEN new.version <> ''
-		AND (old.version = '' OR (old.provenance IS NULL AND new.provenance IS NOT NULL))
+		AND (old.version = '' OR ` + namesRelease + `)
 		THEN new.version ELSE old.version END`},
 	{"url", `coalesce(old.url, new.url)`},
 	{"size_bytes", `coalesce(old.size_bytes, new.size_bytes)`},
@@ -98,15 +113,20 @@ var resolved = []struct{ column, value string }{
 // sampleSet and sampleChanged render resolved as an UPDATE's assignments and
 // as the test for whether any of them would change the row. The test is used
 // twice, before the insert and in its conflict clause, so that a file shown
-// again unchanged is neither rewritten nor locked. Provenance is written once
-// and is never read back to be compared with itself.
+// again unchanged is neither rewritten nor locked. Provenance is not among the
+// columns compared: it changes only when it is first written, or with the
+// release.
 var sampleSet, sampleChanged = func() (set, changed string) {
 	var sets, olds, news []string
 	for _, r := range resolved {
 		sets = append(sets, r.column+" = "+r.value)
 		olds, news = append(olds, "old."+r.column), append(news, r.value)
 	}
-	sets = append(sets, "provenance = coalesce(old.provenance, new.provenance)")
+	// A sidecar that names the release gives the stored one its package; the
+	// rest of what the first one recorded stands.
+	sets = append(sets, `provenance = CASE WHEN old.provenance IS NOT NULL AND `+namesRelease+`
+		THEN old.provenance || jsonb_build_object('package', new.provenance->'package')
+		ELSE coalesce(old.provenance, new.provenance) END`)
 	return strings.Join(sets, ",\n"), `(ROW(` + strings.Join(olds, ", ") + `) IS DISTINCT FROM ROW(` + strings.Join(news, ", ") + `)
 		OR (old.provenance IS NULL AND new.provenance IS NOT NULL))`
 }()
@@ -194,8 +214,9 @@ func storable(s string) string {
 // PostgreSQL refuses, a sidecar it would refuse is left out, to be filled by
 // a later one, and an arrival naming a path, name or version too long for a
 // row is refused. When one batch shows a file twice the first arrival speaks
-// for it and the rest add only their paths; what they claim is heard the next
-// time they are shown.
+// for it and the rest add only their paths and the releases their sidecars
+// claim; what else they say is heard the next time they are shown. A release
+// claimed for a file that has another is kept beside it (sample_releases).
 //
 // Once the batch commits, the scanned files among them are filed under their
 // facets, and the files that arrived named by a sighting, or under a newly
@@ -276,6 +297,9 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 		if err != nil {
 			return fmt.Errorf("samples: %w", err)
 		}
+		if err := addReleases(ctx, tx, arrivals); err != nil {
+			return err
+		}
 		if len(nowBad) > 0 {
 			// A file just labelled bad is triage's business from its last
 			// scan on, as if that scan had seen the label.
@@ -332,12 +356,7 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 
 		// A file scanned before may have arrived from another source, or
 		// under a name: its facets follow, once this commits.
-		scanned, err := tx.Query(ctx, `SELECT s.id FROM samples s JOIN scans sc ON sc.sample_id = s.id
-			WHERE s.sha256 = ANY($1)`, shas)
-		if err != nil {
-			return fmt.Errorf("facets: %w", err)
-		}
-		if refiling, err = pgx.CollectRows(scanned, pgx.RowTo[int64]); err != nil {
+		if refiling, err = scannedAmong(ctx, tx, shas); err != nil {
 			return fmt.Errorf("facets: %w", err)
 		}
 
@@ -380,4 +399,14 @@ func (st *Store) Ingest(ctx context.Context, arrivals []Arrival, priority Priori
 		return got, fmt.Errorf("store: ingest: %w", err)
 	}
 	return got, nil
+}
+
+// scannedAmong returns the files with the given digests that have been scanned.
+func scannedAmong(ctx context.Context, tx pgx.Tx, shas [][]byte) ([]int64, error) {
+	rows, err := tx.Query(ctx, `SELECT s.id FROM samples s JOIN scans sc ON sc.sample_id = s.id
+		WHERE s.sha256 = ANY($1)`, shas)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[int64])
 }

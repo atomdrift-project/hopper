@@ -50,8 +50,21 @@ func purlSource(purl string) string {
 		return typ
 	case "chrome-extension":
 		return "chrome"
+	case "edge-extension":
+		return "edge"
 	case "vscode-extension":
 		return "vscode"
+	case "brew":
+		if strings.HasPrefix(path, "homebrew/cask/") {
+			return "homebrew-cask"
+		}
+		return "homebrew"
+	case "ebuild":
+		return "gentoo"
+	case "nix":
+		return "nixpkgs"
+	case "powershell":
+		return "powershellgallery"
 	default:
 		return sourceKey(typ)
 	}
@@ -75,7 +88,7 @@ func Registry(source string) bool {
 		return true
 	}
 	switch source {
-	case "vscode", "openvsx", "homebrew", "gentoo":
+	case "vscode", "openvsx", "homebrew-cask", "powershellgallery":
 		return true
 	default:
 		return false

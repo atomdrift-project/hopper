@@ -30,6 +30,30 @@ func TestSource(t *testing.T) {
 	}
 }
 
+// A store keeps its source name when its PURL takes the spec's type, so the
+// facets filed before the types changed still match.
+func TestStoreSource(t *testing.T) {
+	for purl, want := range map[string]string{
+		"pkg:brew/wget":                                       "homebrew",
+		"pkg:homebrew/wget":                                   "homebrew",
+		"pkg:brew/homebrew/cask/firefox":                      "homebrew-cask",
+		"pkg:homebrew-cask/firefox":                           "homebrew-cask",
+		"pkg:nix/jq":                                          "nixpkgs",
+		"pkg:ebuild/app-misc/ani-cli":                         "gentoo",
+		"pkg:powershell/Pester":                               "powershellgallery",
+		"pkg:edge-extension/odfafepnkmbhccpbejgmiehpchacaeak": "edge",
+		"pkg:winget/Microsoft.PowerToys":                      "winget",
+	} {
+		got := Source(purl)
+		if got != want {
+			t.Errorf("Source(%q) = %q, want %q", purl, got, want)
+		}
+		if !Registry(got) {
+			t.Errorf("Registry(%q) = false", got)
+		}
+	}
+}
+
 func TestFeedSource(t *testing.T) {
 	for _, tt := range []struct{ feed, want string }{
 		{"open-vsx.org", "openvsx"},
