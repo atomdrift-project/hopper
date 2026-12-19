@@ -26,9 +26,11 @@ package main
 // logged.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"path"
@@ -57,7 +59,7 @@ func cmdRepairVersions(ctx context.Context) error {
 	defer pool.Close()
 
 	start, last := time.Now(), *after
-	var found, changed int64
+	var found, changed, reversioned, renamed int64
 	for {
 		rows, next, err := st.VersionCandidates(ctx, last, *batch)
 		if err != nil {
@@ -67,8 +69,18 @@ func cmdRepairVersions(ctx context.Context) error {
 			break
 		}
 		fixes := versionFixes(rows)
+		filed := make(map[int64]string, len(rows))
+		for _, r := range rows {
+			filed[r.ID] = r.Filed
+		}
 		for _, fx := range fixes {
-			writeStdoutf("%d  %s -> %s  %s\n", fx.ID, fx.From, fx.To, fx.Name)
+			writeStdoutf("%s\n", describeFix(fx, filed[fx.ID]))
+			if fx.Name != "" {
+				renamed++
+			}
+			if fx.From != fx.To {
+				reversioned++
+			}
 		}
 		found += int64(len(fixes))
 		if *apply {
@@ -83,11 +95,26 @@ func cmdRepairVersions(ctx context.Context) error {
 	}
 	took := time.Since(start).Round(time.Second)
 	if !*apply {
-		writeStdoutf("\n%d release(s) were misread; nothing written (-apply to correct them) in %s\n", found, took)
+		writeStdoutf("\n%d release(s) were misread: %d version(s), %d name(s); nothing written (-apply to correct them) in %s\n",
+			found, reversioned, renamed, took)
 		return nil
 	}
-	writeStdoutf("\n%d release(s) were misread; corrected %d in %s\n", found, changed, took)
+	writeStdoutf("\n%d release(s) were misread: %d version(s), %d name(s); corrected %d in %s\n",
+		found, reversioned, renamed, changed, took)
 	return nil
+}
+
+// describeFix says what a fix does to a file stored under name filed: always
+// the package and its version, with an arrow at whichever changes.
+func describeFix(fx store.VersionFix, filed string) string {
+	change := func(from, to string) string {
+		from = cmp.Or(from, "(none)")
+		if to == "" || to == from {
+			return from
+		}
+		return from + " -> " + to
+	}
+	return fmt.Sprintf("%d  %s  %s", fx.ID, change(filed, fx.Name), change(fx.From, fx.To))
 }
 
 // versionFixes returns the corrections among rows: those whose version or name

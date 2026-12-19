@@ -24,7 +24,7 @@ type VersionRow struct {
 	Name    string // the package name the producer's sidecar claims, if any
 	PURL    string // the package URL it claims, else Filed
 	Filed   string // the name it is stored under, if any
-	Path    string // one place the file is, for its filename and layout
+	Path    string // one place the file is, by a name that states a version if any does
 	Label   string
 	ID      int64
 }
@@ -32,7 +32,8 @@ type VersionRow struct {
 // VersionCandidates reads the files among the next limit ids past after whose
 // stored version holds a separator — the only shape a name tail glued onto a
 // version can take — or a PURL's escape, and every package of the stores whose
-// names were cut, together with one path each. It returns them and the
+// names were cut or whose files are named for a tag or for another version than
+// the one asked for, together with one path each. It returns them and the
 // last id it read, which is after when no id is left.
 func (st *Store) VersionCandidates(ctx context.Context, after int64, limit int) ([]VersionRow, int64, error) {
 	var last *int64
@@ -47,9 +48,11 @@ func (st *Store) VersionCandidates(ctx context.Context, after int64, limit int) 
 			coalesce(nullif(s.provenance->'package'->>'purl', ''), n.name, ''), coalesce(n.name, ''), l.path, s.label::text
 		FROM samples s
 		LEFT JOIN names n ON n.id = s.name_id
-		CROSS JOIN LATERAL (SELECT path FROM locations WHERE sample_id = s.id ORDER BY path LIMIT 1) l
+		CROSS JOIN LATERAL (SELECT path FROM locations WHERE sample_id = s.id
+			ORDER BY path !~ '[-_][0-9][^/]*$', path LIMIT 1) l
 		WHERE s.id > $1 AND s.id <= $2 AND (s.version LIKE '%-%' OR s.version LIKE '%\_%' OR s.version LIKE '%\%%'
-			OR n.name LIKE ANY (ARRAY['pkg:clojars/%', 'pkg:freebsd/%', 'pkg:netbsd/%', 'pkg:openbsd/%']))
+			OR n.name LIKE ANY (ARRAY['pkg:brew/%', 'pkg:clojars/%', 'pkg:firefox/%', 'pkg:freebsd/%', 'pkg:github/%',
+				'pkg:homebrew/%', 'pkg:netbsd/%', 'pkg:openbsd/%']))
 		ORDER BY s.id`, after, *last)
 	if err != nil {
 		return nil, after, fmt.Errorf("store: version candidates: %w", err)

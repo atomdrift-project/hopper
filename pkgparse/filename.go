@@ -27,6 +27,10 @@ import (
 // handled by the greedy `(.+)` name capture combined with anchored
 // trailing constraints (e.g. -r\d+\.apk for apk).
 var filenamePatterns = []*regexp.Regexp{
+	// A source archive named for its tag alone, as GitHub serves one:
+	// "v0.12.0.tar.gz". It holds no name, and the first number is not one.
+	tagPattern,
+
 	// Greedy-name patterns first: distro packages whose version+release
 	// has its own anchor (e.g. -rN, .arch.rpm) so we can rely on greedy
 	// `(.+)` for the name and let the trailing constraints lock in the
@@ -60,11 +64,11 @@ var filenamePatterns = []*regexp.Regexp{
 	// Multiple underscore segments (registry_namespace_image_version);
 	// greedy name gives "registry_namespace_image", version is the digit-
 	// led tail.
-	regexp.MustCompile(`^(?P<name>.+)_(?P<version>\d[\w.+~-]*?)\.(?:tgz|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar)$`),
+	regexp.MustCompile(`^(?P<name>.+)_(?P<version>\d[\w.+~-]*?)\.(?:tgz|tar\.gz|tar\.bz2|tar\.xz|tar\.lz|tar\.zst|tar)$`),
 
 	// CRAN / GNU autotools tarballs with single underscore separator.
 	// Anchored to no-underscore name so it doesn't grab docker images.
-	regexp.MustCompile(`^(?P<name>[^_]+)_(?P<version>\d[\w.+~-]*?)\.(?:tgz|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar)$`),
+	regexp.MustCompile(`^(?P<name>[^_]+)_(?P<version>\d[\w.+~-]*?)\.(?:tgz|tar\.gz|tar\.bz2|tar\.xz|tar\.lz|tar\.zst|tar)$`),
 
 	// golang module zip with major-version suffix in the name and the
 	// actual version after: github.com-X-Y-vN-vN.N.N.zip. Without this
@@ -92,7 +96,7 @@ var filenamePatterns = []*regexp.Regexp{
 	// includes the pre-gzip era's spellings (.tar.Z compress, .taz,
 	// .tbz2, .txz) so thirty-year-old source releases parse too.
 	regexp.MustCompile(`^(?P<name>.+?)-(?P<version>v?\d[\w.+~-]*)\.` +
-		`(?:tgz|taz|tbz2|txz|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar\.[zZ]|tar|whl|crate|jar|gem|nupkg|zip|vsix|crx|xpi|AppImage)$`),
+		`(?:tgz|taz|tbz2|txz|tar\.gz|tar\.bz2|tar\.xz|tar\.lz|tar\.zst|tar\.[zZ]|tar|whl|crate|jar|gem|nupkg|zip|vsix|crx|xpi|AppImage)$`),
 
 	// Dotted-separator source tarballs of the same era: sendmail.8.9.1.tar.gz.
 	// After the hyphen rule, so a dotted *name* with a hyphen split
@@ -100,7 +104,7 @@ var filenamePatterns = []*regexp.Regexp{
 	// extensions only — dotted names with versions are otherwise too
 	// ambiguous to guess.
 	regexp.MustCompile(`^(?P<name>.+?)\.(?P<version>\d[\w+~-]*(?:\.[\w+~-]+)*?)\.` +
-		`(?:tgz|taz|tbz2|txz|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tar\.[zZ]|tar|zip)$`),
+		`(?:tgz|taz|tbz2|txz|tar\.gz|tar\.bz2|tar\.xz|tar\.lz|tar\.zst|tar\.[zZ]|tar|zip)$`),
 
 	// nuget with dot-separated name + version (Microsoft.X.Y.Z.W.nupkg).
 	// Non-greedy name so version grabs the trailing dotted-int sequence.
@@ -109,8 +113,10 @@ var filenamePatterns = []*regexp.Regexp{
 	// portableapps installer: <Name>Portable_<version>.paf.exe.
 	regexp.MustCompile(`^(?P<name>.+?)_(?P<version>\d[\w.+~-]*)\.paf\.exe$`),
 
-	// generic last-ditch: any name-version.ext shape (dotted ext OK).
-	regexp.MustCompile(`^(?P<name>.+?)-(?P<version>v?\d[\w.+~]*)\.[\w.]+$`),
+	// generic last-ditch: any name-version.ext shape (dotted ext OK). An
+	// extension starts with a letter, or is 7z: the "0" of "ack-v3.10.0" is
+	// the version's.
+	regexp.MustCompile(`^(?P<name>.+?)-(?P<version>v?\d[\w.+~]*)\.(?:[A-Za-z][\w.]*|7z)$`),
 }
 
 // ParseFilename extracts package name, version, and — for the distro formats
@@ -139,6 +145,9 @@ func ParseFilename(filename string) (name, version, arch string) {
 		if m == nil {
 			continue
 		}
+		if re == tagPattern {
+			return "", m[re.SubexpIndex("version")], ""
+		}
 		nameIdx := re.SubexpIndex("name")
 		versionIdx := re.SubexpIndex("version")
 		if nameIdx <= 0 || versionIdx <= 0 {
@@ -151,6 +160,14 @@ func ParseFilename(filename string) (name, version, arch string) {
 	}
 	return "", "", ""
 }
+
+// tagPattern is a version and an archive's extension, with no name before them.
+var tagPattern = regexp.MustCompile(`^(?P<version>v?\d+(?:[._]\d+)+(?:[-+~._A-Za-z][\w.+~-]*?)?)\.` +
+	`(?:tgz|taz|tbz2|txz|tar\.gz|tar\.bz2|tar\.xz|tar\.lz|tar\.zst|tar\.[zZ]|tar|zip)$`)
+
+// firefoxPattern is how addons.mozilla.org names an add-on's file. It writes
+// the add-on's own hyphens as "_", so the first hyphen is the version's.
+var firefoxPattern = regexp.MustCompile(`^[^-]+-(\d.*)\.xpi$`)
 
 // condaPattern is <name>-<version>-<build>.conda, or .tar.bz2 for the older
 // format, which is told from a source archive by its build: one of conda-build's
@@ -211,7 +228,7 @@ func WheelIdentity(filename string) (purlBase, version string, ok bool) {
 // archiveExtensions are the suffixes VersionForName strips before splitting,
 // compound forms first so ".tar.gz" wins over ".gz"-less ".tar".
 var archiveExtensions = []string{
-	".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.Z", ".tar.z", ".paf.exe",
+	".tar.gz", ".tar.bz2", ".tar.xz", ".tar.lz", ".tar.zst", ".tar.Z", ".tar.z", ".paf.exe",
 	".tgz", ".taz", ".tbz2", ".txz", ".tar", ".whl", ".crate", ".jar", ".gem",
 	".nupkg", ".zip", ".vsix", ".crx", ".xpi", ".AppImage", ".apk",
 }
@@ -344,7 +361,8 @@ func RepairVersion(filename, name, stored string) (string, bool) {
 // which is stored itself unless it is a known misreading: a PURL's encoding left
 // in ("v2.12.0%2Bincompatible"), what a FreeBSD port's, an Arch package's or a
 // conda package's file name holds besides ("0.19.18_GH0", "2.4.0-1-x86_64.pkg",
-// "2.2.0-py312h1234567_0"), an OpenBSD package's
+// "2.2.0-py312h1234567_0"), a tag's first number taken for a name ("12.0" of
+// v0.12.0.tar.gz), a Firefox add-on's newer file, an OpenBSD package's
 // misread one ([OpenBSDVersion]), or a name's tail ([RepairVersion]). name and
 // purl are what the file's sidecar, or else its path and row, say it is.
 func CorrectVersion(filename, name, purl, stored string) string {
@@ -355,7 +373,16 @@ func CorrectVersion(filename, name, purl, stored string) string {
 	if strings.HasPrefix(purl, "pkg:") {
 		v = DecodeVersion(v)
 	}
+	if m := tagPattern.FindStringSubmatch(filename); len(m) > 1 && strings.HasSuffix(m[1], "."+v) {
+		return m[1] // the first number was read as the name
+	}
 	switch {
+	case strings.HasPrefix(purl, "pkg:firefox/"):
+		// The store serves its current file, which may be newer than the poll
+		// or the claim that asked for it.
+		if m := firefoxPattern.FindStringSubmatch(filename); m != nil {
+			v = m[1]
+		}
 	case strings.HasPrefix(purl, "pkg:freebsd/") && portVersion.MatchString(v):
 		v = portVersion.ReplaceAllString(v, "$1")
 	case strings.HasPrefix(purl, "pkg:alpm/"), strings.HasPrefix(purl, "pkg:conda/"):

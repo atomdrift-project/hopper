@@ -154,3 +154,21 @@ func TestRespellDecodesAffected(t *testing.T) {
 		t.Errorf("cited %q: the claim does not name the file", got)
 	}
 }
+
+// A file kept under several names is read by one that states a version.
+func TestVersionCandidatesPreferAVersionedName(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	a := Arrival{SHA256: digestOf("xpi"), Size: 100, Name: "pkg:firefox/grupo%40bb.com.br", Version: "1.0.1"}
+	for _, path := range []string{"bad/datasets/crx/grupo@bb.com.br.xpi", "bad/foraged-quarantine/grupo@bb.com.br/cliente-1.0.6.xpi"} {
+		a.Path = path
+		ingest(ctx, t, st, QueueNew, a)
+	}
+	rows, _, err := st.VersionCandidates(ctx, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Path != a.Path {
+		t.Errorf("candidates %+v, want the one file at %s", rows, a.Path)
+	}
+}
