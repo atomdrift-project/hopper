@@ -166,6 +166,8 @@ type Store struct {
 	pending chan int64
 	// noted holds each ruleset this process has recorded (noteRuleset).
 	noted sync.Map
+	// facets holds the id of each facet a feed has asked for (facetsNamed).
+	facets sync.Map
 	// popularDeps is what the popular queue last resolved.
 	popularDeps popularDependencyCache
 }
@@ -287,19 +289,29 @@ func (st *Store) record(ctx context.Context, query string, args ...any) (*Record
 		return nil, fmt.Errorf("store: lookup: %w", err)
 	}
 	r.IngestedAt = ingested.UTC()
+	if err := r.analyzed(scanned, committed, engine, raw); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// analyzed completes a record with its analysis: when it was last confirmed,
+// when its ruleset was committed, the build that ran, and the verdict's
+// summary.
+func (r *Record) analyzed(scanned, committed *time.Time, engine string, raw []byte) error {
 	if scanned == nil {
-		return &r, nil // the bytes are known; nothing has scanned them
+		return nil // the bytes are known; nothing has scanned them
 	}
 	if committed != nil {
 		r.RulesetAt = committed.UTC()
 	}
 	r.Analyzed, r.ScannedAt, r.Engine = true, scanned.UTC(), engine
 	if len(raw) == 0 {
-		return &r, nil
+		return nil
 	}
 	var s summary
 	if err := json.Unmarshal(raw, &s); err != nil {
-		return nil, fmt.Errorf("store: sample %d: verdict summary: %w", r.ID, err)
+		return fmt.Errorf("store: sample %d: verdict summary: %w", r.ID, err)
 	}
 	if s.Cutoff != nil {
 		r.DefaultFPR = s.Cutoff
@@ -310,5 +322,5 @@ func (st *Store) record(ctx context.Context, query string, args ...any) (*Record
 		r.AssignedClass = r.Class
 	}
 	r.Engine, r.Reason, r.Findings = cmp.Or(engine, s.Engine), s.Reason, s.Top
-	return &r, nil
+	return nil
 }

@@ -36,7 +36,7 @@ var fixtureTarBz2 []byte
 //go:embed testdata/member-enc.7z
 var fixture7zEnc []byte
 
-// member-badpw.7z is header-encrypted with a password NOT in sevenZPasswords.
+// member-badpw.7z is header-encrypted with a password NOT in archivePasswords.
 //
 //go:embed testdata/member-badpw.7z
 var fixture7zBadPw []byte

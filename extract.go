@@ -350,62 +350,69 @@ func streamCrxMember(src io.ReaderAt, size int64, member string, maxBytes int64,
 	return streamZipMember(io.NewSectionReader(src, zipOff, size-zipOff), size-zipOff, member, maxBytes, setLen, w)
 }
 
-// sevenZPasswords are tried in order when opening a 7z: "" first for the common
-// unencrypted case, then the malware-sample passwords (kept in sync with
-// cleave's DEFAULT_ZIP_PASSWORDS). Encrypted 7z malware samples are near-
-// universally one of these.
-var sevenZPasswords = []string{"", "infected", "infect3d", "malware", "virus", "password", "virussign"}
+// archivePasswords are tried in order when opening an encrypted 7z or zip: ""
+// first for a 7z that isn't encrypted, then the malware-sample passwords (kept
+// in sync with cleave's DEFAULT_ZIP_PASSWORDS). Encrypted malware samples are
+// near-universally one of these.
+var archivePasswords = []string{"", "infected", "infect3d", "malware", "virus", "password", "virussign"}
 
 // stream7zMember extracts a member from a 7z, trying the known passwords for
-// encrypted archives. The member is decoded to a temp file first: a wrong
-// password only fails partway through (a decode/CRC error), so decoding to the
-// side keeps corrupt bytes from ever reaching w. The validated member is then
-// copied out.
+// encrypted archives.
 func stream7zMember(src io.ReaderAt, size int64, member string, maxBytes int64, setLen func(int64), w io.Writer) error {
-	tmp, err := os.CreateTemp("", "hopper-7z-*")
+	return streamWithPasswords("7z", setLen, w, func(pw string, out io.Writer) (int64, error) {
+		return try7zPassword(src, size, member, maxBytes, pw, out)
+	})
+}
+
+// streamWithPasswords copies to w the member that try decodes, calling try with
+// each known password until one works. The member is decoded to a temp file
+// first: a wrong password may only fail partway through (a decode/CRC error),
+// so decoding to the side keeps corrupt bytes from ever reaching w.
+func streamWithPasswords(kind string, setLen func(int64), w io.Writer, try func(pw string, out io.Writer) (int64, error)) error {
+	tmp, err := os.CreateTemp("", "hopper-"+kind+"-*")
 	if err != nil {
-		return fmt.Errorf("7z temp: %w", err)
+		return fmt.Errorf("%s temp: %w", kind, err)
 	}
 	defer os.Remove(tmp.Name()) //nolint:errcheck // best-effort cleanup
 	defer tmp.Close()           //nolint:errcheck // closed again is harmless
 
-	n, err := extract7zMember(src, size, member, maxBytes, tmp)
+	n, err := tryPasswords(kind, tmp, try)
 	if err != nil {
 		return err
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("7z temp seek: %w", err)
+		return fmt.Errorf("%s temp seek: %w", kind, err)
 	}
 	setLen(n)
 	if _, err := io.Copy(w, tmp); err != nil {
-		return fmt.Errorf("7z stream: %w", err)
+		return fmt.Errorf("%s stream: %w", kind, err)
 	}
 	return nil
 }
 
-// extract7zMember decodes member into out, trying each candidate password until
-// one decodes cleanly. out is rewound and truncated before each attempt so a
-// failed decode leaves no residue.
-func extract7zMember(src io.ReaderAt, size int64, member string, maxBytes int64, out *os.File) (int64, error) {
+// tryPasswords runs try with each known password until one decodes cleanly. out
+// is rewound and truncated before each attempt so a failed decode leaves no
+// residue.
+func tryPasswords(kind string, out *os.File, try func(pw string, out io.Writer) (int64, error)) (int64, error) {
 	var lastErr error
-	for _, pw := range sevenZPasswords {
+	for _, pw := range archivePasswords {
 		if _, err := out.Seek(0, io.SeekStart); err != nil {
-			return 0, fmt.Errorf("7z temp seek: %w", err)
+			return 0, fmt.Errorf("%s temp seek: %w", kind, err)
 		}
 		if err := out.Truncate(0); err != nil {
-			return 0, fmt.Errorf("7z temp truncate: %w", err)
+			return 0, fmt.Errorf("%s temp truncate: %w", kind, err)
 		}
-		n, err := try7zPassword(src, size, member, maxBytes, pw, out)
+		n, err := try(pw, out)
 		switch {
 		case err == nil:
 			return n, nil
-		case errors.Is(err, ErrArchiveMemberNotFound), errors.Is(err, ErrArchiveMemberTooLarge):
-			return 0, err // the archive opened; a password won't change the listing or size
+		case errors.Is(err, ErrArchiveMemberNotFound), errors.Is(err, ErrArchiveMemberTooLarge), errors.Is(err, ErrUnsupportedArchive):
+			return 0, err // a password won't change the listing, size or format
 		default:
 			lastErr = err
 		}
 	}
-	return 0, fmt.Errorf("%w: 7z, tried %d passwords: %w", ErrArchiveEncrypted, len(sevenZPasswords)-1, lastErr)
+	return 0, fmt.Errorf("%w: %s, tried %d passwords: %w", ErrArchiveEncrypted, kind, len(archivePasswords)-1, lastErr)
 }
 
 // try7zPassword opens the 7z with pw ("" for none) and copies member to out.

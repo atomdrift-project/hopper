@@ -2,10 +2,9 @@ package store
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
-	"slices"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // The bounds on one raise, measured on the local export (PLAN.md, "Raising a
@@ -72,55 +71,92 @@ type Cited struct {
 // does one labelled dual-use by detection alone: a review found the tool's
 // uses legitimate as well as malicious, and a file that uses it is judged by
 // what its own code does. The ledger may still convict either (Cited).
+//
+// It is one statement, whatever the file holds: a lookup used to send one for
+// each step and each level of nesting, eight for a package, and a reader
+// across a network waited on the trips, not the work (2026-12-19).
 func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
+	var refs, members, citedRefs, citedMembers []byte
 	var raised Raised
-	var err error
-	if raised.By, raised.Truncated, err = st.raisingRefs(ctx, id); err != nil {
-		return nil, fmt.Errorf("store: raise %d: refs: %w", id, err)
-	}
-	reach, truncated, err := st.reach(ctx, id)
+	err := st.pool.QueryRow(ctx, raiseSQL, id, atomscan, raiseRefs, raiseRaised+1, raiseReach, raiseDepth, ledgerRows).
+		Scan(&raised.Truncated, &refs, &members, &citedRefs, &citedMembers)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("store: raise %d: %w", id, err)
 	}
-	raised.Truncated = raised.Truncated || truncated
-	if len(reach) > 0 {
-		rows, err := st.pool.Query(ctx, `SELECT s.id, coalesce(n.name, ''), s.version, s.sha256, v.fires_at
-			FROM verdicts v
-			JOIN samples s ON s.id = v.sample_id
-			LEFT JOIN names n ON n.id = s.name_id
-			WHERE v.scanner_id = $2 AND `+raiseHostile+` AND v.sample_id = ANY ($1) AND `+raiseLabel+`
-			ORDER BY s.sha256
-			LIMIT $3`, reach, atomscan, raiseRaised+1)
+	for _, part := range [][]byte{refs, members} {
+		by, err := jsonRows[raiserRow](part)
 		if err != nil {
-			return nil, fmt.Errorf("store: raise %d: members: %w", id, err)
+			return nil, fmt.Errorf("store: raise %d: %w", id, err)
 		}
-		var ids []int64
-		members, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Raiser, error) {
-			r := Raiser{Kind: "member"}
-			var member int64
-			err := row.Scan(&member, &r.Name, &r.Version, &r.SHA256, &r.FiresAt)
-			ids = append(ids, member)
-			return r, err
-		})
-		if err != nil {
-			return nil, fmt.Errorf("store: raise %d: members: %w", id, err)
+		for i := range by {
+			raised.By = append(raised.By, by[i].raiser())
 		}
-		paths, err := st.paths(ctx, id, reach, ids)
-		if err != nil {
-			return nil, err
-		}
-		for i := range members {
-			members[i].Path = paths[ids[i]]
-		}
-		raised.By = append(raised.By, members...)
 	}
-	if raised.Cited, err = st.cited(ctx, id, reach, raised.By); err != nil {
-		return nil, err
+	held := map[string]bool{}
+	for _, r := range raised.By {
+		held[citedKey(r)] = true
+	}
+	index := map[string]int{}
+	for _, part := range [][]byte{citedRefs, citedMembers} {
+		rows, err := jsonRows[citedRow](part)
+		if err != nil {
+			return nil, fmt.Errorf("store: raise %d: cited: %w", id, err)
+		}
+		for i := range rows {
+			r := rows[i].raiser()
+			k := citedKey(r)
+			if held[k] {
+				continue // atomscan holds it hostile: it raises as it is
+			}
+			at, ok := index[k]
+			if !ok {
+				at = len(raised.Cited)
+				index[k] = at
+				raised.Cited = append(raised.Cited, Cited{Raiser: r})
+			}
+			g := rows[i].Sighting
+			g.clean()
+			raised.Cited[at].Sightings = append(raised.Cited[at].Sightings, g)
+		}
 	}
 	if len(raised.By) > raiseRaised {
 		raised.By, raised.Truncated = raised.By[:raiseRaised], true
 	}
 	return &raised, nil
+}
+
+// raiserRow is a [Raiser] as raiseSQL spells it.
+type raiserRow struct {
+	FiresAt *int
+	Kind    string
+	Name    string
+	Version string
+	Path    string
+	Digest  string // hex
+}
+
+func (r *raiserRow) raiser() Raiser {
+	var digest []byte // nil for a reference whose bytes nothing fetched
+	if r.Digest != "" {
+		digest, _ = hex.DecodeString(r.Digest) //nolint:errcheck // encode(…, 'hex') wrote it
+	}
+	return Raiser{FiresAt: r.FiresAt, Kind: r.Kind, Name: r.Name, Version: r.Version, Path: r.Path, SHA256: digest}
+}
+
+// citedRow is a sighting and the raiser it names.
+type citedRow struct {
+	raiserRow
+	Sighting
+}
+
+// jsonRows reads rows a statement returned as one json_agg; none is null.
+func jsonRows[T any](raw []byte) ([]T, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var rows []T
+	err := json.Unmarshal(raw, &rows)
+	return rows, err
 }
 
 // raiseHostile is the conviction gate for detections, not for ledger claims.
@@ -155,140 +191,81 @@ func hostileTargets(scanner string) string {
 					WHERE s.sha256 = r.fetched AND ` + raiseLabel
 }
 
-// raisingRefs returns the references of file id that resolve to something
-// hostile, and whether it holds more references than were examined.
-func (st *Store) raisingRefs(ctx context.Context, id int64) (by []Raiser, truncated bool, err error) {
-	b := &pgx.Batch{}
-	b.Queue(`SELECT count(*) > $2 FROM (SELECT 1 FROM refs WHERE sample_id = $1 LIMIT $2 + 1) r`, id, raiseRefs)
-	// Driven from the file's own references so the cost is one probe per
-	// reference, whatever the size of the tables. As a plain join the planner
-	// may scan every release instead.
-	b.Queue(`SELECT hit.kind::text, n.name, hit.version, hit.sha256, hit.fires_at FROM (
-			SELECT r.kind, r.name_id, r.version, h.sha256, h.fires_at
-			FROM (SELECT name_id, version, kind, fetched FROM refs WHERE sample_id = $1
-			      ORDER BY name_id, version, kind LIMIT $3) r
-			CROSS JOIN LATERAL (
-				SELECT x.sha256, x.fires_at FROM (
-					`+hostileTargets("$2")+`
-				) x WHERE x.id <> $1 LIMIT 1) h
-			ORDER BY r.name_id, r.version, r.kind
-			LIMIT $4) hit
-		JOIN names n ON n.id = hit.name_id
-		ORDER BY n.name, hit.version, hit.kind`, id, atomscan, raiseRefs, raiseRaised+1)
-	results := st.pool.SendBatch(ctx, b)
-	defer func() {
-		if cerr := results.Close(); err == nil {
-			err = cerr
-		}
-	}()
-	if err := results.QueryRow().Scan(&truncated); err != nil {
-		return nil, false, err
-	}
-	rows, err := results.Query()
-	if err != nil {
-		return nil, false, err
-	}
-	by, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (Raiser, error) {
-		var r Raiser
-		err := row.Scan(&r.Kind, &r.Name, &r.Version, &r.SHA256, &r.FiresAt)
-		return r, err
-	})
-	return by, truncated, err
-}
+// raiseSQL finds what raises the file $1: whether a bound cut the search
+// short, the references and members atomscan holds hostile, and those the
+// ledger names, each kind as one JSON array. $2 is atomscan; the rest are the
+// bounds above, as Raise passes them.
+//
+// walk is what the file contains, breadth first. Each step is a LATERAL read
+// fenced by OFFSET 0: planned as a join, the recursion is estimated at
+// thousands of rows and hashes the whole of contents. UNION drops a file met
+// twice at one depth; content addressing makes a cycle a file that contains
+// itself, which the root's is kept out of, and any deeper one ends at the
+// depth bound. The walk is cut at a few times the files examined, since a
+// file can sit at several depths, and the shallowest files are the ones
+// examined, oldest first. reach is then read as an array, which the
+// planner takes for a few ids, as it is, and probes by key.
+var raiseSQL = `WITH RECURSIVE walk (id, depth) AS (
+		SELECT u, 1 FROM contents c, unnest(c.child_ids) u WHERE c.parent_id = $1 AND u <> $1
+		UNION
+		SELECT k.id, t.depth + 1 FROM walk t CROSS JOIN LATERAL (
+			SELECT u AS id FROM contents c, unnest(c.child_ids) u WHERE c.parent_id = t.id AND u <> $1 OFFSET 0) k
+		WHERE t.depth <= $6
+	), walked AS MATERIALIZED (SELECT id, depth FROM walk LIMIT 4 * $5::int
+	), files AS MATERIALIZED (SELECT id, min(depth) AS depth FROM walked WHERE depth <= $6
+		GROUP BY id ORDER BY min(depth), id LIMIT $5 + 1
+	), reach AS MATERIALIZED (SELECT id FROM files ORDER BY depth, id LIMIT $5)
+	SELECT (SELECT count(*) > $3 FROM (SELECT 1 FROM refs WHERE sample_id = $1 LIMIT $3 + 1) r)
+			OR (SELECT count(*) > $5 FROM files)
+			OR (SELECT count(*) >= 4 * $5::int OR coalesce(bool_or(depth > $6), false) FROM walked),
+		(SELECT json_agg(x) FROM (` + raisingRefs + `) x),
+		(SELECT json_agg(x) FROM (` + raisingMembers + `) x),
+		(SELECT json_agg(x) FROM (` + citedRefs + `) x),
+		(SELECT json_agg(x) FROM (` + citedMembers + `) x)`
 
-// reach returns the files contained in id at any depth, walking contents one
-// level per statement: a recursive CTE is estimated at thousands of rows and
-// planned as hash joins over whole tables. Content addressing makes a cycle a
-// file that contains itself; the seen set ends it.
-func (st *Store) reach(ctx context.Context, id int64) (reach []int64, truncated bool, err error) {
-	seen := map[int64]bool{id: true}
-	frontier := []int64{id}
-	for depth := 0; ; depth++ {
-		var level []int64
-		if err := st.pool.QueryRow(ctx, `SELECT coalesce(array_agg(DISTINCT u ORDER BY u), '{}')
-			FROM contents c, unnest(c.child_ids) u WHERE c.parent_id = ANY ($1)`, frontier).Scan(&level); err != nil {
-			return nil, false, fmt.Errorf("store: raise %d: contents: %w", id, err)
-		}
-		level = slices.DeleteFunc(level, func(u int64) bool { return seen[u] })
-		switch {
-		case len(level) == 0:
-			return reach, false, nil
-		case depth == raiseDepth:
-			return reach, true, nil
-		case len(reach)+len(level) > raiseReach:
-			return append(reach, level[:raiseReach-len(reach)]...), true, nil
-		default:
-		}
-		for _, u := range level {
-			seen[u] = true
-		}
-		reach = append(reach, level...)
-		frontier = level
-	}
-}
+// raisingRefs are the references of the file that resolve to something
+// hostile. It is driven from the file's own references so the cost is one
+// probe per reference, whatever the size of the tables. As a plain join the
+// planner may scan every release instead.
+var raisingRefs = `SELECT hit.kind::text AS "Kind", n.name AS "Name", hit.version AS "Version",
+			encode(hit.sha256, 'hex') AS "Digest", hit.fires_at AS "FiresAt" FROM (
+		SELECT r.kind, r.name_id, r.version, h.sha256, h.fires_at
+		FROM (SELECT name_id, version, kind, fetched FROM refs WHERE sample_id = $1
+		      ORDER BY name_id, version, kind LIMIT $3) r
+		CROSS JOIN LATERAL (
+			SELECT x.sha256, x.fires_at FROM (
+				` + hostileTargets("$2") + `
+			) x WHERE x.id <> $1 LIMIT 1) h
+		ORDER BY r.name_id, r.version, r.kind
+		LIMIT $4) hit
+	JOIN names n ON n.id = hit.name_id
+	ORDER BY n.name, hit.version, hit.kind`
 
-// paths returns where each of members sits inside root, which holds them
-// somewhere in within: its path in each archive on the way down, joined by
-// "!!". It climbs from the members, so only the path arrays of the archives
-// holding them are read, never those of everything walked on the way down.
-// A member reached through several archives gets one of its paths.
-func (st *Store) paths(ctx context.Context, root int64, within, members []int64) (map[int64]string, error) {
-	out := make(map[int64]string, len(members))
-	scope := append(slices.Clone(within), root)
-	at := make(map[int64]int64, len(members)) // member -> the file its path has reached
-	for _, m := range members {
-		at[m] = m
-	}
-	below := map[int64]string{} // member -> its path beneath that file
-	for depth := 0; depth <= raiseDepth && len(at) > 0; depth++ {
-		var files []int64
-		for _, f := range at {
-			files = append(files, f)
-		}
-		slices.Sort(files)
-		files = slices.Compact(files)
-		rows, err := st.pool.Query(ctx, `SELECT DISTINCT ON (u.child) u.child, c.parent_id, u.path
-			FROM contents c, unnest(c.child_ids, c.paths) AS u (child, path)
-			WHERE c.child_ids && $1 AND c.parent_id = ANY ($2) AND u.child = ANY ($1)
-			ORDER BY u.child, c.parent_id`, files, scope)
-		if err != nil {
-			return nil, fmt.Errorf("store: raise %d: member paths: %w", root, err)
-		}
-		type step struct {
-			path   string
-			parent int64
-		}
-		up := map[int64]step{}
-		var child, parent int64
-		var path string
-		_, err = pgx.ForEachRow(rows, []any{&child, &parent, &path}, func() error {
-			up[child] = step{path: path, parent: parent}
-			return nil
-		})
-		if err != nil {
-			return nil, fmt.Errorf("store: raise %d: member paths: %w", root, err)
-		}
-		for m, f := range at {
-			s, ok := up[f]
-			if !ok {
-				delete(at, m) // not held by anything in reach: no path
-				continue
-			}
-			if below[m] == "" {
-				below[m] = s.path
-			} else {
-				below[m] = s.path + "!!" + below[m]
-			}
-			if s.parent == root {
-				out[m] = below[m]
-				delete(at, m)
-			} else {
-				at[m] = s.parent
-			}
-		}
-	}
-	return out, nil
-}
+// raisingMembers are the contained files atomscan holds hostile, each with
+// where it sits inside the root: its path in each archive on the way down,
+// joined by "!!". The path climbs from the member, so only the path arrays of
+// the archives holding it are read, never those of everything walked on the
+// way down. A member reached through several archives gets one of its paths.
+var raisingMembers = `SELECT 'member' AS "Kind", coalesce(n.name, '') AS "Name", h.version AS "Version",
+		encode(h.sha256, 'hex') AS "Digest", h.fires_at AS "FiresAt", coalesce((
+		WITH RECURSIVE up (file, path, depth) AS (
+			SELECT h.id, NULL::text, 0
+			UNION ALL
+			SELECT k.parent_id, k.path || coalesce('!!' || up.path, ''), up.depth + 1
+			FROM up CROSS JOIN LATERAL (
+				SELECT c.parent_id, u.path FROM contents c, unnest(c.child_ids, c.paths) AS u (child, path)
+				WHERE c.child_ids @> ARRAY[up.file] AND u.child = up.file
+					AND c.parent_id = ANY (ARRAY(SELECT id FROM reach UNION ALL SELECT $1::bigint))
+				ORDER BY c.parent_id LIMIT 1) k
+			WHERE up.file <> $1 AND up.depth <= $6)
+		SELECT path FROM up WHERE file = $1 LIMIT 1), '') AS "Path"
+	FROM (SELECT s.id, s.name_id, s.version, s.sha256, v.fires_at
+		FROM verdicts v JOIN samples s ON s.id = v.sample_id
+		WHERE v.scanner_id = $2 AND ` + raiseHostile + ` AND v.sample_id = ANY (ARRAY(SELECT id FROM reach)) AND ` + raiseLabel + `
+		ORDER BY s.sha256
+		LIMIT $4) h
+	LEFT JOIN names n ON n.id = h.name_id
+	ORDER BY h.sha256`
 
 // RaiseBy applies what Raise found to a record: anything hostile it points at
 // or contains makes it hostile, at the tightest level among its own and
@@ -313,107 +290,58 @@ func (r *Record) RaiseBy(raised *Raised) {
 	r.FiresAt = level
 }
 
-// cited returns the references of file id and the files in reach that the
-// ledger names, with their rows, leaving out what by already holds: a file
-// atomscan holds hostile raises as it is. A file labelled good is left out,
-// as it is from By, and so is a reference a review cleared. One labelled
-// dual-use is kept: the review weighed what the tool does, not a report
-// that it was compromised.
-func (st *Store) cited(ctx context.Context, id int64, reach []int64, by []Raiser) ([]Cited, error) {
-	raised := map[string]bool{}
-	for _, r := range by {
-		raised[citedKey(r)] = true
-	}
-	var out []Cited
-	index := map[string]int{}
-	add := func(r Raiser, g Sighting) {
-		k := citedKey(r)
-		if raised[k] {
-			return
-		}
-		i, ok := index[k]
-		if !ok {
-			i = len(out)
-			index[k] = i
-			out = append(out, Cited{Raiser: r})
-		}
-		out[i].Sightings = append(out[i].Sightings, g)
-	}
-	// A reference back to the file itself cannot raise it, so self-references
-	// are settled inside the LIMITed subquery, against the file's own row. The
-	// LIMIT keeps the planner from flattening it: with the subject joined at
-	// the outer level instead, the generic plan pgx's prepared statements
-	// settle on walked names_name_key end to end for the ORDER BY — 4.2M names,
-	// 7s a lookup against a 5s budget — and /v1/lookup failed 4–10% of the
-	// time from 2026-11-23.
-	//
-	// A reference a review cleared is left out too: a URL fetch when the bytes
-	// it served are labelled good by review (Reviewed), a release when every
-	// file of it held is — the ledger convicts a release, not a file, so one
-	// cleared wheel does not acquit the sdist beside it. That is one probe of
-	// samples per reference, so it is asked only of the few the ledger names:
-	// OFFSET 0 keeps the join from being flattened into the filter, which the
-	// planner otherwise pushes down onto every reference (14 ms against 21 ms
-	// for 2,979 references on 2026-11-30).
-	rows, err := st.pool.Query(ctx, sightingColumns+`, g.ref_kind::text, g.ref_name, g.ref_version, g.ref_fetched
-		FROM (SELECT g.first_seen, g.published_at, g.source, g.relayer, g.operator, g.subject, g.affected,
-		             g.url, g.note, g.filename, g.handle, g.claim, g.basis, r.kind AS ref_kind, r.name_id AS ref_name_id, n.name AS ref_name,
-		             r.version AS ref_version, r.fetched AS ref_fetched
-		      FROM (SELECT f.name_id, f.version, f.kind, f.fetched,
-		                   (f.name_id, f.version) IS NOT DISTINCT FROM (s.name_id, s.version) AS own
-		            FROM refs f JOIN samples s ON s.id = f.sample_id
-		            WHERE f.sample_id = $1 AND f.fetched IS DISTINCT FROM s.sha256
-		            ORDER BY f.name_id, f.version, f.kind LIMIT $2) r
-		      JOIN names n ON n.id = r.name_id
-		      JOIN sightings g ON (g.subject = n.name AND NOT r.own) OR g.subject = encode(r.fetched, 'hex')
-		      OFFSET 0) g
-		WHERE (CASE WHEN g.ref_kind = 'url_fetch'
-		            THEN (SELECT bool_and(`+reviewedGood+`) FROM samples c WHERE c.sha256 = g.ref_fetched)
-		            ELSE (SELECT bool_and(`+reviewedGood+`) FROM samples c
-		                  WHERE c.name_id = g.ref_name_id AND c.version = g.ref_version
-		                    AND c.file_type IS DISTINCT FROM 'registry')
-		       END) IS NOT TRUE
-		ORDER BY g.ref_name, g.ref_version, g.ref_kind
-		LIMIT $3`, id, raiseRefs, ledgerRows)
-	if err != nil {
-		return nil, fmt.Errorf("store: raise %d: cited refs: %w", id, err)
-	}
-	if err := citedRows(rows, add); err != nil {
-		return nil, fmt.Errorf("store: raise %d: cited refs: %w", id, err)
-	}
-	if len(reach) == 0 {
-		return out, nil
-	}
-	rows, err = st.pool.Query(ctx, sightingColumns+`, 'member'::text, coalesce(n.name, ''), s.version, s.sha256
-		FROM samples s
-		LEFT JOIN names n ON n.id = s.name_id
-		JOIN sightings g ON g.subject = encode(s.sha256, 'hex') OR g.subject = n.name
-		WHERE s.id = ANY ($1) AND s.label <> 'good'
-		ORDER BY s.sha256
-		LIMIT $2`, reach, ledgerRows)
-	if err != nil {
-		return nil, fmt.Errorf("store: raise %d: cited members: %w", id, err)
-	}
-	if err := citedRows(rows, add); err != nil {
-		return nil, fmt.Errorf("store: raise %d: cited members: %w", id, err)
-	}
-	return out, nil
-}
+// citedRefs are the references of the file the ledger names, a row a
+// sighting. One a review cleared is left out, as a file labelled good is. One
+// labelled dual-use is kept: the review weighed what the tool does, not a
+// report that it was compromised.
+//
+// A reference back to the file itself cannot raise it, so self-references
+// are settled inside the LIMITed subquery, against the file's own row. The
+// LIMIT keeps the planner from flattening it: with the subject joined at the
+// outer level instead, the generic plan pgx's prepared statements settle on
+// walked names_name_key end to end for the ORDER BY — 4.2M names, 7s a lookup
+// against a 5s budget — and /v1/lookup failed 4–10% of the time from
+// 2026-11-23.
+//
+// A URL fetch is cleared when the bytes it served are labelled good by review
+// (Reviewed), a release when every file of it held is — the ledger convicts a
+// release, not a file, so one cleared wheel does not acquit the sdist beside
+// it. That is one probe of samples per reference, so it is asked only of the
+// few the ledger names: OFFSET 0 keeps the join from being flattened into the
+// filter, which the planner otherwise pushes down onto every reference (14 ms
+// against 21 ms for 2,979 references on 2026-11-30).
+var citedRefs = sightingColumns + `, g.ref_kind::text AS "Kind", g.ref_name AS "Name", g.ref_version AS "Version",
+		encode(g.ref_fetched, 'hex') AS "Digest"
+	FROM (SELECT g.first_seen, g.published_at, g.source, g.relayer, g.operator, g.subject, g.affected,
+	             g.url, g.note, g.filename, g.handle, g.claim, g.basis, r.kind AS ref_kind, r.name_id AS ref_name_id, n.name AS ref_name,
+	             r.version AS ref_version, r.fetched AS ref_fetched
+	      FROM (SELECT f.name_id, f.version, f.kind, f.fetched,
+	                   (f.name_id, f.version) IS NOT DISTINCT FROM (s.name_id, s.version) AS own
+	            FROM refs f JOIN samples s ON s.id = f.sample_id
+	            WHERE f.sample_id = $1 AND f.fetched IS DISTINCT FROM s.sha256
+	            ORDER BY f.name_id, f.version, f.kind LIMIT $3) r
+	      JOIN names n ON n.id = r.name_id
+	      JOIN sightings g ON (g.subject = n.name AND NOT r.own) OR g.subject = encode(r.fetched, 'hex')
+	      OFFSET 0) g
+	WHERE (CASE WHEN g.ref_kind = 'url_fetch'
+	            THEN (SELECT bool_and(` + reviewedGood + `) FROM samples c WHERE c.sha256 = g.ref_fetched)
+	            ELSE (SELECT bool_and(` + reviewedGood + `) FROM samples c
+	                  WHERE c.name_id = g.ref_name_id AND c.version = g.ref_version
+	                    AND c.file_type IS DISTINCT FROM 'registry')
+	       END) IS NOT TRUE
+	ORDER BY g.ref_name, g.ref_version, g.ref_kind
+	LIMIT $7`
 
-// citedRows reads rows of a sighting followed by the raiser it names.
-func citedRows(rows pgx.Rows, add func(Raiser, Sighting)) error {
-	defer rows.Close()
-	for rows.Next() {
-		var g Sighting
-		var r Raiser
-		if err := rows.Scan(append(g.fields(), &r.Kind, &r.Name, &r.Version, &r.SHA256)...); err != nil {
-			return err
-		}
-		g.clean()
-		add(r, g)
-	}
-	return rows.Err()
-}
+// citedMembers are the contained files the ledger names, but for those
+// labelled good, a row a sighting.
+const citedMembers = sightingColumns + `, 'member' AS "Kind", coalesce(n.name, '') AS "Name", s.version AS "Version",
+		encode(s.sha256, 'hex') AS "Digest"
+	FROM samples s
+	LEFT JOIN names n ON n.id = s.name_id
+	JOIN sightings g ON g.subject = encode(s.sha256, 'hex') OR g.subject = n.name
+	WHERE s.id = ANY (ARRAY(SELECT id FROM reach)) AND s.label <> 'good'
+	ORDER BY s.sha256
+	LIMIT $7`
 
 // citedKey names a raiser: a file by its digest, a reference by what it
 // declares.

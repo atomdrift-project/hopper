@@ -185,6 +185,8 @@ func v1Error(w http.ResponseWriter, status int, code, message string, details ..
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	// A handler that fails after announcing its content leaves that length set.
+	w.Header().Del("Content-Length")
 	v1WriteJSON(w, status, map[string]any{"error": body})
 }
 

@@ -136,6 +136,12 @@ const newestLocation = `LEFT JOIN LATERAL (SELECT x.path, coalesce(x.source, '')
 
 // Sample returns what the store holds about exact bytes.
 func (st *Store) Sample(ctx context.Context, sha256 []byte) (*Sample, error) {
+	return st.sample(ctx, "", "", []any{sha256})
+}
+
+// sample reads the sample with the digest that is args' first, and the
+// columns more names into dest; join is what they are read from.
+func (st *Store) sample(ctx context.Context, more, join string, args []any, dest ...any) (*Sample, error) {
 	var (
 		s                       Sample
 		scanned                 *time.Time
@@ -144,6 +150,7 @@ func (st *Store) Sample(ctx context.Context, sha256 []byte) (*Sample, error) {
 		path, source, feed      *string
 		mtime, seen             *time.Time
 		ident, provenance       []byte
+		opinions                []byte
 		published, fetched      *time.Time
 		name, fileType, labelBy *string
 		ruling                  string
@@ -151,17 +158,21 @@ func (st *Store) Sample(ctx context.Context, sha256 []byte) (*Sample, error) {
 	err := st.pool.QueryRow(ctx, `SELECT s.id, s.sha256, coalesce(s.size_bytes, 0), s.file_type, s.label::text,
 			s.label_source, s.created_at, n.name, s.version, s.published_at, coalesce(s.url, ''), s.fetched_at,
 			s.provenance, s.cited, c.ident, sc.scanned_at, sc.ruleset, sc.engine, sc.flagged,
-			l.path, l.source, l.feed, l.mtime, l.seen_at, coalesce(d.description, ''), coalesce(d.identity, '')
+			l.path, l.source, l.feed, l.mtime, l.seen_at, coalesce(d.description, ''), coalesce(d.identity, ''),
+			(SELECT json_agg(json_build_object(`+opinionFields("o")+`)) FROM verdicts o WHERE o.sample_id = s.id)`+more+`
 		FROM samples s
 		LEFT JOIN names n ON n.id = s.name_id
 		LEFT JOIN claims c ON c.sample_id = s.id
 		LEFT JOIN scans sc ON sc.sample_id = s.id
 		`+descriptionJoin+`
 		`+newestLocation+`
-		WHERE s.sha256 = $1`, sha256).Scan(&s.ID, &s.SHA256, &s.Size, &fileType, &s.Label,
+		`+join+`
+		WHERE s.sha256 = $1`, args...).Scan(append([]any{
+		&s.ID, &s.SHA256, &s.Size, &fileType, &s.Label,
 		&labelBy, &s.CreatedAt, &name, &s.Version, &published, &s.URL, &fetched,
 		&provenance, &s.Cited, &ident, &scanned, &ruleset, &engine, &flagged,
-		&path, &source, &feed, &mtime, &seen, &ruling, &s.Identity)
+		&path, &source, &feed, &mtime, &seen, &ruling, &s.Identity, &opinions,
+	}, dest...)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -177,13 +188,41 @@ func (st *Store) Sample(ctx context.Context, sha256 []byte) (*Sample, error) {
 	if path != nil {
 		s.Location = &Location{Path: *path, Source: deref(source), Feed: deref(feed), Mtime: utc(mtime), SeenAt: seen.UTC()}
 	}
-	opinions, err := st.Opinions(ctx, []int64{s.ID})
-	if err != nil {
-		return nil, err
+	if s.Opinions, err = opinionsOf(opinions); err != nil {
+		return nil, fmt.Errorf("store: opinions of sample %d: %w", s.ID, err)
 	}
-	s.Opinions = opinions[s.ID]
 	s.Description, s.DescribedBy = described(ruling, s.Opinions["llm"].Summary)
 	return &s, nil
+}
+
+// opinionFields are the json_build_object arguments for the verdict row alias
+// as opinionsOf reads it.
+func opinionFields(alias string) string {
+	return strings.ReplaceAll(`'Scanner', v.scanner_id, 'FormedAt', v.formed_at, 'Outcome', v.outcome,
+		'Class', coalesce(v.class::text, ''), 'FiresAt', v.fires_at, 'Ruleset', v.ruleset, 'Summary', v.summary`, "v.", alias+".")
+}
+
+// opinionsOf reads a json_agg of opinionFields, by scanner name; nil when no
+// scanner has judged the file.
+func opinionsOf(raw []byte) (map[string]Opinion, error) {
+	rows, err := jsonRows[struct {
+		Opinion
+
+		Scanner int16
+	}](raw)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	out := make(map[string]Opinion, len(rows))
+	for i := range rows {
+		o := rows[i].Opinion
+		o.FormedAt = o.FormedAt.UTC()
+		if string(o.Summary) == "null" {
+			o.Summary = nil
+		}
+		out[scannerNames[rows[i].Scanner]] = o
+	}
+	return out, nil
 }
 
 // Opinions returns every scanner's opinion of each sample, by sample id and
@@ -225,13 +264,15 @@ func (st *Store) Opinions(ctx context.Context, ids []int64) (map[int64]map[strin
 
 // Member is a file an archive holds, directly or inside one of its members.
 type Member struct {
-	Path   string // where it sits in Parent
-	Type   string
-	SHA256 []byte
-	ID     int64
-	Parent int64 // the sample id of the archive that lists it
-	Size   int64 // 0 when unknown
-	Depth  int   // 1 for the archive's own members
+	// Opinions holds each scanner's row by scanner name, as Sample's does.
+	Opinions map[string]Opinion
+	Path     string // where it sits in Parent
+	Type     string
+	SHA256   []byte
+	ID       int64
+	Parent   int64 // the sample id of the archive that lists it
+	Size     int64 // 0 when unknown
+	Depth    int   // 1 for the archive's own members
 }
 
 // maxMemberDepth bounds how far Members walks down: nesting deeper than this
@@ -252,7 +293,8 @@ func (st *Store) Members(ctx context.Context, id int64, limit int) (members []Me
 			FROM t JOIN contents k ON k.parent_id = t.id,
 				unnest(k.child_ids, k.paths) WITH ORDINALITY AS m (id, path, ord)
 			WHERE t.depth < $3)
-		SELECT t.parent_id, t.id, t.path, t.depth, s.sha256, coalesce(s.size_bytes, 0), coalesce(s.file_type, '')
+		SELECT t.parent_id, t.id, t.path, t.depth, s.sha256, coalesce(s.size_bytes, 0), coalesce(s.file_type, ''),
+			(SELECT json_agg(json_build_object(`+opinionFields("o")+`)) FROM verdicts o WHERE o.sample_id = t.id)
 		FROM (SELECT parent_id, id, path, depth, ord FROM t LIMIT $2) t JOIN samples s ON s.id = t.id
 		ORDER BY t.depth, t.parent_id, t.ord`, id, limit+1, maxMemberDepth)
 	if err != nil {
@@ -260,7 +302,11 @@ func (st *Store) Members(ctx context.Context, id int64, limit int) (members []Me
 	}
 	members, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (Member, error) {
 		var m Member
-		err := row.Scan(&m.Parent, &m.ID, &m.Path, &m.Depth, &m.SHA256, &m.Size, &m.Type)
+		var opinions []byte
+		err := row.Scan(&m.Parent, &m.ID, &m.Path, &m.Depth, &m.SHA256, &m.Size, &m.Type, &opinions)
+		if err == nil {
+			m.Opinions, err = opinionsOf(opinions)
+		}
 		return m, err
 	})
 	if err != nil {
@@ -426,6 +472,11 @@ func (st *Store) Named(ctx context.Context, names []string) ([]string, error) {
 	return out, nil
 }
 
+// MaxFeedLimit is the most rows one Feed page reads. A caller showing a whole
+// period asks for it in one statement: a week of hostile files is some 6,000
+// (2026-12), so this leaves room for a doubling.
+const MaxFeedLimit = 16000
+
 // FeedQuery selects scanned files for a feed, newest first. Zero fields
 // match everything.
 type FeedQuery struct {
@@ -454,6 +505,10 @@ type FeedQuery struct {
 	Shape string
 	Label string
 	Names []string
+	// Also, when set, widens the feed by a second page of up to Limit files,
+	// read in the same statement: the query again, with Also's filters in
+	// place of its own. A file on both is returned once.
+	Also *FeedAlso
 	// FPR is an exact caller override. Nil uses each verdict's recorded default.
 	FPR *uint16
 	// Classes are the classes to keep: atomscan's at that budget, or one a review
@@ -465,7 +520,7 @@ type FeedQuery struct {
 	// from by hash. Lowercase.
 	UntracedHosts []string
 	Offset        int
-	Limit         int // clamped to 1–1000
+	Limit         int // clamped to 1–MaxFeedLimit
 	// Cited keeps files some sighting names.
 	Cited bool
 	// TopLevel keeps files no archive lists among its members.
@@ -480,6 +535,14 @@ type FeedQuery struct {
 	// cache does not hold (galadriel, 2026-12-10), so only a caller that
 	// shows them asks.
 	Identity bool
+}
+
+// FeedAlso are the filters of a feed's second page (FeedQuery.Also), each read
+// as FeedQuery's of the same name.
+type FeedAlso struct {
+	Label   string
+	Classes []string
+	Cited   bool
 }
 
 // FeedRow is one file of a feed.
@@ -548,30 +611,18 @@ type FeedRow struct {
 // claiming it, members included.
 func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 	var ids idRange
-	var err error
-	if !q.Since.IsZero() {
-		if ids.lo, err = st.idAt(ctx, q.Since); err != nil {
+	if !q.Since.IsZero() || !q.Until.IsZero() {
+		var err error
+		if ids, err = st.idsBetween(ctx, q.Since, q.Until); err != nil {
 			return nil, err
 		}
 	}
-	if !q.Until.IsZero() {
-		if ids.hi, err = st.idAt(ctx, q.Until); err != nil {
-			return nil, err
-		}
+	facets, err := st.facetsNamed(ctx, q.Facets)
+	if err != nil {
+		return nil, err
 	}
-	var facets []int16
-	if len(q.Facets) > 0 {
-		known, err := facetIDs(ctx, st.pool, q.Facets)
-		if err != nil {
-			return nil, err
-		}
-		for _, name := range q.Facets {
-			id, ok := known[name]
-			if !ok {
-				return nil, nil // no file is filed under a facet nothing has
-			}
-			facets = append(facets, id)
-		}
+	if len(facets) < len(q.Facets) {
+		return nil, nil // no file is filed under a facet nothing has
 	}
 	query, args := feedSQL(q, ids, facets)
 	rows, err := st.pool.Query(ctx, query, args...)
@@ -643,41 +694,52 @@ const windowSlack = 10000
 // idRange bounds sample ids, [lo, hi); zero leaves an end open.
 type idRange struct{ lo, hi int64 }
 
-// idAt returns the lowest sample id created at or after t, by bisecting the
-// key. Ids are handed out as files arrive, so created_at rises with them, and
-// a window on one is a range of the other: a feed window then reads only its
-// own rows, where an index on created_at would cost every insert to save it.
-// The window's own predicate still decides each row.
-func (st *Store) idAt(ctx context.Context, t time.Time) (int64, error) {
-	var lo, hi int64
-	if err := st.pool.QueryRow(ctx, `SELECT coalesce(min(id), 0), coalesce(max(id), 0) + 1 FROM samples`).Scan(&lo, &hi); err != nil {
-		return 0, fmt.Errorf("store: feed window: %w", err)
-	}
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		var (
-			id int64
-			at time.Time
-		)
-		err := st.pool.QueryRow(ctx, `SELECT id, created_at FROM samples WHERE id >= $1 ORDER BY id LIMIT 1`, mid).Scan(&id, &at)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			hi = mid
-		case err != nil:
-			return 0, fmt.Errorf("store: feed window: %w", err)
-		case at.Before(t):
-			lo = id + 1
-		default:
-			hi = mid
+// idsBetween returns the range of sample ids created in [since, until): each
+// end is the lowest id created at or after it, and a zero time leaves its end
+// open. It bisects the key. Ids are handed out as files arrive, so created_at
+// rises with them, and a window on one is a range of the other: a feed window
+// then reads only its own rows, where an index on created_at would cost every
+// insert to save it. The window's own predicate still decides each row.
+//
+// Both ends are found in one statement, each step of which probes the key
+// once: some 35 probes an end, 1 ms, where a statement a probe cost a feed 70
+// round trips (2026-12-19).
+func (st *Store) idsBetween(ctx context.Context, since, until time.Time) (idRange, error) {
+	var ids idRange
+	ends := []*time.Time{&since, &until}
+	for i, t := range ends {
+		if t.IsZero() {
+			ends[i] = nil
 		}
 	}
-	return lo, nil
+	var lo, hi *int64
+	err := st.pool.QueryRow(ctx, `WITH RECURSIVE b (at, lo, hi) AS (
+			SELECT t.at, (SELECT coalesce(min(id), 0) FROM samples), (SELECT coalesce(max(id), 0) + 1 FROM samples)
+			FROM (VALUES ($1::timestamptz), ($2::timestamptz)) t (at) WHERE t.at IS NOT NULL
+			UNION ALL
+			SELECT b.at, CASE WHEN m.created_at < b.at THEN m.id + 1 ELSE b.lo END,
+				CASE WHEN m.created_at < b.at THEN b.hi ELSE b.lo + (b.hi - b.lo) / 2 END
+			FROM b LEFT JOIN LATERAL (SELECT s.id, s.created_at FROM samples s
+				WHERE s.id >= b.lo + (b.hi - b.lo) / 2 ORDER BY s.id LIMIT 1) m ON true
+			WHERE b.lo < b.hi)
+		SELECT min(lo) FILTER (WHERE at = $1), min(lo) FILTER (WHERE at = $2) FROM b WHERE lo >= hi`,
+		ends[0], ends[1]).Scan(&lo, &hi)
+	if err != nil {
+		return ids, fmt.Errorf("store: feed window: %w", err)
+	}
+	if lo != nil {
+		ids.lo = *lo
+	}
+	if hi != nil {
+		ids.hi = *hi
+	}
+	return ids, nil
 }
 
 // feedSQL builds Feed's statement. Each filter is a literal predicate with its
 // value bound, so a generic plan still sees which ones apply; the label alone
 // is spelled out, for its selectivity (see there). ids is the window's id
-// range (idAt); facets are the ids of filter.Facets.
+// range (idsBetween); facets are the ids of filter.Facets.
 //
 // It runs in two steps. The page CTE picks the page's sample ids, joining only
 // what the filters read; the outer query then fetches the columns shown for
@@ -690,16 +752,77 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
 	}
+	var budget string
+	if filter.FPR != nil {
+		budget = bind(int(*filter.FPR))
+	}
+	effective := defaultClassSQL("v", budget)
+	var pages string
+	if filter.Also == nil {
+		pages = pageSQL("page", filter, ids, facets, effective, bind)
+	} else {
+		also := *filter
+		also.Label, also.Classes, also.Cited = filter.Also.Label, filter.Also.Classes, filter.Also.Cited
+		pages = pageSQL("page1", filter, ids, facets, effective, bind) + `,
+			` + pageSQL("page2", &also, ids, facets, effective, bind) + `,
+			page AS MATERIALIZED (SELECT id FROM page1 UNION SELECT id FROM page2)`
+	}
+	ident, claims := `'', ''`, ""
+	if filter.Identity {
+		ident = `coalesce(c.ident->'organization'->>'value', ''), coalesce(c.ident->'project'->>'value', '')`
+		claims = `LEFT JOIN claims c ON c.sample_id = s.id`
+	}
+	query = `WITH ` + pages + `
+		SELECT s.id, s.sha256, n.name, s.version, s.file_type, s.label::text, s.label_source, s.created_at, coalesce(s.url, ''), s.cited,
+			coalesce(s.provenance->'artifact'->>'filename', ''), l.path, l.source, l.feed,
+			coalesce(` + effective + `::text, ''), v.fires_at, v.summary,
+			CASE WHEN jsonb_typeof(ml.summary->'prob') = 'number' THEN (ml.summary->>'prob')::float8 END,
+			llm.class::text, llm.summary, coalesce(d.description, ''), coalesce(d.identity, ''), sc.scanned_at,
+			coalesce(s.provenance->'registry'->'record'->>'title', ''),
+			coalesce(left(s.provenance->'registry'->'record'->>'description', 300), ''),
+			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'downloads_total') = 'number'
+				THEN (s.provenance->'registry'->'record'->>'downloads_total')::float8 END,
+			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'published_at') = 'number'
+				AND (s.provenance->'registry'->'record'->>'published_at')::float8 > 0
+				THEN to_timestamp((s.provenance->'registry'->'record'->>'published_at')::float8) END,
+			` + ident + `,
+			` + facetInputs + `
+		FROM page p
+		JOIN samples s ON s.id = p.id
+		JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = ` + atomscanLiteral + `
+		LEFT JOIN scans sc ON sc.sample_id = s.id
+		LEFT JOIN names n ON n.id = s.name_id
+		LEFT JOIN verdicts ml ON ml.sample_id = s.id AND ml.scanner_id = 3
+		LEFT JOIN verdicts llm ON llm.sample_id = s.id AND llm.scanner_id = 4
+		` + descriptionJoin + `
+		` + claims + `
+		` + newestLocation + `
+		ORDER BY p.id DESC`
+	return query, args
+}
+
+// atomscanLiteral is atomscan's scanner id spelled out: a literal lets a
+// generic plan use the partial default-class index.
+const atomscanLiteral = "1"
+
+// pageSQL returns the CTE named name, after any it reads, holding the sample
+// ids of filter's page. effective is the SQL for a file's class at the
+// query's budget, and bind adds an argument to the statement.
+func pageSQL(name string, filter *FeedQuery, ids idRange, facets []int16, effective string, bind func(any) string) string {
 	// The verdict drives the walk, not the scan: verdicts_default_flagged holds each
 	// class's ids in order, so a class filter reads only its own rows, where
 	// walking scans probed every file in the window to find them. The joins
 	// are inner, so the order is the same.
 	from := `verdicts v JOIN scans sc ON sc.sample_id = v.sample_id JOIN samples s ON s.id = v.sample_id`
 	key := `v.sample_id` // the driving table's, so its key serves the order and the window
+	// What a review moved here is driven from its label instead, which
+	// samples_label holds in id order.
+	ruledKey := `s.id`
 	var where []string
 	if filter.ClaimName != "" || filter.ClaimSigner != "" {
 		from = `claims c JOIN samples s ON s.id = c.sample_id JOIN verdicts v ON v.sample_id = s.id`
 		key = `c.sample_id`
+		ruledKey = key
 		if filter.ClaimName != "" {
 			where = append(where, "c.name = "+bind(filter.ClaimName))
 		}
@@ -707,14 +830,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 			where = append(where, "c.signer = "+bind(filter.ClaimSigner))
 		}
 	}
-	// A literal lets a generic plan use the partial default-class index.
-	const atom = "1"
-	where = append(where, "v.scanner_id = "+atom)
-	var budget string
-	if filter.FPR != nil {
-		budget = bind(int(*filter.FPR))
-	}
-	effective := defaultClassSQL("v", budget)
+	where = append(where, "v.scanner_id = "+atomscanLiteral)
 	class, ruledIn := classSQL(filter, bind, effective)
 	where = append(where, "s.file_type IS DISTINCT FROM 'registry'")
 	// Each facet joins its own range of sample_facets' key. The id is spelled
@@ -784,62 +900,55 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 				lower(substring(s.url FROM '^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@]*@)?([^/?#:]+)')) AS u(host)
 			WHERE u.host = h.site OR u.host LIKE '%.' || h.site)))`)
 	}
+	var lo, hi string
 	if !filter.Since.IsZero() {
-		where = append(where, key+" >= "+bind(ids.lo-windowSlack), "s.created_at >= "+bind(filter.Since))
+		lo = bind(ids.lo - windowSlack)
+		where = append(where, "s.created_at >= "+bind(filter.Since))
 	}
 	if !filter.Until.IsZero() {
-		where = append(where, key+" < "+bind(ids.hi+windowSlack), "s.created_at < "+bind(filter.Until))
+		hi = bind(ids.hi + windowSlack)
+		where = append(where, "s.created_at < "+bind(filter.Until))
 	}
-	match := func(class string) string {
+	// The window is spelled on the key a half is driven by: the planner
+	// carries an equality across a join, but not a range. With the window on
+	// the verdict's id alone, finding the 54 files a review had moved into a
+	// fallout week walked 590k verdicts, 28 s, where their label's own range
+	// is 4,710 rows and 6 ms (2026-12-19).
+	match := func(key, class string) string {
+		in := class
+		if lo != "" {
+			in += " AND " + key + " >= " + lo
+		}
+		if hi != "" {
+			in += " AND " + key + " < " + hi
+		}
 		return `SELECT ` + key + ` AS id FROM ` + from + `
 			LEFT JOIN names n ON n.id = s.name_id
-			WHERE ` + strings.Join(where, " AND ") + ` AND ` + class + `
+			WHERE ` + strings.Join(where, " AND ") + ` AND ` + in + `
 			ORDER BY ` + key + ` DESC`
 	}
-	limit, offset := max(1, min(filter.Limit, 1000)), max(filter.Offset, 0)
-	var page string
+	limit, offset := max(1, min(filter.Limit, MaxFeedLimit)), max(filter.Offset, 0)
 	if ruledIn == "" {
-		page = match(class) + ` LIMIT ` + bind(limit) + ` OFFSET ` + bind(offset)
-	} else {
-		// Each half walks its own index in order, so each is cut at the
-		// page's far edge before the two are merged.
-		edge := bind(limit + offset)
-		page = `SELECT id FROM ((` + match(class) + ` LIMIT ` + edge + `)
-			UNION ALL (` + match(ruledIn) + ` LIMIT ` + edge + `)) u
-			ORDER BY id DESC LIMIT ` + bind(limit) + ` OFFSET ` + bind(offset)
+		return name + ` AS MATERIALIZED (` + match(key, class) + ` LIMIT ` + bind(limit) + ` OFFSET ` + bind(offset) + `)`
 	}
-	ident, claims := `'', ''`, ""
-	if filter.Identity {
-		ident = `coalesce(c.ident->'organization'->>'value', ''), coalesce(c.ident->'project'->>'value', '')`
-		claims = `LEFT JOIN claims c ON c.sample_id = s.id`
+	// Each half walks its own index in order, so each is cut at the page's
+	// far edge before the two are merged. Reviews move few files, so the
+	// second half would rarely fill: it would walk to the first file ever
+	// held for a page's worth. Once the first half is full, only files above
+	// its last can make the page, and the walk stops there, whichever of its
+	// keys drives it (2026-12-19: a page of hostile Go files 4.7 s to 0.2 s).
+	edge, floor := bind(limit+offset), `(SELECT id FROM `+name+`_floor)`
+	above := []string{ruledIn, ruledKey + " > " + floor}
+	for i := range facets {
+		above = append(above, fmt.Sprintf("f%d.sample_id > %s", i, floor))
 	}
-	query = `WITH page AS MATERIALIZED (` + page + `)
-		SELECT s.id, s.sha256, n.name, s.version, s.file_type, s.label::text, s.label_source, s.created_at, coalesce(s.url, ''), s.cited,
-			coalesce(s.provenance->'artifact'->>'filename', ''), l.path, l.source, l.feed,
-			coalesce(` + effective + `::text, ''), v.fires_at, v.summary,
-			CASE WHEN jsonb_typeof(ml.summary->'prob') = 'number' THEN (ml.summary->>'prob')::float8 END,
-			llm.class::text, llm.summary, coalesce(d.description, ''), coalesce(d.identity, ''), sc.scanned_at,
-			coalesce(s.provenance->'registry'->'record'->>'title', ''),
-			coalesce(left(s.provenance->'registry'->'record'->>'description', 300), ''),
-			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'downloads_total') = 'number'
-				THEN (s.provenance->'registry'->'record'->>'downloads_total')::float8 END,
-			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'published_at') = 'number'
-				AND (s.provenance->'registry'->'record'->>'published_at')::float8 > 0
-				THEN to_timestamp((s.provenance->'registry'->'record'->>'published_at')::float8) END,
-			` + ident + `,
-			` + facetInputs + `
-		FROM page p
-		JOIN samples s ON s.id = p.id
-		JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = ` + atom + `
-		LEFT JOIN scans sc ON sc.sample_id = s.id
-		LEFT JOIN names n ON n.id = s.name_id
-		LEFT JOIN verdicts ml ON ml.sample_id = s.id AND ml.scanner_id = 3
-		LEFT JOIN verdicts llm ON llm.sample_id = s.id AND llm.scanner_id = 4
-		` + descriptionJoin + `
-		` + claims + `
-		` + newestLocation + `
-		ORDER BY p.id DESC`
-	return query, args
+	ruledIn = strings.Join(above, " AND ")
+	return name + `_judged AS MATERIALIZED (` + match(key, class) + ` LIMIT ` + edge + `),
+		` + name + `_floor AS MATERIALIZED (SELECT CASE WHEN count(*) < ` + edge + ` THEN 0 ELSE min(id) END AS id
+			FROM ` + name + `_judged),
+		` + name + ` AS MATERIALIZED (SELECT id FROM (SELECT id FROM ` + name + `_judged
+			UNION ALL (` + match(ruledKey, ruledIn) + ` LIMIT ` + edge + `)) u
+			ORDER BY id DESC LIMIT ` + bind(limit) + ` OFFSET ` + bind(offset) + `)`
 }
 
 // reviewClass is the class a review settles a file at (Served): good is

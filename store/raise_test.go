@@ -316,6 +316,22 @@ func TestRaiseBounds(t *testing.T) {
 		}
 	})
 
+	t.Run("past the bound, the shallowest and oldest files are examined", func(t *testing.T) {
+		judge(ctx, t, st, "crowded", "benign", -1, nil, nil)
+		if _, err := st.pool.Exec(ctx, `WITH m AS (
+				INSERT INTO samples (sha256, size_bytes) SELECT sha256(('crowd ' || g)::bytea), 100
+				FROM generate_series(1, $2) g RETURNING id),
+			held AS (SELECT id FROM m UNION ALL SELECT id FROM samples WHERE sha256 = $3)
+			INSERT INTO contents (parent_id, listed_at, child_ids, paths)
+			SELECT s.id, now(), array_agg(held.id ORDER BY held.id), array_agg('f' || held.id ORDER BY held.id)
+			FROM samples s, held WHERE s.sha256 = $1 GROUP BY s.id`, digestOf("crowded"), 2*raiseReach, digestOf("bad")); err != nil {
+			t.Fatal(err)
+		}
+		if _, raised := raise(ctx, t, st, "crowded"); !raised.Truncated || !slices.Equal(what(raised), []string{"member:" + hexOf(digestOf("bad"))[:6]}) {
+			t.Errorf("raised by %v (truncated %v), want the oldest file it holds", what(raised), raised.Truncated)
+		}
+	})
+
 	t.Run("a file inside itself ends the walk", func(t *testing.T) {
 		judge(ctx, t, st, "quine", "benign", -1, nil, nil)
 		if _, err := st.pool.Exec(ctx, `INSERT INTO contents (parent_id, listed_at, child_ids, paths)

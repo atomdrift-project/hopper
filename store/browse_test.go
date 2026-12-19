@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -64,6 +65,9 @@ func TestBrowse(t *testing.T) {
 		members[0].Depth != 1 || members[0].Parent != s.ID || members[0].Type != "javascript" {
 		t.Fatalf("members %+v truncated %v", members, truncated)
 	}
+	if held, err := st.Sample(ctx, script); err != nil || len(held.Opinions) == 0 || !reflect.DeepEqual(members[0].Opinions, held.Opinions) {
+		t.Errorf("member opinions %+v, want its own file's %+v (%v)", members[0].Opinions, held.Opinions, err)
+	}
 	reports, err := st.Reports(ctx, []int64{s.ID, members[0].ID})
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +112,91 @@ func TestBrowse(t *testing.T) {
 	}
 	if _, err := st.LatestReport(ctx, pkg, "llm"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("no report of that type: %v, want ErrNotFound", err)
+	}
+}
+
+// TestFile reads whole files in one statement, and wants of each what the
+// reads it stands for say.
+func TestFile(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	pkg, script, waiting, ruled := digestOf("package bytes"), digestOf("script bytes"), digestOf("waiting"), digestOf("ruled")
+	ingest(ctx, t, st, QueueNew,
+		Arrival{SHA256: pkg, Size: 4000, Path: "good/npm/evil-1.0.0.tgz", Source: "walk", Name: "pkg:npm/evil", Version: "1.0.0"},
+		Arrival{SHA256: waiting, Size: 10, Path: "incoming/waiting.bin"})
+	archive().write(ctx, t, st)
+	judge(ctx, t, st, "ruled", "hostile", 3, nil, nil)
+	if _, err := st.pool.Exec(ctx, `UPDATE samples SET label = 'good', label_source = 'triage' WHERE sha256 = $1`, ruled); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Describe(ctx, ruled, "a tool", "does no harm"); err != nil {
+		t.Fatal(err)
+	}
+	for _, content := range []string{"first", "second"} {
+		if err := st.FileReport(ctx, TriageReport{Type: "re", Provider: "test", Content: content, SHA256: pkg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO sightings (source, subject, operator, affected, claim, basis, published_at) VALUES
+		('b', 'pkg:npm/evil', 'op', '1.0.0', 'malicious', 'hosted', '2026-12-01 10:00:00+00'),
+		('a', 'pkg:npm/evil', 'op', '*', 'suspicious', 'hosted', NULL),
+		('z', $1, 'op', '', 'malicious', 'hosted', NULL),
+		('a', 'pkg:npm/other', 'op', '*', 'malicious', 'hosted', NULL)`, hexOf(pkg)); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, sha := range [][]byte{pkg, script, waiting, ruled} {
+		f, err := st.File(ctx, sha, "re")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := st.Sample(ctx, sha)
+		if err != nil || !reflect.DeepEqual(f.Sample, s) {
+			t.Errorf("sample %+v, want %+v (%v)", f.Sample, s, err)
+		}
+		opinions, err := st.Opinions(ctx, []int64{s.ID})
+		if err != nil || !reflect.DeepEqual(f.Opinions, opinions[s.ID]) {
+			t.Errorf("%s: opinions %+v, want %+v (%v)", f.Name, f.Opinions, opinions[s.ID], err)
+		}
+		rec, err := st.BySHA256(ctx, sha)
+		if err != nil || !reflect.DeepEqual(f.Record, rec) {
+			t.Errorf("record %+v, want %+v (%v)", f.Record, rec, err)
+		}
+		report, err := st.Report(ctx, sha)
+		if err != nil && !errors.Is(err, ErrNotFound) || !bytes.Equal(f.Report, report) {
+			t.Errorf("report %q, want %q (%v)", f.Report, report, err)
+		}
+		filed, err := st.LatestReport(ctx, sha, "re")
+		if err != nil && !errors.Is(err, ErrNotFound) || !reflect.DeepEqual(f.Filed, filed) {
+			t.Errorf("filed report %+v, want %+v (%v)", f.Filed, filed, err)
+		}
+		ledger, err := st.Sightings(ctx, []string{hexOf(sha), s.Name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := slices.Concat(ledger[hexOf(sha)], ledger[s.Name])
+		if !slices.EqualFunc(f.Sightings, want, func(a, b Sighting) bool {
+			same := a.FirstSeen.Equal(b.FirstSeen) && a.PublishedAt.Equal(b.PublishedAt)
+			a.FirstSeen, a.PublishedAt, b.FirstSeen, b.PublishedAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}
+			return same && a == b
+		}) {
+			t.Errorf("sightings %+v, want %+v", f.Sightings, want)
+		}
+	}
+	if f, err := st.File(ctx, pkg, "re"); err != nil || len(f.Sightings) != 3 || f.Filed == nil || f.Filed.Content != "second" ||
+		!f.Record.Analyzed || !f.Holds {
+		t.Errorf("the package: %+v (%v), want its three sightings and newest report", f, err)
+	}
+	if f, err := st.File(ctx, ruled, "re"); err != nil || f.Record.Description != "does no harm" || f.DescribedBy != DescribedByRuling ||
+		f.Holds || f.Refers {
+		t.Errorf("the ruled file: %+v (%v), want its ruling", f, err)
+	}
+	judge(ctx, t, st, "declarer", "benign", -1, nil, []map[string]any{{"kind": "dependency", "name": "pkg:npm/evil", "version": "1.0.0"}})
+	if f, err := st.File(ctx, digestOf("declarer"), "re"); err != nil || f.Holds || !f.Refers {
+		t.Errorf("a file with a reference: %+v (%v)", f, err)
+	}
+	if _, err := st.File(ctx, digestOf("never seen"), "re"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown bytes: %v, want ErrNotFound", err)
 	}
 }
 
@@ -272,6 +361,11 @@ func TestFeedReviewed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := st.pool.Exec(ctx, `UPDATE samples SET cited = true WHERE sha256 = ANY ($1)`,
+		[][]byte{digestOf("flagged"), digestOf("dual")}); err != nil {
+		t.Fatal(err)
+	}
+	hourAgo, inAnHour := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
 	all := []string{"cleared", "convicted", "pooled", "guessed", "dual", "flagged"}
 	feed := func(q FeedQuery) (names []string, reviewed map[string]string) {
 		t.Helper()
@@ -308,6 +402,29 @@ func TestFeedReviewed(t *testing.T) {
 		{"hostile, labelled good", FeedQuery{Classes: []string{"hostile"}, Label: "good"}, []string{"guessed", "pooled"}},
 		{"hostile, a page across both halves", FeedQuery{Classes: []string{"hostile"}, Limit: 2, Offset: 2}, []string{"pooled", "convicted"}},
 		{"hostile, a page in the first half", FeedQuery{Classes: []string{"hostile"}, Limit: 1, Offset: 1}, []string{"guessed"}},
+		// The review half stops at the last file of a full first half.
+		{"hostile, a page above the convicted", FeedQuery{Classes: []string{"hostile"}, Limit: 3}, []string{"flagged", "guessed", "pooled"}},
+		{"hostile, in a window", FeedQuery{Classes: []string{"hostile"}, Since: hourAgo, Until: inAnHour}, []string{"flagged", "guessed", "pooled", "convicted"}},
+		{"hostile, in a window since", FeedQuery{Classes: []string{"hostile"}, Since: hourAgo}, []string{"flagged", "guessed", "pooled", "convicted"}},
+		{"hostile, in an empty window", FeedQuery{Classes: []string{"hostile"}, Until: hourAgo}, nil},
+		{
+			"labelled bad, and the cited",
+			FeedQuery{Classes: []string{"hostile"}, Label: "bad", Also: &FeedAlso{Classes: []string{"suspicious", "hostile"}, Cited: true}},
+			[]string{"flagged", "dual", "convicted"},
+		},
+		{"hostile, and the cited suspicious, in a window", FeedQuery{
+			Classes: []string{"hostile"}, Since: hourAgo, Until: inAnHour, Also: &FeedAlso{Classes: []string{"suspicious"}, Cited: true},
+		}, []string{"flagged", "dual", "guessed", "pooled", "convicted"}},
+		{
+			"each page has its own limit",
+			FeedQuery{Classes: []string{"hostile"}, Limit: 1, Also: &FeedAlso{Classes: []string{"suspicious"}}},
+			[]string{"flagged", "dual"},
+		},
+		{
+			"at a budget, and the cited",
+			FeedQuery{Classes: []string{"hostile"}, Label: "bad", FPR: new(uint16(10)), Also: &FeedAlso{Classes: []string{"hostile"}, Cited: true}},
+			[]string{"flagged", "convicted"},
+		},
 	} {
 		if got, _ := feed(c.q); !slices.Equal(got, c.want) {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
@@ -315,6 +432,63 @@ func TestFeedReviewed(t *testing.T) {
 	}
 	if _, got := feed(FeedQuery{}); !reflect.DeepEqual(got, map[string]string{"cleared": "good", "convicted": "bad", "dual": "dual-use"}) {
 		t.Errorf("reviewed %v", got)
+	}
+}
+
+// TestIDsBetween bounds windows over a key with gaps as a scan of it would.
+func TestIDsBetween(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	if got, err := st.idsBetween(ctx, time.Now(), time.Time{}); err != nil || got != (idRange{}) {
+		t.Errorf("an empty store: %+v %v, want no bounds", got, err)
+	}
+	// Ids with gaps, as sequences leave, one file an hour.
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ids := []int64{3, 4, 9, 40, 41, 1000, 1001, 5000}
+	for i, id := range ids {
+		if _, err := st.pool.Exec(ctx, `INSERT INTO samples (id, sha256, created_at) OVERRIDING SYSTEM VALUE VALUES ($1, $2, $3)`,
+			id, digestOf(strconv.Itoa(i)), start.Add(time.Duration(i)*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// at is the lowest id created at or after t, as a scan finds it.
+	at := func(t time.Time) int64 {
+		for i, id := range ids {
+			if !start.Add(time.Duration(i) * time.Hour).Before(t) {
+				return id
+			}
+		}
+		return ids[len(ids)-1] + 1
+	}
+	for m := -30; m <= 60*len(ids)+30; m += 30 {
+		since, until := start.Add(time.Duration(m)*time.Minute), start.Add(time.Duration(m+90)*time.Minute)
+		got, err := st.idsBetween(ctx, since, until)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Any end in the gap below the file found bounds the same files.
+		for _, c := range []struct {
+			name string
+			got  int64
+			t    time.Time
+		}{{"since", got.lo, since}, {"until", got.hi, until}} {
+			want := at(c.t)
+			below := int64(0)
+			for _, id := range ids {
+				if id < want {
+					below = id
+				}
+			}
+			if c.got <= below || c.got > want {
+				t.Errorf("%s %v: %d, want above %d and at most %d", c.name, c.t, c.got, below, want)
+			}
+		}
+	}
+	if got, err := st.idsBetween(ctx, start, start); err != nil || got.lo != got.hi || got.lo == 0 {
+		t.Errorf("an empty window: %+v %v, want equal ends", got, err)
+	}
+	if got, err := st.idsBetween(ctx, time.Time{}, start); err != nil || got.lo != 0 || got.hi == 0 {
+		t.Errorf("no start: %+v %v, want only an end", got, err)
 	}
 }
 

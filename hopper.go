@@ -376,6 +376,11 @@ func streamZipMember(src io.ReaderAt, size int64, innerPath string, maxBytes int
 			return fmt.Errorf("%w (>%d bytes)", ErrArchiveMemberTooLarge, maxBytes)
 		}
 		n := int64(f.UncompressedSize64)
+		if f.Flags&zipEncrypted != 0 {
+			return streamWithPasswords("zip", setLen, w, func(pw string, out io.Writer) (int64, error) {
+				return n, decryptZipMember(f, pw, out)
+			})
+		}
 		// Stored entries are raw bytes in the archive: copy the file region
 		// directly so io.Copy to a TCP socket uses sendfile(2). io.LimitReader
 		// over an *os.File is recognised by the kernel-copy fast path; a

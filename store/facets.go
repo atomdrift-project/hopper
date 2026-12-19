@@ -54,9 +54,20 @@ const (
 // reads of the file s named n: the feeds that delivered it, and the sources
 // of the sightings that name it, by digest or by release (named()). Each is
 // an index probe.
+//
+// A claim on one other version, spelled "1.2.3" or "= 1.2.3", is told apart by
+// its text before covers() runs its regular expressions: a package published
+// in hundreds of malicious versions has a claim for each, and every file of it
+// weighs them all (2026-12-19: pkg:npm/toga-ai, 913 files of 1,749 claims, was
+// 2.2 s of a 2.8 s fallout week).
 const facetInputs = `ARRAY(SELECT DISTINCT l.feed FROM locations l WHERE l.sample_id = s.id AND l.feed IS NOT NULL),
 	ARRAY(SELECT g.source FROM sightings g WHERE g.subject = encode(s.sha256, 'hex')
-	      UNION SELECT g.source FROM sightings g WHERE g.subject = n.name AND covers(g.affected, s.version))`
+	      UNION SELECT g.source FROM sightings g WHERE g.subject = n.name
+	          AND (` + claimedVersion + ` IN ('', s.version) OR translate(` + claimedVersion + `, ', =<>^~*|', '') <> ` + claimedVersion + `)
+	          AND covers(g.affected, s.version))`
+
+// claimedVersion is the version a sighting g names when it names just one.
+const claimedVersion = `(CASE WHEN starts_with(g.affected, '= ') THEN substr(g.affected, 3) ELSE g.affected END)`
 
 // facetsOf returns the facets of a file filed under name, of file type
 // fileType, delivered by feeds and named by sightings from sighted: its
@@ -247,6 +258,35 @@ func facetIDs(ctx context.Context, q querier, names []string) (map[string]int16,
 	return ids, nil
 }
 
+// facetsNamed returns the ids of the facets names, in their order, leaving
+// out those that have no row. A facet keeps its id until PruneFacets drops a
+// name nothing is filed under any more, so each is looked up once; one that
+// has no row yet is asked after every time.
+func (st *Store) facetsNamed(ctx context.Context, names []string) ([]int16, error) {
+	var unknown []string
+	for _, name := range names {
+		if _, ok := st.facets.Load(name); !ok {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) > 0 {
+		known, err := facetIDs(ctx, st.pool, unknown)
+		if err != nil {
+			return nil, err
+		}
+		for name, id := range known {
+			st.facets.Store(name, id)
+		}
+	}
+	ids := make([]int16, 0, len(names))
+	for _, name := range names {
+		if id, ok := st.facets.Load(name); ok {
+			ids = append(ids, id.(int16)) //nolint:errcheck,forcetypeassert // facetsNamed stores nothing else
+		}
+	}
+	return ids, nil
+}
+
 // FileFacets files the scanned files with ids above after under their
 // facets, at most limit of them, in id order, in one repeatable-read
 // transaction: it replaces what each is filed under, so a file holds exactly
@@ -335,13 +375,13 @@ type FacetNames struct {
 // without the long tail a few stray files carry. It reads the dictionary and
 // at most minFiles keys of sample_facets per facet, not the files.
 func (st *Store) Facets(ctx context.Context, since time.Time, minFiles int) (FacetNames, error) {
-	lo, err := st.idAt(ctx, since)
+	ids, err := st.idsBetween(ctx, since, time.Time{})
 	if err != nil {
 		return FacetNames{}, fmt.Errorf("store: facets: %w", err)
 	}
 	rows, err := st.pool.Query(ctx, `SELECT k.name FROM facets k
 		WHERE (SELECT count(*) FROM (SELECT FROM sample_facets f WHERE f.facet_id = k.id AND f.sample_id >= $2 LIMIT $1) x) >= $1
-		ORDER BY k.name`, max(minFiles, 1), lo)
+		ORDER BY k.name`, max(minFiles, 1), ids.lo)
 	if err != nil {
 		return FacetNames{}, fmt.Errorf("store: facets: %w", err)
 	}

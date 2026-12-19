@@ -92,11 +92,11 @@ func (st *Store) OrphanLeaves(ctx context.Context, since time.Time, after int64,
 	if limit < 1 {
 		return OrphanLeafBatch{}, fmt.Errorf("store: orphan leaves: limit %d", limit)
 	}
-	lo, err := st.idAt(ctx, since)
+	ids, err := st.idsBetween(ctx, since, time.Time{})
 	if err != nil {
 		return OrphanLeafBatch{}, err
 	}
-	lo = max(lo-windowSlack, 0)
+	lo := max(ids.lo-windowSlack, 0)
 	lock := ""
 	if drop {
 		lock = " FOR UPDATE OF s"

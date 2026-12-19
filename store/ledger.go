@@ -30,8 +30,12 @@ type Sighting struct {
 }
 
 // ledgerRows bounds the rows read for one lookup: the citations of the file,
-// its release, and what it points at or holds.
-const ledgerRows = 4096
+// its release, and what it points at or holds. A read about many subjects is
+// allowed subjectRows for each.
+const (
+	ledgerRows  = 4096
+	subjectRows = 20
+)
 
 // Sightings returns the ledger's rows about each subject, by subject.
 // Subjects are spelled as the ledger spells them: a lowercase sha256, or a
@@ -42,7 +46,7 @@ func (st *Store) Sightings(ctx context.Context, subjects []string) (map[string][
 		return out, nil
 	}
 	rows, err := st.pool.Query(ctx, sightingColumns+` FROM sightings g WHERE g.subject = ANY ($1)
-		ORDER BY g.subject, g.source, g.affected LIMIT $2`, subjects, ledgerRows)
+		ORDER BY g.subject, g.source, g.affected LIMIT $2`, subjects, max(ledgerRows, subjectRows*len(subjects)))
 	if err != nil {
 		return nil, fmt.Errorf("store: sightings: %w", err)
 	}
@@ -56,8 +60,11 @@ func (st *Store) Sightings(ctx context.Context, subjects []string) (map[string][
 	return out, nil
 }
 
-const sightingColumns = `SELECT g.first_seen, coalesce(g.published_at, 'epoch'::timestamptz), g.source, g.relayer,
-	g.operator, g.subject, g.affected, g.url, g.note, g.filename, g.handle, g.claim, g.basis`
+// sightingColumns selects a sighting g, named as [Sighting]'s fields for the
+// readers that take its rows as JSON (jsonRows).
+const sightingColumns = `SELECT g.first_seen AS "FirstSeen", coalesce(g.published_at, 'epoch'::timestamptz) AS "PublishedAt",
+	g.source AS "Source", g.relayer AS "Relayer", g.operator AS "Operator", g.subject AS "Subject", g.affected AS "Affected",
+	g.url AS "URL", g.note AS "Note", g.filename AS "FileName", g.handle AS "Handle", g.claim AS "Claim", g.basis AS "Basis"`
 
 func scanSighting(row pgx.CollectableRow) (Sighting, error) {
 	var g Sighting

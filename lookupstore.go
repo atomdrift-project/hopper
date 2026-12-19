@@ -48,31 +48,67 @@ func LookupStore(ctx context.Context, st *store.Store, sha, base, version string
 		rec, err = st.ByRelease(ctx, store.NameOf(base), version)
 	}
 	if errors.Is(err, store.ErrNotFound) {
-		if r := FromLedger(storeLedger(ctx, st, sha, base), sha, base, version); r != nil {
-			return r, nil
-		}
-		return nil, ErrNotFound
+		return LookupLedger(ctx, st, sha, base, version)
 	}
 	if err != nil {
 		return nil, err
 	}
 
+	return answerFromStore(ctx, rec, storeLedger(ctx, st, hex.EncodeToString(rec.SHA256), rec.Name),
+		func() ([]byte, error) { return st.Report(ctx, rec.SHA256) },
+		func() (*store.Raised, error) { return st.Raise(ctx, rec.ID) })
+}
+
+// LookupLedger is LookupStore for an artifact nothing stored: what the ledger
+// alone says of it, or ErrNotFound.
+func LookupLedger(ctx context.Context, st *store.Store, sha, base, version string) (*LookupRecord, error) {
+	if r := FromLedger(storeLedger(ctx, st, sha, base), sha, base, version); r != nil {
+		return r, nil
+	}
+	return nil, ErrNotFound
+}
+
+// LookupFile is LookupStore for a file already read whole (store.File): it
+// reads only what the file contains and points at, when it does either.
+func LookupFile(ctx context.Context, st *store.Store, f *store.File) (*LookupRecord, error) {
+	return answerFromStore(ctx, f.Record, SightingsOfStore(f.Sightings),
+		func() ([]byte, error) {
+			if f.Report == nil {
+				return nil, store.ErrNotFound
+			}
+			return f.Report, nil
+		},
+		func() (*store.Raised, error) {
+			if !f.Holds && !f.Refers {
+				return &store.Raised{}, nil
+			}
+			return st.Raise(ctx, f.ID)
+		})
+}
+
+// answerFromStore answers a lookup of the file rec records. ledger is what
+// the ledger says of it; report reads its stored report, and raise what makes
+// it hostile beyond its own verdict.
+func answerFromStore(
+	ctx context.Context, rec *store.Record, ledger []Sighting,
+	report func() ([]byte, error), raise func() (*store.Raised, error),
+) (*LookupRecord, error) {
 	out := RecordOfStore(rec)
-	Corroborate(out, storeLedger(ctx, st, hex.EncodeToString(rec.SHA256), rec.Name), rec.Version)
+	Corroborate(out, ledger, rec.Version)
 	// Where the traits matched, for an answer a reader will be shown: one
 	// with a suspicious or hostile trait. Best-effort: a report that cannot be
 	// read leaves the findings unplaced, never the answer unanswered.
 	if slices.ContainsFunc(out.Findings, func(f LookupFinding) bool { return f.Crit >= 4 }) {
-		report, err := st.Report(ctx, rec.SHA256)
+		raw, err := report()
 		if err == nil {
-			placeFindings(out.Findings, report)
+			placeFindings(out.Findings, raw)
 		} else if !errors.Is(err, store.ErrNotFound) {
 			slog.WarnContext(ctx, "lookup: report read failed",
 				"sha256", hex.EncodeToString(rec.SHA256), "error", err)
 		}
 	}
 
-	raised, err := st.Raise(ctx, rec.ID)
+	raised, err := raise()
 	if err != nil {
 		// Not best-effort: an answer missing a raise reads as cleaner than the
 		// artifact is, so the caller gets an error to fail closed on.
