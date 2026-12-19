@@ -2,6 +2,8 @@ package hopper
 
 import (
 	"testing"
+
+	"github.com/atomdrift-project/hopper/pkgparse"
 )
 
 // Covers answers the narrow question: is this claim evidence about ONE release?
@@ -145,8 +147,8 @@ func TestWithVersionKeepsQualifiers(t *testing.T) {
 			"pkg:golang/example.com/m@v1.2.3?repository_url=proxy.example",
 		},
 	} {
-		if got := withVersion(tc.base, tc.version); got != tc.want {
-			t.Errorf("withVersion(%q, %q) = %q, want %q", tc.base, tc.version, got, tc.want)
+		if got := pkgparse.PURLWithVersion(tc.base, tc.version); got != tc.want {
+			t.Errorf("pkgparse.PURLWithVersion(%q, %q) = %q, want %q", tc.base, tc.version, got, tc.want)
 		}
 	}
 }

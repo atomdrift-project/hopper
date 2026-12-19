@@ -34,19 +34,27 @@ var filenamePatterns = []*regexp.Regexp{
 
 	// alpine/wolfi apk: <name>-<version>-r<rel>.apk. The arch is not in the
 	// filename (it lives in the repository path), so no arch group.
-	regexp.MustCompile(`^(?P<name>.+)-(?P<version>\d+\.\S*-r\d+)\.apk$`),
+	// Only the release follows a hyphen, so a version needs no dot to be told
+	// from the name ("ca-certificates-20241010-r0").
+	regexp.MustCompile(`^(?P<name>.+)-(?P<version>\d[^-]*-r\d+)\.apk$`),
 
 	// debian deb: <name>_<version>_<arch>.deb.
 	regexp.MustCompile(`^(?P<name>[^_]+)_(?P<version>[^_]+)_(?P<arch>[^_]+)\.deb$`),
 
 	// rpm: <name>-<version>-<release>.<arch>.rpm. Combine version+release.
-	regexp.MustCompile(`^(?P<name>.+)-(?P<version>\d[\w.+~]*-[\w.+~]+)\.(?P<arch>\w+)\.rpm$`),
+	// Neither may hold a hyphen; a version may start with a letter and hold a
+	// "^" ("git20140405-1.25", "4.3^20261203git80f4b3a-1.fc46").
+	regexp.MustCompile(`^(?P<name>.+)-(?P<version>[^-]+-[^-]+)\.(?P<arch>\w+)\.rpm$`),
 
-	// archlinux .pkg.tar.zst: <name>-<version>-<release>-<arch>.pkg.tar.zst
-	regexp.MustCompile(`^(?P<name>.+)-(?P<version>\d[\w.+~]*-\d+)-(?P<arch>\w+)\.pkg\.tar\.\w+$`),
+	// archlinux .pkg.tar.zst: <name>-<version>-<release>-<arch>.pkg.tar.zst. No
+	// field after the name may hold a hyphen; the version may have an epoch
+	// ("2:2.16-1") and start with a letter ("r123.abc-1").
+	regexp.MustCompile(`^(?P<name>.+)-(?P<version>[^-]+-[\d.]+)-(?P<arch>\w+)\.pkg\.tar\.\w+$`),
 
-	// conda: <name>-<version>-<build>.conda.
-	regexp.MustCompile(`^(?P<name>.+)-(?P<version>\d[\w.+~]*-[\w.+~]+)\.conda$`),
+	// freebsd: <name>-<version>~<n>$<hash>.pkg. The version holds no hyphen.
+	regexp.MustCompile(`^(?P<name>.+)-(?P<version>[^-]+)~\d+\$\w+\.pkg$`),
+
+	condaPattern,
 
 	// docker / OCI image tarballs with underscore separators.
 	// Multiple underscore segments (registry_namespace_image_version);
@@ -125,7 +133,7 @@ var filenamePatterns = []*regexp.Regexp{
 //	"cjpalhdlnbpafiamejdnhcphjbkeiagm.crx" → ("", "", "")  (no version)
 //	"evil.exe"                        → ("", "", "")
 func ParseFilename(filename string) (name, version, arch string) {
-	filename = datePrefix.ReplaceAllString(filename, "")
+	filename = portSuffix.ReplaceAllString(datePrefix.ReplaceAllString(filename, ""), "-$1$2")
 	for _, re := range filenamePatterns {
 		m := re.FindStringSubmatch(filename)
 		if m == nil {
@@ -143,6 +151,12 @@ func ParseFilename(filename string) (name, version, arch string) {
 	}
 	return "", "", ""
 }
+
+// condaPattern is <name>-<version>-<build>.conda, or .tar.bz2 for the older
+// format, which is told from a source archive by its build: one of conda-build's
+// own, such as "pyhd8ed1ab_0" or "py312h1234567_1". Only the name may hold a
+// hyphen. The build is not part of the version, which the channel names alone.
+var condaPattern = regexp.MustCompile(`^(?P<name>.+)-(?P<version>[^-]+)-(?:[^-]+\.conda|(?:\w*h[0-9a-f]{7}|py\w*)_\d+\.tar\.bz2)$`)
 
 // wheelPattern is the PEP 427 wheel rule, shared by ParseFilename's pattern list
 // and ParseWheel so the two can never disagree about where a wheel's version
@@ -199,7 +213,7 @@ func WheelIdentity(filename string) (purlBase, version string, ok bool) {
 var archiveExtensions = []string{
 	".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.Z", ".tar.z", ".paf.exe",
 	".tgz", ".taz", ".tbz2", ".txz", ".tar", ".whl", ".crate", ".jar", ".gem",
-	".nupkg", ".zip", ".vsix", ".crx", ".xpi", ".AppImage", ".conda", ".apk",
+	".nupkg", ".zip", ".vsix", ".crx", ".xpi", ".AppImage", ".apk",
 }
 
 // versionShape is the loose validity check for a name-anchored version tail:
@@ -213,6 +227,11 @@ var versionShape = regexp.MustCompile(`^v?\d[\w.+~-]*$`)
 // parsed as name "2026". The month/day digit bounds keep version-like names
 // ("1234-56-78-foo") from being mistaken for dates.
 var datePrefix = regexp.MustCompile(`^(?:19|20)\d\d-[01]\d-[0-3]\d-`)
+
+// portSuffix matches what FreeBSD's ports add to a source archive they take
+// from GitHub or GitLab, and the tag's "v" ahead of the port's version:
+// "herumi-xbyak-v7.48_GH0.tar.gz" is 7.48.
+var portSuffix = regexp.MustCompile(`-v?(\d[^-]*)_G[HL]\d+(\.[A-Za-z][\w.]*)$`)
 
 // VersionForName extracts the version from a download filename when the
 // package name is already known (e.g. from a forager path component or feed
@@ -254,8 +273,12 @@ func VersionForName(filename, name string) string {
 		return ""
 	}
 	// Only formats whose filenames are exactly <name><sep><version>.<ext>.
-	// deb/rpm/alpm carry release+arch after the version; their anchored
-	// ParseFilename patterns split them correctly, so defer to that.
+	// deb/rpm/alpm carry release+arch after the version, and conda a build; their
+	// anchored ParseFilename patterns split them correctly, so defer to that.
+	if strings.Contains(filename, ".pkg.tar.") || condaPattern.MatchString(filename) {
+		return ""
+	}
+	filename = portSuffix.ReplaceAllString(filename, "-$1$2")
 	base := ""
 	for _, ext := range archiveExtensions {
 		if before, ok := strings.CutSuffix(filename, ext); ok {
@@ -315,4 +338,75 @@ func RepairVersion(filename, name, stored string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// CorrectVersion returns the version that a file stored as stored should have,
+// which is stored itself unless it is a known misreading: a PURL's encoding left
+// in ("v2.12.0%2Bincompatible"), what a FreeBSD port's, an Arch package's or a
+// conda package's file name holds besides ("0.19.18_GH0", "2.4.0-1-x86_64.pkg",
+// "2.2.0-py312h1234567_0"), an OpenBSD package's
+// misread one ([OpenBSDVersion]), or a name's tail ([RepairVersion]). name and
+// purl are what the file's sidecar, or else its path and row, say it is.
+func CorrectVersion(filename, name, purl, stored string) string {
+	if v := OpenBSDVersion(filename, purl); v != "" {
+		return v
+	}
+	v := stored
+	if strings.HasPrefix(purl, "pkg:") {
+		v = DecodeVersion(v)
+	}
+	switch {
+	case strings.HasPrefix(purl, "pkg:freebsd/") && portVersion.MatchString(v):
+		v = portVersion.ReplaceAllString(v, "$1")
+	case strings.HasPrefix(purl, "pkg:alpm/"), strings.HasPrefix(purl, "pkg:conda/"):
+		if _, read, _ := ParseFilename(filename); read != "" && strings.HasPrefix(v, read+"-") {
+			v = read
+		}
+	default:
+	}
+	if repaired, ok := RepairVersion(filename, name, v); ok {
+		return repaired
+	}
+	return v
+}
+
+// portVersion is a version with portSuffix's additions.
+var portVersion = regexp.MustCompile(`^v?(\d.*)_G[HL]\d+$`)
+
+// CorrectName returns the package URL that a package stored under stored should
+// have, given the name its sidecar claims, which is stored itself unless a part
+// of that name was dropped: until 2026-12-19 a Clojars library's group and a BSD
+// port's category were, so pkg:clojars/ring-core was everyone's.
+func CorrectName(name, stored string) string {
+	typ, rest, ok := strings.Cut(strings.TrimPrefix(stored, "pkg:"), "/")
+	switch typ {
+	case "clojars", "freebsd", "netbsd", "openbsd":
+	default:
+		return stored
+	}
+	if !ok || !strings.Contains(name, "/") {
+		return stored
+	}
+	full, ok := SourcePURLIdentity(typ, "", name)
+	if !ok || !strings.HasSuffix(full, "/"+lastSegment(rest)) {
+		return stored
+	}
+	return full
+}
+
+// OpenBSDVersion returns the version of the OpenBSD package purl names, as the
+// name of its file gives it: "2.2_20050523.0p0v1" for pkg:openbsd/aspell-it and
+// aspell-it-2.2_20050523.0p0v1.tgz, where [ParseFilename] takes the last "_" for
+// the separator. purl may be the older spelling that holds the version too. It
+// is "" for any other package, and for a file not named after this one.
+func OpenBSDVersion(filename, purl string) string {
+	rest, ok := strings.CutPrefix(VersionlessPURL(CanonicalizePURL(purl)), "pkg:openbsd/")
+	if !ok {
+		return ""
+	}
+	name, ok := unescapePURL(rest)
+	if !ok {
+		return ""
+	}
+	return VersionForName(filename, name)
 }

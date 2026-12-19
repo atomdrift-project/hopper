@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 
+	"github.com/atomdrift-project/hopper/pkgparse"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -27,10 +28,13 @@ type NameRespelling struct {
 }
 
 // SightingRespelling is one ledger row whose subject NameOf now spells
-// differently.
+// differently, or whose releases hold a PURL's escapes.
 type SightingRespelling struct {
 	Key SightingKey // as stored
 	To  string
+	// Affected is the releases it covers without a PURL's escapes
+	// ("v4.4.0+incompatible"), as samples stores a version.
+	Affected string
 	// Merge is set when a row keyed by To already exists, or another row
 	// here takes the key first: this one folds into it.
 	Merge bool
@@ -176,20 +180,20 @@ func planRespell(ctx context.Context, tx pgx.Tx, patterns []string) (RespellRepo
 	r.Sightings, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (SightingRespelling, error) {
 		var g SightingRespelling
 		err := row.Scan(&g.Key.Subject, &g.Key.Source, &g.Key.Affected)
-		g.To = NameOf(g.Key.Subject)
+		g.To, g.Affected = NameOf(g.Key.Subject), pkgparse.DecodeVersion(g.Key.Affected)
 		return g, err
 	})
 	if err != nil {
 		return r, fmt.Errorf("sightings: %w", err)
 	}
-	r.Sightings = slices.DeleteFunc(r.Sightings, func(g SightingRespelling) bool { return g.To == g.Key.Subject })
+	r.Sightings = slices.DeleteFunc(r.Sightings, func(g SightingRespelling) bool { return g.To == g.Key.Subject && g.Affected == g.Key.Affected })
 	if len(r.Sightings) == 0 {
 		return r, nil
 	}
 
 	keys := make([]SightingKey, len(r.Sightings))
 	for i, g := range r.Sightings {
-		keys[i] = SightingKey{Source: g.Key.Source, Subject: g.To, Affected: g.Key.Affected}
+		keys[i] = SightingKey{Source: g.Key.Source, Subject: g.To, Affected: g.Affected}
 	}
 	sources, subjects, affected := keyColumns(keys)
 	rows, err = tx.Query(ctx, `SELECT g.subject, g.source, g.affected FROM sightings g
@@ -208,7 +212,7 @@ func planRespell(ctx context.Context, tx pgx.Tx, patterns []string) (RespellRepo
 	}
 	for i := range r.Sightings {
 		g := &r.Sightings[i]
-		to := SightingKey{Source: g.Key.Source, Subject: g.To, Affected: g.Key.Affected}
+		to := SightingKey{Source: g.Key.Source, Subject: g.To, Affected: g.Affected}
 		g.Merge = keyTaken[to]
 		keyTaken[to] = true
 	}
@@ -270,8 +274,8 @@ func (r *RespellReport) apply(ctx context.Context, tx pgx.Tx) error {
 	for _, g := range r.Sightings {
 		k := g.Key
 		if !g.Merge {
-			if _, err := tx.Exec(ctx, `UPDATE sightings SET subject = $4
-				WHERE subject = $1 AND source = $2 AND affected = $3`, k.Subject, k.Source, k.Affected, g.To); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE sightings SET subject = $4, affected = $5
+				WHERE subject = $1 AND source = $2 AND affected = $3`, k.Subject, k.Source, k.Affected, g.To, g.Affected); err != nil {
 				return fmt.Errorf("sightings: %w", err)
 			}
 			continue
@@ -281,8 +285,8 @@ func (r *RespellReport) apply(ctx context.Context, tx pgx.Tx) error {
 				RETURNING first_seen, attempted_at)
 			UPDATE sightings g SET first_seen = least(g.first_seen, old.first_seen),
 				attempted_at = least(g.attempted_at, old.attempted_at)
-			FROM old WHERE g.subject = $4 AND g.source = $2 AND g.affected = $3`,
-			k.Subject, k.Source, k.Affected, g.To); err != nil {
+			FROM old WHERE g.subject = $4 AND g.source = $2 AND g.affected = $5`,
+			k.Subject, k.Source, k.Affected, g.To, g.Affected); err != nil {
 			return fmt.Errorf("sightings: %w", err)
 		}
 	}

@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/atomdrift-project/hopper/pkgparse"
 )
 
 // Basis is how a source arrived at a claim: what kind of thing the claim is,
@@ -344,22 +346,6 @@ func namedVersions(affected string) []string {
 	return out
 }
 
-// withVersion puts a release back into a version-less PURL, ahead of any
-// qualifier tail.
-//
-// The inverse of [pkgparse.VersionlessPURL] for the shape that function
-// produces -- "body" or "body?repository_url=..." -- and not a general PURL
-// writer. [pkgparse.PURLVersion] returns the version exactly as it was spelled,
-// so for a canonical input this reproduces the canonical spelling.
-func withVersion(base, version string) string {
-	body, quals, hasQuals := strings.Cut(base, "?")
-	body += "@" + version
-	if !hasQuals {
-		return body
-	}
-	return body + "?" + quals
-}
-
 // rank orders bases by how much a single one of them is worth. Unrecognized
 // values rank lowest, with Predicted, so a basis this build cannot interpret
 // can never outrank one it can.
@@ -589,7 +575,7 @@ func fromAssessment(a Assessment, sha256, purl, version string) *LookupRecord {
 			// the whole package, and the next caller asking about the package
 			// is handed it. That was harmless only while this answer did not
 			// depend on the release; [AssessRelease] is what changed that.
-			p = withVersion(purl, version)
+			p = pkgparse.PURLWithVersion(purl, version)
 		}
 		r.PURL = &p
 	}

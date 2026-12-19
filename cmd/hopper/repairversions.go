@@ -13,6 +13,14 @@ package main
 // producer's sidecar claims, else the one the path spells. Corrected files a
 // sighting now names are cited, as ingest cites a file newly given a release.
 //
+// The other misreadings corrected are listed at pkgparse.CorrectVersion: PURL
+// escapes left in a version, what FreeBSD ports and Arch add to a file's name,
+// and OpenBSD packages, which forager named by file until 2026-12-19.
+//
+// It also files a Clojars library and a BSD port back under its whole name
+// (pkgparse.CorrectName): the group and the category used to be dropped, which
+// merged unrelated packages. It makes no difference whether respell has run.
+//
 // The default is a look: it lists what it would change and changes nothing.
 // -apply writes. It is resumable: -after continues past the last id a run
 // logged.
@@ -60,7 +68,7 @@ func cmdRepairVersions(ctx context.Context) error {
 		}
 		fixes := versionFixes(rows)
 		for _, fx := range fixes {
-			writeStdoutf("%d  %s -> %s\n", fx.ID, fx.From, fx.To)
+			writeStdoutf("%d  %s -> %s  %s\n", fx.ID, fx.From, fx.To, fx.Name)
 		}
 		found += int64(len(fixes))
 		if *apply {
@@ -75,15 +83,15 @@ func cmdRepairVersions(ctx context.Context) error {
 	}
 	took := time.Since(start).Round(time.Second)
 	if !*apply {
-		writeStdoutf("\n%d version(s) hold a name tail; nothing written (-apply to correct them) in %s\n", found, took)
+		writeStdoutf("\n%d release(s) were misread; nothing written (-apply to correct them) in %s\n", found, took)
 		return nil
 	}
-	writeStdoutf("\n%d version(s) hold a name tail; corrected %d in %s\n", found, changed, took)
+	writeStdoutf("\n%d release(s) were misread; corrected %d in %s\n", found, changed, took)
 	return nil
 }
 
-// versionFixes returns the corrections among rows: those whose stored version
-// is the anchored release behind a tail of the package's name.
+// versionFixes returns the corrections among rows: those whose version or name
+// is not the one their file and sidecar give.
 func versionFixes(rows []store.VersionRow) []store.VersionFix {
 	var fixes []store.VersionFix
 	for _, r := range rows {
@@ -91,8 +99,14 @@ func versionFixes(rows []store.VersionRow) []store.VersionFix {
 		if name == "" {
 			name = extractPathProvenance(r.Path, r.Label).pkg
 		}
-		if to, ok := pkgparse.RepairVersion(path.Base(r.Path), name, r.Version); ok {
-			fixes = append(fixes, store.VersionFix{ID: r.ID, From: r.Version, To: to})
+		fix := store.VersionFix{
+			ID: r.ID, From: r.Version, To: pkgparse.CorrectVersion(path.Base(r.Path), name, r.PURL, r.Version),
+		}
+		if full := pkgparse.CorrectName(r.Name, r.Filed); full != r.Filed {
+			fix.Name = full
+		}
+		if fix.To != fix.From || fix.Name != "" {
+			fixes = append(fixes, fix)
 		}
 	}
 	return fixes

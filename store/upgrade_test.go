@@ -21,7 +21,8 @@ func TestUpgrade(t *testing.T) {
 		rows, err := st.pool.Query(ctx, `SELECT 'index', pg_get_indexdef('scans_describable'::regclass)
 			UNION ALL SELECT 'column', format_type(atttypid, atttypmod) || ' ' || attnotnull
 			FROM pg_attribute WHERE attrelid = 'scans'::regclass AND attname = 'llm_admission'
-			UNION ALL SELECT 'check', pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'scans_llm_admission_check'`)
+			UNION ALL SELECT 'check', pg_get_constraintdef(oid) FROM pg_constraint
+			WHERE conname = 'scans_llm_admission_check' AND conrelid = 'scans'::regclass`)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/atomdrift-project/hopper/store"
+
+	"github.com/atomdrift-project/hopper/pkgparse"
 )
 
 // LookupRecord is what the corpus knows about one artifact, projected to the
@@ -188,7 +190,7 @@ func RecordOfStore(r *store.Record) *LookupRecord {
 		// The version goes before any qualifier, as a PURL spells it.
 		purl := r.Name
 		if r.Version != "" {
-			purl = withVersion(r.Name, r.Version)
+			purl = pkgparse.PURLWithVersion(r.Name, r.Version)
 		}
 		out.PURL = &purl
 	}

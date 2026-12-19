@@ -69,7 +69,7 @@ func TestParseFilename(t *testing.T) {
 		{"util-linux-2.42-1-x86_64.pkg.tar.zst", "util-linux", "2.42-1"},
 		{"linux-lts-6.18.23-1-x86_64.pkg.tar.zst", "linux-lts", "6.18.23-1"},
 		// conda packages.
-		{"scikit-learn-1.8.0-py314hb68c362_0.conda", "scikit-learn", "1.8.0-py314hb68c362_0"},
+		{"scikit-learn-1.8.0-py314hb68c362_0.conda", "scikit-learn", "1.8.0"},
 		// vscode/openvsx vsix (publisher.extension-version).
 		{"publisher.extension-1.0.0.vsix", "publisher.extension", "1.0.0"},
 		{"vscode.debug-auto-launch-1.95.3.vsix", "vscode.debug-auto-launch", "1.95.3"},
@@ -331,6 +331,79 @@ func TestRepairVersion(t *testing.T) {
 		got, ok := RepairVersion(tc.file, tc.name, tc.stored)
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("RepairVersion(%q, %q, %q) = %q, %v; want %q, %v", tc.file, tc.name, tc.stored, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// Every file in OpenBSD's package index (2026-12-19) whose version the joint
+// guess misreads, with some it reads right.
+func TestOpenBSDVersion(t *testing.T) {
+	for _, tc := range []struct{ file, name, want string }{
+		{"aspell-it-2.2_20050523.0p0v1.tgz", "aspell-it", "2.2_20050523.0p0v1"},
+		{"aspell-pl-6.0_20061121.0p0v1.tgz", "aspell-pl", "6.0_20061121.0p0v1"},
+		{"hyperscan-5.4.2.1p0-sse4_2.tgz", "hyperscan", "5.4.2.1p0-sse4_2"},
+		{"hyperscan.dbg-5.4.2.1p0-sse4_2.tgz", "hyperscan.dbg", "5.4.2.1p0-sse4_2"},
+		{"ltcltk-0.9_5.tgz", "ltcltk", "0.9_5"},
+		{"mcl-14_137p0.tgz", "mcl", "14_137p0"},
+		{"ntfs_3g-2026.11.23.tgz", "ntfs_3g", "2026.11.23"},
+		{"range-v3-0.12.0p0.tgz", "range-v3", "0.12.0p0"},
+		{"rtl_433-25.12.tgz", "rtl_433", "25.12"},
+		{"x86_64-elf-binutils-2.40p0.tgz", "x86_64-elf-binutils", "2.40p0"},
+		{"x86_64-elf-gcc-12.2.0.tgz", "x86_64-elf-gcc", "12.2.0"},
+		{"zoem-11_166.tgz", "zoem", "11_166"},
+		{"curl-8.24.0.tgz", "curl", "8.24.0"},
+		{"ttyp0-2.1p1-nbs.tgz", "ttyp0", "2.1p1-nbs"},
+	} {
+		// Both spellings of the package say the same of its file.
+		for _, purl := range []string{"pkg:openbsd/" + tc.name, "pkg:openbsd/" + tc.name + "-" + tc.want} {
+			if got := OpenBSDVersion(tc.file, purl); got != tc.want {
+				t.Errorf("OpenBSDVersion(%q, %q) = %q, want %q", tc.file, purl, got, tc.want)
+			}
+		}
+	}
+	for _, tc := range []struct{ file, purl string }{
+		{"curl-8.24.0.tgz", "pkg:openbsd/wget"},
+		{"curl-8.24.0.tgz", "pkg:netbsd/curl"},
+		{"curl-8.24.0.tgz", ""},
+		{"5c3d224fc56f", "pkg:openbsd/curl"},
+	} {
+		if got := OpenBSDVersion(tc.file, tc.purl); got != "" {
+			t.Errorf("OpenBSDVersion(%q, %q) = %q, want none", tc.file, tc.purl, got)
+		}
+	}
+	// A port's source is named for the port; its version is the distfile's own.
+	if got := OpenBSDVersion("libsigc++-3.6.0.tar.xz", "pkg:openbsd/libsigc%2B%2B-2"); got != "3.6.0" {
+		t.Errorf("libsigc++ source = %q, want 3.6.0", got)
+	}
+}
+
+// File names as the stores' own indexes list them (2026-12-19), each with a
+// version some earlier pattern misread.
+func TestIndexFilenames(t *testing.T) {
+	for _, tc := range []struct{ file, name, version string }{
+		{"acl-2.4.0-1-x86_64.pkg.tar.zst", "acl", "2.4.0-1"},
+		{"grub-2:2.16-1-x86_64.pkg.tar.zst", "grub", "2:2.16-1"},
+		{"iptables-legacy-1:1.8.13-1-x86_64.pkg.tar.zst", "iptables-legacy", "1:1.8.13-1"},
+		{"ca-certificates-20241010-r0.apk", "ca-certificates", "20241010-r0"},
+		{"x264-0_git20191217-r2.apk", "x264", "0_git20191217-r2"},
+		{"build-base-1-r8.apk", "build-base", "1-r8"},
+		{"_current_repodata_hack_gcc_linux_64_75-0.0.1-0.conda", "_current_repodata_hack_gcc_linux_64_75", "0.0.1"},
+		{"numpy-2.2.0-py312h1234567_0.conda", "numpy", "2.2.0"},
+		{"abseil-py-2.1.0-pyhd8ed1ab_0.tar.bz2", "abseil-py", "2.1.0"},
+		{"tvheadend-4.3^20261203git80f4b3a-1.fc46.x86_64.rpm", "tvheadend", "4.3^20261203git80f4b3a-1.fc46"},
+		{"awesome-shifty-git20140405-1.25.noarch.rpm", "awesome-shifty", "git20140405-1.25"},
+		{"as10k1-A0.99-29.6.x86_64.rpm", "as10k1", "A0.99-29.6"},
+		{"zsh-fast-syntax-highlighting-1.56_1~2$tnqy9zmo.pkg", "zsh-fast-syntax-highlighting", "1.56_1"},
+		{"mangowm-mango-0.19.18_GH0.tar.gz", "mangowm-mango", "0.19.18"},
+		{"herumi-xbyak-v7.48_GH0.tar.gz", "herumi-xbyak", "7.48"},
+	} {
+		name, version, _ := ParseFilename(tc.file)
+		if name != tc.name || version != tc.version {
+			t.Errorf("ParseFilename(%q) = %q, %q; want %q, %q", tc.file, name, version, tc.name, tc.version)
+		}
+		// Knowing the name must not make it worse.
+		if got := VersionForName(tc.file, tc.name); got != "" && got != tc.version {
+			t.Errorf("VersionForName(%q, %q) = %q, want %q or none", tc.file, tc.name, got, tc.version)
 		}
 	}
 }

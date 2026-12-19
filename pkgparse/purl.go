@@ -1,7 +1,6 @@
 package pkgparse
 
 import (
-	"cmp"
 	"net/url"
 	"slices"
 	"strings"
@@ -127,7 +126,7 @@ func ecosystemType(eco string) (string, bool) {
 		"arch", "aur", "debian", "ubuntu", "fedora", "opensuse", "rpmfusion",
 		"alpine", "wolfi", "netbsd", "freebsd", "openbsd", "clawhub", "skills_sh",
 		"terraform", "comfyui", "dify", "ollama", "hackage", "luarocks", "appflare",
-		"homebrew", "homebrew_cask", "macports", "nixpkgs", "aqua", "asdf", "macupdate",
+		"homebrew", "homebrew_cask", "macports", "mozilla", "nixpkgs", "aqua", "asdf", "macupdate",
 		"edge", "winget", "scoop", "chocolatey", "portableapps", "powershell_gallery":
 		return eco, true
 	// GURU is the overlay forager reads; its ebuilds are named as Gentoo's are.
@@ -242,7 +241,21 @@ func domainType(dom string) (string, bool) {
 // (firefox, wordpress, jetbrains, snap, scoop, the BSDs). arch is emitted as
 // the spec's `arch` qualifier on the distro types that define it; every other
 // type ignores it.
+//
+// What it returns is canonical and allowed by the type, whatever the cases
+// below leave undone: a name that is not the store's shape gets no PURL, since
+// a trimmed one would be some other package's.
 func buildTyped(key, name, version, arch string) (string, bool) {
+	purl, ok := renderTyped(key, name, version, arch)
+	if !ok {
+		return "", false
+	}
+	purl = CanonicalizePURL(purl)
+	return purl, purlTypeAllows(purl)
+}
+
+// renderTyped is buildTyped before the type's own rules.
+func renderTyped(key, name, version, arch string) (string, bool) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", false
@@ -276,10 +289,6 @@ func buildTyped(key, name, version, arch string) (string, bool) {
 		}
 		return renderPURL(key, "", name, version, ""), true
 	case "huggingface", "luarocks":
-		if key == "luarocks" {
-			// A rock outside the root manifest is user/name, in any case.
-			name = asciiLower(name)
-		}
 		if owner, model, found := strings.Cut(name, "/"); found {
 			return renderPURL(key, owner, model, version, ""), true
 		}
@@ -289,7 +298,7 @@ func buildTyped(key, name, version, arch string) (string, bool) {
 		// hash forager takes of its tags' manifest digests. Official
 		// "library/" models are not foraged and get no identity here.
 		ns, model, found := strings.Cut(name, "/")
-		if !found || ns == "" || model == "" || ns == "library" || strings.Contains(model, "/") {
+		if !found || ns == "" || model == "" || ns == "library" || strings.ContainsAny(model, "/@?#") {
 			return "", false
 		}
 		return renderPURL(key, ns, model, version, ""), true
@@ -392,9 +401,10 @@ func buildTyped(key, name, version, arch string) (string, bool) {
 		}
 		// Everything named by its key: registries whose type is the key
 		// (gem/cargo/nuget/hex/cran/cpan/pub/conda/hackage), and the stores the
-		// spec doesn't cover (firefox, wordpress, jetbrains, snap, clojars, the
-		// BSDs, macports, scoop, …): emit pkg:<key>/<name>, last segment only.
-		return renderPURL(key, "", lastSegment(name), version, ""), true
+		// spec doesn't cover (firefox, wordpress, jetbrains, snap, the BSDs,
+		// macports, scoop, …). A name in parts keeps them: a Clojars library's
+		// group and a BSD port's category tell it from others of its name.
+		return renderNamed(key, "", name, version)
 	}
 }
 
@@ -432,13 +442,11 @@ func buildOCIPURL(name, version string) (string, bool) {
 	return renderPURL("oci", "", img, digest, qualifier), true
 }
 
-// storeType renders the packages of a store whose PURL type is not its key, or
-// whose names need reading first.
+// storeType renders the packages of a store whose PURL type is not its key.
 type storeType struct {
 	typ       string
 	namespace string // one every package shares, such as Homebrew's cask tap
 	pair      bool   // names are two parts, "owner/repo", and need both
-	lower     bool   // names are read without regard to case
 }
 
 // storeTypes spells those types as the spec does where it registers one (brew),
@@ -446,32 +454,33 @@ type storeType struct {
 // Edge's after chrome-extension.
 var storeTypes = map[string]storeType{
 	"aqua":     {typ: "aqua", pair: true},
-	"edge":     {typ: "edge-extension", lower: true},
+	"edge":     {typ: "edge-extension"},
 	"gentoo":   {typ: "ebuild", pair: true},
-	"homebrew": {typ: "brew", lower: true},
+	"homebrew": {typ: "brew"},
 	// A cask may share a formula's name; its tap tells the two apart.
-	"homebrew_cask":      {typ: "brew", namespace: "homebrew/cask", lower: true},
+	"homebrew_cask":      {typ: "brew", namespace: "homebrew/cask"},
+	"mozilla":            {typ: "firefox"},
 	"nixpkgs":            {typ: "nix"},
-	"openbsd":            {typ: "openbsd"}, // see splitOpenBSDFile
 	"powershell_gallery": {typ: "powershell"},
 }
 
 func (t storeType) render(name, version string) (string, bool) {
-	if t.lower {
-		name = asciiLower(name)
-	}
-	if t.typ == "openbsd" {
-		pkg, held := splitOpenBSDFile(name)
-		name, version = pkg, cmp.Or(version, held)
-	}
-	if !t.pair {
-		return renderPURL(t.typ, t.namespace, lastSegment(name), version, ""), true
-	}
-	first, second, found := strings.Cut(name, "/")
-	if !found || first == "" || second == "" || strings.Contains(second, "/") {
+	if t.pair && (strings.Count(name, "/") != 1 || strings.ContainsAny(name, "@?#")) {
 		return "", false
 	}
-	return renderPURL(t.typ, first, second, version, ""), true
+	return renderNamed(t.typ, t.namespace, name, version)
+}
+
+// renderNamed renders a store's name, whose parts before the last "/" are its
+// namespace, in place of the one given. It refuses a name with an empty part.
+func renderNamed(typ, namespace, name, version string) (string, bool) {
+	if slices.Contains(strings.Split(name, "/"), "") {
+		return "", false
+	}
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		namespace, name = name[:i], name[i+1:]
+	}
+	return renderPURL(typ, namespace, name, version, ""), true
 }
 
 // distroPURL is the purl-spec rendering of a distro registry key: the type, the
@@ -929,12 +938,20 @@ func misplacedVersion(qualifiers string) (rest, version string, ok bool) {
 // package is named that. A flavor stays with the version ("2.1p1-nbs"), since
 // it tells two builds of one version apart. version is "" when name holds none.
 func splitOpenBSDFile(name string) (pkg, version string) {
-	for i := strings.LastIndexByte(name, '/') + 2; i < len(name)-1; i++ {
+	for i := 1; i < len(name)-1; i++ {
 		if name[i] == '-' && purlDigit(name[i+1]) {
 			return name[:i], name[i+1:]
 		}
 	}
 	return name, ""
+}
+
+// samePart reports whether two parts of a PURL's path, escaped or not, say the
+// same thing.
+func samePart(a, b string) bool {
+	a, okA := unescapePURL(a)
+	b, okB := unescapePURL(b)
+	return okA && okB && a == b
 }
 
 // typeAlias is what another name for a type folds onto.
@@ -1010,7 +1027,10 @@ func canonicalizePURL(purl string) string {
 		}
 		tail = addQualifier(tail, alias.qualifier)
 	}
-	if typ == "openbsd" {
+	if group, artifact, ok := strings.Cut(path, "/"); ok && typ == "clojars" && samePart(group, artifact) {
+		path = artifact // Clojars writes a library whose group is its own name once
+	}
+	if typ == "openbsd" && !strings.Contains(path, "/") { // a port's directory is no package file
 		name, version := splitOpenBSDFile(path)
 		if decoded, ok := unescapePURL(version); ok && version != "" && !strings.HasPrefix(tail, "@") {
 			tail = "@" + escapePURL(decoded) + tail
@@ -1187,18 +1207,45 @@ func purlVersionIndex(body string) int {
 // lookup composed from them addresses the row the same PURL was ingested as.
 // Like VersionlessPURL it also understands the non-spec "?qualifiers@version"
 // ordering older composers emitted.
+//
+// The version comes back as its store writes it, "v2.12.0+incompatible", not as
+// a PURL spells it ("%2B"): producers that name a version beside the PURL write
+// it so, and the two must meet.
 func PURLVersion(fullPURL string) string {
 	body, quals, hasQuals := strings.Cut(fullPURL, "?")
 	if i := purlVersionIndex(body); i > 0 {
 		version, _, _ := strings.Cut(body[i+1:], "#")
-		return version
+		return DecodeVersion(version)
 	}
 	if hasQuals {
 		if i := strings.LastIndexByte(quals, '@'); i > 0 && !strings.ContainsAny(quals[i+1:], "=&/") {
-			return quals[i+1:]
+			return DecodeVersion(quals[i+1:])
 		}
 	}
 	return ""
+}
+
+// DecodeVersion undoes a PURL's percent-encoding of a version. A version that
+// is not validly encoded is returned as it is.
+func DecodeVersion(version string) string {
+	if decoded, ok := unescapePURL(version); ok {
+		return decoded
+	}
+	return version
+}
+
+// PURLWithVersion returns the canonical PURL of one release: base, a package
+// URL without a version, at version.
+func PURLWithVersion(base, version string) string {
+	if version == "" {
+		return base
+	}
+	body, quals, hasQuals := strings.Cut(base, "?")
+	body += "@" + escapePURL(version)
+	if hasQuals {
+		body += "?" + quals
+	}
+	return body
 }
 
 // cutQualifier removes the named qualifier from a PURL version/qualifier tail,

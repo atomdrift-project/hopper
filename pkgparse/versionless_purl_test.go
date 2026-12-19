@@ -55,10 +55,26 @@ func TestPURLVersion(t *testing.T) {
 		// A subpath trails the version rather than being part of it.
 		"pkg:golang/github.com/a/b@v1.2.3#sub/dir": "v1.2.3",
 		"pkg:golang/github.com/a/b#sub/dir":        "",
+		// As the store writes it, however the PURL spells it.
+		"pkg:golang/github.com/a/b@v4.4.0%2Bincompatible": "v4.4.0+incompatible",
+		"pkg:golang/github.com/a/b@v4.4.0+incompatible":   "v4.4.0+incompatible",
+		"pkg:npm/x@100%": "100%",
 	}
 	for in, want := range cases {
 		if got := PURLVersion(in); got != want {
 			t.Errorf("PURLVersion(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A name and a version put together make the PURL they were taken from.
+func TestPURLWithVersion(t *testing.T) {
+	for _, purl := range []string{
+		"pkg:npm/lodash@4.17.21", "pkg:npm/lodash", "pkg:golang/github.com/gofrs/uuid@v4.4.0%2Bincompatible",
+		"pkg:vscode-extension/redhat/java@1.54.0?repository_url=https:%2F%2Fopen-vsx.org", "pkg:alpm/arch/grub@2:2.16-1",
+	} {
+		if got := PURLWithVersion(VersionlessPURL(purl), PURLVersion(purl)); got != purl {
+			t.Errorf("PURLWithVersion of the halves of %q = %q", purl, got)
 		}
 	}
 }

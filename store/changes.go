@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+
+	"github.com/atomdrift-project/hopper/pkgparse"
 )
 
 // Change names a file whose served answer a commit changed: what a lookup of
@@ -156,7 +158,7 @@ func (st *Store) changes(ctx context.Context, why string, files []moved) ([]Chan
 		}
 		c.From, c.To = how[id].from, how[id].to
 		if strings.HasPrefix(name, "pkg:") && version != "" {
-			c.PURL = name + "@" + version
+			c.PURL = pkgparse.PURLWithVersion(name, version)
 		}
 		changes = append(changes, c)
 	}

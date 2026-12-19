@@ -197,6 +197,9 @@ var storePURLs = []struct{ store, name, version, want string }{
 	{"asdf", "nodejs", "", "pkg:asdf/nodejs"},
 	{"chocolatey", "git", "2.52.0", "pkg:chocolatey/git@2.52.0"},
 	{"cursor", "anthropic.claude-code", "2.1.313", "pkg:vscode-extension/anthropic/claude-code@2.1.313?repository_url=https:%2F%2Fmarketplace.cursorapi.com"},
+	{"clojars", "ring/ring-core", "1.9.0", "pkg:clojars/ring/ring-core@1.9.0"},
+	{"clojars", "ring/ring", "1.9.0", "pkg:clojars/ring@1.9.0"},
+	{"clojars", "ring", "1.9.0", "pkg:clojars/ring@1.9.0"},
 	{"edge", "odfafepnkmbhccpbejgmiehpchacaeak", "", "pkg:edge-extension/odfafepnkmbhccpbejgmiehpchacaeak"},
 	{"guru", "app-misc/ani-cli", "1.3.0", "pkg:ebuild/app-misc/ani-cli@1.3.0"},
 	{"hackage", "aeson", "2.1.0.0", "pkg:hackage/aeson@2.1.0.0"},
@@ -228,6 +231,41 @@ func TestStorePURLs(t *testing.T) {
 		}
 		if got := CanonicalizePURL(tt.want); got != tt.want {
 			t.Errorf("%s: %s is not canonical: %s", tt.store, tt.want, got)
+		}
+	}
+	// A port is its category and name, however many parts; a package is its name.
+	for _, tt := range []struct{ store, domain, name, want string }{
+		{"freebsd_source", "freebsd.org", "games/zoom", "pkg:freebsd/games/zoom"},
+		{"freebsd", "freebsd.org", "zoom", "pkg:freebsd/zoom"},
+		{"netbsd_source", "netbsd.org", "lang/go", "pkg:netbsd/lang/go"},
+		{"openbsd_source", "openbsd.org", "lang/python/3", "pkg:openbsd/lang/python/3"},
+		{"openbsd_source", "openbsd.org", "devel/libsigc++-2", "pkg:openbsd/devel/libsigc%2B%2B-2"},
+		{"homebrew", "brew.sh", "some-org/tap/wget", "pkg:brew/some-org/tap/wget"},
+	} {
+		if got, ok := SourcePURL(tt.store, tt.domain, tt.name, "", ""); !ok || got != tt.want {
+			t.Errorf("SourcePURL(%s, %s) = %q, %v; want %q", tt.store, tt.name, got, ok, tt.want)
+		}
+	}
+	// A name its store could not have names nothing, rather than its last part.
+	for _, tt := range []struct{ store, name string }{
+		{"conda", "channel/numpy"},
+		{"cran", "x/ggplot2"},
+		{"rubygems", "x/rails"},
+		{"crates", "x/serde"},
+		{"nuget", "x/Newtonsoft.Json"},
+		{"hackage", "x/aeson"},
+		{"pub", "x/http"},
+		{"snap", "a//b"},
+		{"snap", "/b"},
+		{"ollama", "a/b@1"},
+		{"ollama", "a/b?x"},
+		{"guru", "a/b@1"},
+		{"aqua", "a/b#x"},
+		{"chrome", "not-an-extension-id"},
+		{"cpan", "URI::PackageURL"},
+	} {
+		if got, ok := SourcePURL(tt.store, "", tt.name, "1", ""); ok {
+			t.Errorf("SourcePURL(%s, %q) = %q, want none", tt.store, tt.name, got)
 		}
 	}
 	// Half a two-part name is no name.

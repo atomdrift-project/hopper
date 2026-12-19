@@ -68,7 +68,8 @@ commands:
   respell            move names and sighting subjects stored under an older canonical spelling onto
                      today's (-types=github; look by default; -apply; once every writer spells the new way)
   repair-versions    correct releases stored with a digit-bearing name's tail glued on (3.0-4.7.0 for
-                     @girs/abi-3.0 4.7.0); look by default; -apply; -after resumes
+                     @girs/abi-3.0 4.7.0) or otherwise misread, and names that lost a part (Clojars groups,
+                     BSD port categories); look by default; -apply; -after resumes
   repair-feeds       restore the feeds walks overwrote with the package type on ruled uploads
                      (good/foraged-promote/scan/pkg/…); after the fixed walker; look by default; -apply
   drop-redundant     remove review/ copies of files already in their label's pool (pending/ or incoming/

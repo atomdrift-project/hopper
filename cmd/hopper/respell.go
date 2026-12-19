@@ -52,7 +52,7 @@ func cmdRespell(ctx context.Context) error {
 			merged++
 			how = " (merges)"
 		}
-		writeStdoutf("sighting  %s %s [%s] -> %s%s\n", g.Key.Source, g.Key.Subject, g.Key.Affected, g.To, how)
+		writeStdoutf("sighting  %s %s [%s] -> %s [%s]%s\n", g.Key.Source, g.Key.Subject, g.Key.Affected, g.To, g.Affected, how)
 	}
 	verb := "would move"
 	if *apply {

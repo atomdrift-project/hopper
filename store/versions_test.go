@@ -1,6 +1,7 @@
 package store
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -70,5 +71,86 @@ func TestRepairVersions(t *testing.T) {
 	}
 	if stale != "2-1.0.0" {
 		t.Errorf("stale fix wrote %q", stale)
+	}
+}
+
+// An OpenBSD package is a candidate whatever its version looks like, before and
+// after its name is respelled, and folding the name keeps the file.
+func TestRepairOpenBSDVersions(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	ingest(ctx, t, st, QueueNew,
+		Arrival{SHA256: digestOf("zoem"), Size: 100, Version: "166", Path: "good/zoem-11_166.tgz", Name: "pkg:openbsd/zoem"},
+		Arrival{SHA256: digestOf("curl"), Size: 100, Version: "8.10.1", Path: "good/curl-8.10.1.tgz", Name: "pkg:openbsd/curl"},
+		Arrival{SHA256: digestOf("lodash"), Size: 100, Version: "4.17.21", Path: "pending/lodash-4.17.21.tgz", Name: "pkg:npm/lodash"},
+	)
+	// As forager named them, which ingest no longer writes.
+	if _, err := st.pool.Exec(ctx, `UPDATE names SET name = 'pkg:openbsd/zoem-11_166' WHERE name = 'pkg:openbsd/zoem'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"pkg:openbsd/zoem-11_166", "pkg:openbsd/zoem"} {
+		rows, _, err := st.VersionCandidates(ctx, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 2 || rows[0].PURL != name || rows[0].Version != "166" {
+			t.Fatalf("candidates %+v, want zoem as %s, and curl", rows, name)
+		}
+		if _, err := st.Respell(ctx, []string{"openbsd"}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := column(t, st, `SELECT name FROM names WHERE name LIKE 'pkg:openbsd/%' ORDER BY name`); !slices.Equal(got, []string{"pkg:openbsd/curl", "pkg:openbsd/zoem"}) {
+		t.Errorf("names after respell: %q", got)
+	}
+}
+
+// A fix can move a file to its whole name: it then answers to claims on that
+// package and no longer to claims on the one it was merged into.
+func TestSetVersionsRenames(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	ingest(ctx, t, st, QueueNew,
+		Arrival{SHA256: digestOf("ours"), Size: 100, Name: "pkg:clojars/ring-core", Version: "1.9.0", Path: "pending/ring-ring-core-1.9.0.jar"},
+		Arrival{SHA256: digestOf("theirs"), Size: 100, Name: "pkg:clojars/ring-core", Version: "1.9.0", Path: "pending/evil-ring-core-1.9.0.jar"},
+	)
+	sight(ctx, t, st, "osv", "pkg:clojars/ring-core", "1.9.0")
+	sight(ctx, t, st, "osv", "pkg:clojars/evil/ring-core", "1.9.0")
+	rows, _, err := st.VersionCandidates(ctx, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixes []VersionFix
+	for _, r := range rows {
+		group := map[string]string{"pending/ring-ring-core-1.9.0.jar": "ring", "pending/evil-ring-core-1.9.0.jar": "evil"}[r.Path]
+		fixes = append(fixes, VersionFix{ID: r.ID, From: r.Version, To: r.Version, Name: "pkg:clojars/" + group + "/ring-core"})
+	}
+	if n, err := st.SetVersions(ctx, fixes); err != nil || n != 2 {
+		t.Fatalf("SetVersions = %d, %v; want 2 rows", n, err)
+	}
+	got := column(t, st, `SELECT n.name || ' ' || s.version || ' ' || s.cited FROM samples s JOIN names n ON n.id = s.name_id ORDER BY 1`)
+	if want := []string{"pkg:clojars/evil/ring-core 1.9.0 true", "pkg:clojars/ring/ring-core 1.9.0 false"}; !slices.Equal(got, want) {
+		t.Errorf("after the rename %q, want %q", got, want)
+	}
+}
+
+// Respell writes the releases a claim covers as samples write a version, and
+// the claim then names the file.
+func TestRespellDecodesAffected(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	const name = "pkg:golang/github.com/gofrs/uuid"
+	ingest(ctx, t, st, QueueNew, Arrival{SHA256: digestOf("uuid"), Size: 100, Name: name, Version: "v4.4.0+incompatible", Path: "pending/uuid.zip"})
+	if _, err := st.pool.Exec(ctx, `INSERT INTO sightings (source, subject, affected, first_seen) VALUES ('osv', $1, 'v4.4.0%2Bincompatible', now())`, name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Respell(ctx, []string{"golang"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := column(t, st, `SELECT affected FROM sightings`); !slices.Equal(got, []string{"v4.4.0+incompatible"}) {
+		t.Errorf("affected %q after respell", got)
+	}
+	if got := column(t, st, `SELECT cited::text FROM samples`); !slices.Equal(got, []string{"true"}) {
+		t.Errorf("cited %q: the claim does not name the file", got)
 	}
 }

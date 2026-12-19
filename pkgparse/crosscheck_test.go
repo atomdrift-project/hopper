@@ -263,13 +263,13 @@ func TestDifferentialCanonicalization(t *testing.T) {
 		"scoop", "spack", "winget",
 		"cask", "choco", "crates", "Cursor", "edge", "firefox-addon", "gentoo",
 		"go", "homebrew", "Homebrew-Cask", "mozilla", "nixpkgs", "packagist", "pip",
-		"openbsd", "portage", "PowerShellGallery", "psgallery", "rubygems", "wordpress-plugin",
+		"clojars", "freebsd", "openbsd", "portage", "PowerShellGallery", "psgallery", "rubygems", "wordpress-plugin",
 	}
 	paths := []string{
 		"lodash", "Left-Pad", "%40scope/pkg", "@scope/pkg",
 		"fedora/curl", "Fedora/Curl", "aur/yay", "AUR/Yay", "",
 		"Ruamel.Yaml", "Symfony/Console", "Ünicode-Ñame",
-		"curl-8.10.1", "ttyp0-2.1p1-nbs", "libsigc++-2", "-1", "a/b-1%2B2", "c-1+2",
+		"curl-8.10.1", "ttyp0-2.1p1-nbs", "libsigc++-2", "-1", "a/b-1%2B2", "c-1+2", "ring/ring", "a%2Bb/a+b",
 	}
 	versions := []string{"", "@1.0.0", "@1:0.47.4-4", "@1.2.3-1", "@"}
 	qualifiers := []string{
