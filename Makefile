@@ -69,12 +69,8 @@ help:
 	@echo "  make promote-replica        Turn the local replica into a standalone primary"
 	@echo "                              (writes must already be stopped; idempotent)"
 
-# sqlite_math_functions makes mattn/go-sqlite3 link -lm; SQLite 3.55.0+ calls
-# signbit() unconditionally, which lives in libm on FreeBSD.
-GO_BUILD_TAGS ?= sqlite_math_functions
-
 build:
-	CGO_ENABLED=1 go build -tags "$(GO_BUILD_TAGS)" -o hopper -ldflags="-s -w" ./cmd/hopper
+	CGO_ENABLED=1 go build -o hopper -ldflags="-s -w" ./cmd/hopper
 
 install-precommit:
 	cp scripts/pre-commit $(shell git rev-parse --git-path hooks)/pre-commit
@@ -96,7 +92,7 @@ test:
 		(cd "$(POSTDOC_DIR)" && cargo build --quiet --bin postdoc) && \
 		postdoc="$$(cd "$(POSTDOC_DIR)" && pwd)/target/debug/postdoc"; \
 	fi && \
-		HOPPER_TEST_PG_DSN="$$dsn" HOPPER_TEST_POSTDOC_BIN="$$postdoc" HOPPER_TEST_INTEGRATION=require go test -tags "$(GO_BUILD_TAGS)" ./...
+		HOPPER_TEST_PG_DSN="$$dsn" HOPPER_TEST_POSTDOC_BIN="$$postdoc" HOPPER_TEST_INTEGRATION=require go test ./...
 
 test-pg-stop:
 	scripts/test-pg.sh stop
