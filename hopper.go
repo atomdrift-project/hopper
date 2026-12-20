@@ -207,7 +207,7 @@ type SampleLocation struct {
 	Rel      string
 	Filename string
 	// Source records what INSERTED this row (not its collector feed, which is
-	// Feed). Collector direct-inserts are "forager"/"upload"; files hopper
+	// Feed). Files a collector reported are "forager"/"upload"; files hopper
 	// itself finds while walking the sample tree use SourceFilesystem.
 	Source    string
 	Feed      string
@@ -216,9 +216,8 @@ type SampleLocation struct {
 }
 
 // SourceFilesystem is the source of a top-level file the load walk found on
-// disk that no collector had inserted (e.g. the bespoke bad-feed corpora, which
-// write bytes and sidecars but do not direct-insert), as distinct from a
-// collector's direct insert ("forager") or an interactive upload ("upload").
+// disk that nothing had reported, as distinct from one a co-located collector
+// reported ("forager", see /v1/intake/placed) or an interactive upload ("upload").
 const SourceFilesystem = "fs"
 
 // WorkflowHealth summarizes freshness and queue state across the ingest →

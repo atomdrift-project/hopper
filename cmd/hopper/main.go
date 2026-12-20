@@ -818,7 +818,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		"data directory containing bad/, good/, sighted/, inconclusive/, dual-use/, incoming/, pending/, review/, or legacy pool subdirectories")
 	source := f.String("source", hopper.SourceFilesystem,
 		"source tag for top-level rows this walk inserts that no collector already recorded "+
-			"(default \"fs\"; forager direct-inserts its own rows as \"forager\")")
+			"(default \"fs\"; files reported to /v1/intake/placed are \"forager\")")
 	// Deprecated: serving never prunes, so that a partial mirror can't mark
 	// present-in-corpus files missing. Accepted (and ignored) so older unit
 	// files that still pass it keep booting.
@@ -1044,6 +1044,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		tracker:     tracker,
 		hopperStart: time.Now().UTC(),
 		extractSem:  make(chan struct{}, min(16, max(2, runtime.NumCPU()))),
+		placedSem:   make(chan struct{}, 1),
 		// Result ingestion is memory-bound (each store expands an envelope to
 		// several times its size), not CPU-bound, so cap it tighter than
 		// extraction: enough for steady throughput, low enough that a burst of
@@ -1687,12 +1688,12 @@ func recordReconcileDone(ctx context.Context, db stampStore, started time.Time) 
 
 const (
 	// ingestWalkInterval is how often the backstop walk re-scans the data dir
-	// for new files forager's direct-insert missed. After the first full pass
+	// for new files nothing reported to /v1/intake/placed. After the first full pass
 	// each walk is incremental (only files modified since the previous walk
 	// began), so it stays cheap.
 	//
-	// 1h rather than 30m (2026-08-23): this is a fallback for what direct-insert
-	// missed, not the ingestion path, so latency here costs nothing — while the
+	// 1h rather than 30m (2026-08-23): this is a fallback for what went
+	// unreported, not the ingestion path, so latency here costs nothing — while the
 	// enumeration competes for the publisher's disk with result-store index
 	// descents, which is the actual throughput constraint (worker stores are
 	// read-bound; see hopper.result_phase.seconds). Halving the walk rate halves
@@ -1880,6 +1881,7 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 	// by /v1/work/result, before any API handler can run.
 	if api != nil {
 		api.progress = &progress
+		api.hashes = cache
 		api.ready.Store(true)
 	}
 
@@ -1990,7 +1992,7 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 		}
 	}
 
-	// Periodic passes pick up files forager's direct-insert missed while workers
+	// Periodic passes pick up files forager did not report while workers
 	// analyze. Ingest walks are incremental (only files modified since the
 	// previous walk began) and skip reconcile, so they stay cheap; a slower full
 	// pass also reconciles pools. Both fire from one goroutine via select, so a
@@ -2807,8 +2809,7 @@ func isMarkerFile(name string) bool {
 // sidecar rather than sample content. The current naming is a hidden dotfile
 // (".<sha256>.sidecar.json"); the legacy form is a bare "<sha256>.json". Both
 // describe a sibling binary and must never be ingested as samples — forager
-// direct-inserts the real row, and on a disaster-recovery walk the binary
-// carries its own provenance.
+// reports the binary itself, which carries its own provenance.
 func isForagerSidecar(name string) bool {
 	if strings.HasSuffix(name, ".sidecar.json") {
 		return true
@@ -2955,13 +2956,13 @@ func hashFile(ctx context.Context, lp labeledPath, source string, cache *hashCac
 // artifact (if present) into the sample's provenance column and projects the
 // producer's claims into the scalar columns, the way the upload handler does
 // for the same record on the wire. This is how the bad-feed corpora forager
-// drops on disk without direct-inserting (virussign, malshare, and the rest)
+// drops on disk (virussign, malshare, and the rest)
 // get a feed, url, and domain: the path names the feed, but only the sidecar
 // knows where the bytes were fetched from. A claim the sidecar makes wins over
 // what the path parse guessed; a claim it does not make leaves the path's
 // answer in place. A missing or malformed sidecar is the common case and
 // silently changes nothing; the insert conflict clause preserves any
-// provenance a prior direct-insert already wrote.
+// provenance already stored.
 func attachSidecarProvenance(s *hopper.Sample, artifactPath string) {
 	data, err := os.ReadFile(artifactPath + sidecarSuffix)
 	if err != nil || !json.Valid(data) {
@@ -3100,7 +3101,7 @@ func inferWheelIdentity(s *hopper.Sample, filename string) {
 // (".<sha>.sidecar.json", or the legacy "<sha>.json"). The walk skips the
 // sidecar as its own sample (isForagerSidecar); reading it here is how its
 // metadata — most importantly the fetch URL — still reaches the binary's row
-// when forager isn't direct-inserting (and after a from-scratch DR walk).
+// (and after a from-scratch DR walk).
 //
 // Called while s.Path is still the absolute on-disk path (hashFile sets it
 // before runDir rewrites it to the stored relative path), so the

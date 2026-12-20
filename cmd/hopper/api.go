@@ -50,9 +50,12 @@ type apiServer struct {
 	resultSem       chan struct{}
 	workerResultSem chan struct{}
 	triageSem       chan struct{}
+	placedSem       chan struct{} // one reader of placed files; see handlePlaced
 	extractCache    *extractCache
 	// results is the verdict store; nil until the server is wired.
 	results *store.Store
+	// hashes is the walk's hash cache, nil when it is off. Set with progress.
+	hashes *hashCache
 	// fetchedURLs caps the new files an upload may add per fetched URL a day.
 	fetchedURLs   urlLimiter
 	traitsVersion atomic.Pointer[string]
@@ -851,7 +854,8 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 		// read goes with its write: llm_inputs is kept on the primary alone
 		// (not published), so the replica has none to serve.
 		clientWrites := []string{
-			"POST /v1/intake/upload", "POST /v1/intake/held", "POST /v1/intake/popular", "POST /v1/intake/leverage", "POST /v1/intake/oof-fp",
+			"POST /v1/intake/upload", "POST /v1/intake/placed", "POST /v1/intake/held",
+			"POST /v1/intake/popular", "POST /v1/intake/leverage", "POST /v1/intake/oof-fp",
 			"POST /v1/sightings", "POST /v1/sightings/attempted", "POST /v1/sightings/retract",
 			"POST /v1/acquisitions/claim", "POST /v1/acquisitions/finish", "POST /v1/acquisitions/release",
 			"POST /v1/triage/rulings", "POST /v1/triage/reports", "POST /v1/triage/appeals", "POST /v1/gauntlet/runs",
@@ -875,6 +879,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 	handle("PUT /v1/files/{sha256}/llm-input", s.handleSetLLMInput)
 	handle("GET /v1/files/{sha256}/llm-input", s.handleLLMInput)
 	handle("POST /v1/intake/upload", s.handleUpload)
+	handle("POST /v1/intake/placed", s.handlePlaced)
 	handle("POST /v1/intake/held", s.handleKnown)
 	handle("POST /v1/intake/popular", s.handlePopular)
 	handle("POST /v1/intake/leverage", s.handleLeverage)

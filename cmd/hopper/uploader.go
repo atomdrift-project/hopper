@@ -129,8 +129,8 @@ func sourceFeed(source, feed string) string {
 }
 
 // uploadSample builds the row for a stored upload. Source is always "upload"
-// (the trust-boundary marker, distinct from a co-located forager's trusted
-// "forager" direct-insert) and Label is always "unknown" — neither is taken
+// (the trust-boundary marker, distinct from the "forager" of files a co-located
+// forager reports to /v1/intake/placed) and Label is always "unknown" — neither is taken
 // from the producer. When provenance is present, its scalar claims fill the
 // descriptive columns and the finalized sidecar is preserved verbatim in the
 // provenance JSONB.

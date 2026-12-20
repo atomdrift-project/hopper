@@ -65,6 +65,7 @@ func TestReplicaWithoutRelayRefusesAllMutations(t *testing.T) {
 		{http.MethodPost, "/v1/work/heartbeat"},
 		{http.MethodPost, "/v1/work/result"},
 		{http.MethodPost, "/v1/intake/upload"},
+		{http.MethodPost, "/v1/intake/placed"},
 		{http.MethodPost, "/v1/intake/held"},
 		{http.MethodPost, "/v1/sightings"},
 		{http.MethodPost, "/v1/intake/popular"},
