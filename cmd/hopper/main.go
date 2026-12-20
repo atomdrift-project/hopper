@@ -2907,11 +2907,10 @@ func hashFile(ctx context.Context, lp labeledPath, source string, cache *hashCac
 		return hashResult{}, errTooLarge
 	}
 
-	dev, inode := fileStat(info)
-	ck := cacheKey{dev: dev, inode: inode, size: info.Size(), mtime: info.ModTime().UnixNano()}
+	ck := fileKey(info)
 	digest, inserted := lp.sha256, lp.inserted
 	if digest == "" && cache != nil {
-		digest, inserted, _ = cache.lookup(ctx, dev, inode, info.Size(), info.ModTime())
+		digest, inserted, _ = cache.lookup(ctx, ck)
 	}
 	if digest != "" {
 		if progress != nil {
@@ -2929,7 +2928,7 @@ func hashFile(ctx context.Context, lp labeledPath, source string, cache *hashCac
 		}
 		digest = hex.EncodeToString(h.Sum(nil))
 		if cache != nil {
-			cache.store(ctx, dev, inode, info.Size(), info.ModTime(), digest)
+			cache.store(ctx, ck, digest, false)
 		}
 	}
 

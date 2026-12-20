@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -21,9 +22,10 @@ import (
 // can. The walk itself is metadata: one directory listing per directory and
 // one lstat per file, which on the sample pools is served from the metadata
 // vdev rather than the disks holding the bytes. A file the hash cache knows
-// (same device, inode, size and mtime) is passed on without being opened. Only
-// a file the cache has never seen is read, by postdoc, to learn whether it is
-// a sample at all; those are batched so one postdoc run classifies many.
+// (same device, inode, size and mtime) is passed on without being opened, or
+// dropped if postdoc found it is not a sample. Only a file the cache has never
+// seen is read, by postdoc, to learn whether it is a sample at all; those are
+// batched so one postdoc run classifies many.
 //
 // Before this, every pass had cleave read every byte of every file to learn
 // its type: about 50 files a second on the HDD pools, so a full pass over the
@@ -182,9 +184,8 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 	// cleave's --newer-than compared whole seconds; keep its boundary so a file
 	// written in the cutoff's second is never skipped.
 	newerThan = newerThan.Truncate(time.Second)
-	unknown := &classifier{emit: emit}
+	files := &classifier{cache: cache, emit: emit}
 	var (
-		known           int64
 		skips           walkSkips
 		firstUnreadable error
 		firstNonUTF8    string
@@ -261,38 +262,23 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 			return nil
 		}
 		seen.Add(1)
-
-		lp := labeledPath{path: path, info: info}
-		if cache != nil {
-			dev, inode := fileStat(info)
-			lp.sha256, lp.inserted, _ = cache.lookup(ctx, dev, inode, info.Size(), info.ModTime())
-		}
-		switch {
-		case lp.sha256 != "":
-			known++
-		case info.Size() < minFileSize || info.Size() >= maxFileSize:
-			// hashFile turns these away and counts them; classifying one
-			// first would read it for nothing.
-		default:
-			if !unknown.add(ctx, lp) {
-				return ctx.Err()
-			}
-			return nil
-		}
-		if !emit(lp) {
+		if !files.offer(ctx, labeledPath{path: path, info: info}) {
 			return ctx.Err()
 		}
 		return nil
 	})
 	if walkErr == nil {
-		unknown.flush(ctx)
+		files.flush(ctx)
 	}
-	skips.unclassified = unknown.failed
+	skips.unclassified = files.failed
 
 	// A notice, not info: one line per pool per pass, and the only record of
-	// how long walks take on a host that keeps notices and worse.
-	slog.Log(ctx, levelNotice, "walked", "dir", dir, "files", seen.Load(), "known", known, "classified", unknown.classified,
-		"samples", unknown.samples, "unrecognized", unknown.classified-unknown.samples, "unclassified", skips.unclassified,
+	// how long walks take on a host that keeps notices and worse. known_samples
+	// and not_samples are what the hash cache answered; classified is what
+	// postdoc had to read.
+	slog.Log(ctx, levelNotice, "walked", "dir", dir, "files", seen.Load(), "known", files.known+files.notSamples,
+		"known_samples", files.known, "not_samples", files.notSamples, "classified", files.classified,
+		"samples", files.samples, "unrecognized", files.classified-files.samples, "unclassified", skips.unclassified,
 		"unreadable", skips.unreadable, "non_utf8", skips.nonUTF8, "incremental", !newerThan.IsZero(),
 		"elapsed", time.Since(start).Round(time.Millisecond))
 	if skips.unreadable > 0 {
@@ -310,26 +296,53 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 // costs little and its argv stays far inside ARG_MAX.
 const classifyBatch = 256
 
-// classifier gathers files the hash cache does not know and emits those
-// postdoc recognizes as samples, a batch at a time.
+// classifier emits the files that are samples: at once for those the hash
+// cache knows, and for the rest once postdoc has classified them, a batch at a
+// time. The answers postdoc gives go into the cache, so no file is classified
+// twice. cache may be nil, in which case every file is classified.
 type classifier struct {
-	emit                        func(labeledPath) bool
-	batch                       []labeledPath
-	classified, samples, failed int64 // failed: files in batches postdoc could not classify
+	cache *hashCache
+	emit  func(labeledPath) bool
+	batch []labeledPath
+	// known and notSamples are files the cache answered for; failed are files
+	// in batches postdoc could not classify.
+	known, notSamples, classified, samples, failed int64
 }
 
-// add queues lp, classifying the batch once it is full. It reports false when
-// the consumer has gone away.
-func (c *classifier) add(ctx context.Context, lp labeledPath) bool {
-	c.batch = append(c.batch, lp)
-	if len(c.batch) < classifyBatch {
-		return true
+// offer passes lp, whose info is set, on to emit or to postdoc. It reports
+// false when the consumer has gone away.
+func (c *classifier) offer(ctx context.Context, lp labeledPath) bool {
+	if c.cache != nil {
+		var known bool
+		lp.sha256, lp.inserted, known = c.cache.lookup(ctx, fileKey(lp.info))
+		if known && lp.sha256 == "" {
+			c.notSamples++
+			return true
+		}
 	}
-	return c.flush(ctx)
+	switch {
+	case lp.sha256 != "":
+		c.known++
+	case lp.info.Size() < minFileSize || lp.info.Size() >= maxFileSize:
+		// hashFile turns these away and counts them; classifying one first
+		// would read it for nothing.
+	default:
+		c.batch = append(c.batch, lp)
+		if len(c.batch) < classifyBatch {
+			return true
+		}
+		return c.flush(ctx)
+	}
+	return c.emit(lp)
 }
 
 // flush classifies the queued files and emits the samples among them. A batch
 // postdoc cannot classify is skipped and counted; the next walk retries it.
+//
+// postdoc lists the samples and is silent about the rest, including a file it
+// could not open. So a file is remembered as no sample only if hopper can open
+// it: one that was unreadable or gone is asked about again next walk, not
+// passed over for a month.
 func (c *classifier) flush(ctx context.Context) bool {
 	if len(c.batch) == 0 {
 		return true
@@ -353,7 +366,13 @@ func (c *classifier) flush(ctx context.Context) bool {
 	for _, lp := range c.batch {
 		t, ok := types[lp.path]
 		if !ok {
-			continue // not a sample
+			if c.cache != nil {
+				if f, err := os.Open(lp.path); err == nil {
+					f.Close() //nolint:errcheck,gosec // opened only to show it is readable
+					c.cache.storeNotSample(ctx, fileKey(lp.info))
+				}
+			}
+			continue
 		}
 		c.samples++
 		lp.fileType = t

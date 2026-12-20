@@ -60,9 +60,8 @@ func TestEnumerateClassifiesOnlyUnknownFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, inode := fileStat(info)
 	digest := strings.Repeat("ab", 32)
-	cache.store(ctx, dev, inode, info.Size(), info.ModTime(), digest)
+	cache.store(ctx, fileKey(info), digest, false)
 
 	runs := stubClassifier(t, func([]string) (map[string]string, error) {
 		return map[string]string{fresh: "elf"}, nil
@@ -83,6 +82,49 @@ func TestEnumerateClassifiesOnlyUnknownFiles(t *testing.T) {
 	}
 	if _, ok := got["junk.txt"]; ok || len(got) != 2 {
 		t.Errorf("emitted %v, want known.bin and fresh.bin: an unrecognized file is not a sample", got)
+	}
+}
+
+// A file postdoc does not recognize is not shown to it again, unless hopper
+// could not open it: postdoc is silent about a file it cannot read, which is
+// no answer.
+func TestEnumerateRemembersNonSamples(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	locked, readme, sample := filepath.Join(dir, "locked.txt"), filepath.Join(dir, "readme.txt"), filepath.Join(dir, "sample.bin")
+	for _, p := range []string{locked, readme, sample} {
+		mustWriteFile(t, p, []byte("sixteen bytes!!!"))
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o600) }) //nolint:errcheck // lets TempDir clean up
+	if f, err := os.Open(locked); err == nil {
+		f.Close() //nolint:errcheck // read-only
+		t.Skip("a file without permissions is still readable here (root)")
+	}
+	cache, err := openHashCache(ctx, filepath.Join(t.TempDir(), "hashcache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cache.close(ctx) })
+	runs := stubClassifier(t, func([]string) (map[string]string, error) {
+		return map[string]string{sample: "elf"}, nil
+	})
+
+	for range 2 {
+		got, _, err := walkAll(t, dir, time.Time{}, cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := got["sample.bin"]; !ok || len(got) != 1 {
+			t.Errorf("emitted %v, want sample.bin alone", got)
+		}
+	}
+	// walkAll does not hash what it emits, so the sample is asked about again.
+	want := [][]string{{locked, readme, sample}, {locked, sample}}
+	if len(*runs) != 2 || !slices.Equal((*runs)[0], want[0]) || !slices.Equal((*runs)[1], want[1]) {
+		t.Errorf("postdoc asked about %v, want %v", *runs, want)
 	}
 }
 
@@ -193,8 +235,7 @@ func TestEnumerateClassifyFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, inode := fileStat(info)
-	cache.store(ctx, dev, inode, info.Size(), info.ModTime(), strings.Repeat("cd", 32))
+	cache.store(ctx, fileKey(info), strings.Repeat("cd", 32), false)
 
 	stubClassifier(t, func([]string) (map[string]string, error) { return nil, errors.New("postdoc fell over") })
 	got, skips, err := walkAll(t, dir, time.Time{}, cache)

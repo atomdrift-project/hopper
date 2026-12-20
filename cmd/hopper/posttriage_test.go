@@ -942,13 +942,22 @@ func TestHandleTriageMovesAndFlips(t *testing.T) {
 		t.Fatalf("InsertSample: %v", err)
 	}
 
-	api := &apiServer{results: db.st, dataRoot: root, tracker: newWorkerTracker()}
+	cache, err := openHashCache(ctx, filepath.Join(t.TempDir(), "hash.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.close(ctx)
+	api := &apiServer{results: db.st, dataRoot: root, tracker: newWorkerTracker(), hashes: cache}
 
 	resp := callTriage(t, api, triageRequest{Verdicts: []triageVerdict{{SHA256: sha, Verdict: "good"}}})
 	if resp.Moved != 1 || resp.Failed != 0 {
 		t.Fatalf("moved=%d failed=%d, results=%+v", resp.Moved, resp.Failed, resp.Results)
 	}
 	wantRel := filepath.Join("good", "mislabeled-bad", "foo.bin")
+	// The walk will find the moved file already known and catalogued.
+	if got, inserted, _ := cache.lookup(ctx, fileKey(mustStat(t, filepath.Join(root, wantRel)))); got != sha || !inserted {
+		t.Errorf("hash cache at the new path = %q, inserted %v; want %s, inserted", got, inserted, sha)
+	}
 	if got := resp.Results[0].NewPath; got != wantRel {
 		t.Fatalf("new path = %q, want %q", got, wantRel)
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,9 +26,10 @@ import (
 //
 //	POST /v1/intake/placed  {"path": ["incoming/forager/...", ...]} → {"recorded", "new", "skipped"}
 //
-// The request carries names and nothing else. hopper reads each file and the
-// sidecar beside it exactly as the walk does, so neither a digest nor a label
-// is ever taken on the caller's word, and both ways in write the same row.
+// The request carries names and nothing else. hopper classifies and reads each
+// file and the sidecar beside it exactly as the walk does, so neither a
+// digest, a type nor a label is ever taken on the caller's word, and both ways
+// in write the same row.
 
 const (
 	// maxPlacedBatch is one insert batch, for the reason loadBatchSize gives.
@@ -55,8 +57,9 @@ type placedResponse struct {
 // /v1/intake/held does, so it cannot hold up the files beside it.
 //
 // Posting again is harmless, so a collector can retry until it hears back, and
-// a retry is cheap: the hash cache remembers what the first try read. The walk
-// shares that cache, so it does not read these files again either.
+// a retry is cheap: the hash cache remembers what the first try learned,
+// including which files are not samples. The walk shares that cache, so it
+// does not read these files again either.
 func (s *apiServer) handlePlaced(w http.ResponseWriter, r *http.Request) {
 	if s.results == nil {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
@@ -89,22 +92,32 @@ func (s *apiServer) handlePlaced(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
-	samples := make([]*hopper.Sample, 0, len(req.Path))
+	var found []labeledPath
+	files := &classifier{cache: s.hashes, emit: func(lp labeledPath) bool {
+		found = append(found, lp)
+		return true
+	}}
 	for _, rel := range req.Path {
-		if r.Context().Err() != nil {
-			break // the caller is gone; record what has been read
-		}
-		sample, err := s.placedSample(r.Context(), rel)
+		lp, err := s.placedFile(rel)
 		if err != nil {
-			// A file already moved on, or too small to classify, is ordinary.
-			level := slog.LevelWarn
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, errTooSmall) {
-				level = slog.LevelDebug
-			}
-			slog.Log(r.Context(), level, "placed file skipped", "path", snippet([]byte(rel), 512), "error", err)
+			placedSkipped(r.Context(), rel, err)
 			continue
 		}
-		samples = append(samples, sample)
+		if !files.offer(r.Context(), lp) {
+			break // the caller is gone; record what has been read
+		}
+	}
+	files.flush(r.Context())
+	samples := make([]*hopper.Sample, 0, len(found))
+	for _, lp := range found {
+		hr, err := hashFile(r.Context(), lp, placedSource, s.hashes, nil)
+		rel, relErr := filepath.Rel(s.dataRoot, lp.path)
+		if err = cmp.Or(err, relErr); err != nil {
+			placedSkipped(r.Context(), lp.path, err)
+			continue
+		}
+		hr.sample.Path = filepath.ToSlash(rel)
+		samples = append(samples, hr.sample)
 	}
 
 	// Detached: a caller that hangs up must not waste the files already read.
@@ -127,45 +140,51 @@ func (s *apiServer) handlePlaced(w http.ResponseWriter, r *http.Request) {
 	resp := placedResponse{Recorded: len(samples), New: got.New, Skipped: len(req.Path) - len(samples)}
 	slog.InfoContext(ctx, "placed files recorded", "received", len(req.Path), "recorded", resp.Recorded,
 		"new", resp.New, "queued", got.Queued, "skipped", resp.Skipped,
+		"not_samples", files.notSamples+files.classified-files.samples, "unclassified", files.failed,
 		"elapsed", time.Since(start).Round(time.Millisecond), "remote", r.RemoteAddr)
 	writeTriageJSON(w, resp)
 }
 
-// placedSample reads the file at rel as the walk would. It answers only for a
+// placedSkipped logs a file left out of a placed batch. One already moved on,
+// or too small to classify, is ordinary.
+func placedSkipped(ctx context.Context, name string, err error) {
+	level := slog.LevelWarn
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errTooSmall) {
+		level = slog.LevelDebug
+	}
+	slog.Log(ctx, level, "placed file skipped", "path", snippet([]byte(name), 512), "error", err)
+}
+
+// placedFile finds the file at rel as the walk would. It answers only for a
 // regular file under incoming/forager, reached without following a symlink, so
 // a caller can neither file something from a labelled pool nor have hopper read
 // outside the data root.
-func (s *apiServer) placedSample(ctx context.Context, rel string) (*hopper.Sample, error) {
+func (s *apiServer) placedFile(rel string) (labeledPath, error) {
 	if !strings.HasPrefix(rel, uploadDirForager+"/") || path.Clean(rel) != rel ||
 		!utf8.ValidString(rel) || strings.ContainsRune(rel, 0) {
-		return nil, errors.New("not a clean path under " + uploadDirForager)
+		return labeledPath{}, errors.New("not a clean path under " + uploadDirForager)
 	}
 	abs := filepath.Join(s.dataRoot, filepath.FromSlash(rel))
 	if notASample(abs) {
-		return nil, errors.New("named as metadata or staging, not a sample")
+		return labeledPath{}, errors.New("named as metadata or staging, not a sample")
 	}
 	root, err := filepath.EvalSymlinks(s.dataRoot)
 	if err != nil {
-		return nil, err
+		return labeledPath{}, err
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return nil, err
+		return labeledPath{}, err
 	}
 	if resolved != filepath.Join(root, filepath.FromSlash(rel)) {
-		return nil, errors.New("reached through a symlink")
+		return labeledPath{}, errors.New("reached through a symlink")
 	}
 	info, err := os.Lstat(abs)
 	if err != nil {
-		return nil, err
+		return labeledPath{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
+		return labeledPath{}, errors.New("not a regular file")
 	}
-	hr, err := hashFile(ctx, labeledPath{path: abs, label: "unknown", info: info}, placedSource, s.hashes, nil)
-	if err != nil {
-		return nil, err
-	}
-	hr.sample.Path = rel
-	return hr.sample, nil
+	return labeledPath{path: abs, label: "unknown", info: info}, nil
 }

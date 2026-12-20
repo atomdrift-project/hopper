@@ -282,16 +282,16 @@ func TestHashCacheHitMiss(t *testing.T) {
 	samplePath := filepath.Join(t.TempDir(), "sample.bin")
 	mustWriteFile(t, samplePath, []byte("hello world 123"))
 	info := mustStat(t, samplePath)
-	dev, ino := fileStat(info)
+	k := fileKey(info)
 
 	// Miss on empty cache.
-	if _, _, ok := c.lookup(t.Context(), dev, ino, info.Size(), info.ModTime()); ok {
+	if _, _, ok := c.lookup(t.Context(), k); ok {
 		t.Fatal("expected cache miss on empty cache")
 	}
 
 	// Store and hit.
-	c.store(t.Context(), dev, ino, info.Size(), info.ModTime(), "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234")
-	sha, _, ok := c.lookup(t.Context(), dev, ino, info.Size(), info.ModTime())
+	c.store(t.Context(), k, "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234", false)
+	sha, _, ok := c.lookup(t.Context(), k)
 	if !ok {
 		t.Fatal("expected cache hit after store")
 	}
@@ -300,12 +300,16 @@ func TestHashCacheHitMiss(t *testing.T) {
 	}
 
 	// Miss on different size.
-	if _, _, ok := c.lookup(t.Context(), dev, ino, info.Size()+1, info.ModTime()); ok {
+	bigger := k
+	bigger.size++
+	if _, _, ok := c.lookup(t.Context(), bigger); ok {
 		t.Fatal("expected cache miss for different size")
 	}
 
 	// Miss on different mtime.
-	if _, _, ok := c.lookup(t.Context(), dev, ino, info.Size(), info.ModTime().Add(1)); ok {
+	touched := k
+	touched.mtime++
+	if _, _, ok := c.lookup(t.Context(), touched); ok {
 		t.Fatal("expected cache miss for different mtime")
 	}
 }
@@ -318,7 +322,7 @@ func TestHashCachePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openHashCache: %v", err)
 	}
-	c.store(t.Context(), 42, 999, 1024, fixedTime(), "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234")
+	c.store(t.Context(), cacheKey{dev: 42, inode: 999, size: 1024, mtime: fixedTime().UnixNano()}, "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234", false)
 	c.close(t.Context())
 
 	// Reopen and verify the entry survived.
@@ -328,7 +332,7 @@ func TestHashCachePersistence(t *testing.T) {
 	}
 	defer c2.close(t.Context())
 
-	sha, _, ok := c2.lookup(t.Context(), 42, 999, 1024, fixedTime())
+	sha, _, ok := c2.lookup(t.Context(), cacheKey{dev: 42, inode: 999, size: 1024, mtime: fixedTime().UnixNano()})
 	if !ok {
 		t.Fatal("expected cache hit after reopen")
 	}
@@ -348,7 +352,7 @@ func TestHashCachePersistenceWithHighBitIdentifiers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.store(t.Context(), dev, inode, 2048, fixedTime(), want)
+	c.store(t.Context(), cacheKey{dev: dev, inode: inode, size: 2048, mtime: fixedTime().UnixNano()}, want, false)
 	c.close(t.Context())
 
 	c, err = openHashCache(t.Context(), dbPath)
@@ -356,7 +360,7 @@ func TestHashCachePersistenceWithHighBitIdentifiers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.close(t.Context())
-	got, _, ok := c.lookup(t.Context(), dev, inode, 2048, fixedTime())
+	got, _, ok := c.lookup(t.Context(), cacheKey{dev: dev, inode: inode, size: 2048, mtime: fixedTime().UnixNano()})
 	if !ok || got != want {
 		t.Fatalf("high-bit cache lookup = %q, %v; want %q, true", got, ok, want)
 	}
@@ -369,7 +373,7 @@ func TestHashCacheRetainsBatchAfterCanceledFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.store(t.Context(), 7, 11, 4096, fixedTime(), want)
+	c.store(t.Context(), cacheKey{dev: 7, inode: 11, size: 4096, mtime: fixedTime().UnixNano()}, want, false)
 
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -381,7 +385,7 @@ func TestHashCacheRetainsBatchAfterCanceledFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.close(t.Context())
-	got, _, ok := c.lookup(t.Context(), 7, 11, 4096, fixedTime())
+	got, _, ok := c.lookup(t.Context(), cacheKey{dev: 7, inode: 11, size: 4096, mtime: fixedTime().UnixNano()})
 	if !ok || got != want {
 		t.Fatalf("cache lookup after retry = %q, %v; want %q, true", got, ok, want)
 	}
@@ -405,8 +409,8 @@ func TestHashCacheConcurrent(t *testing.T) {
 		wg.Go(func() {
 			ino := uint64(i)
 			sha := fmt.Sprintf("%064x", i)
-			c.store(t.Context(), 1, ino, 100, fixedTime(), sha)
-			got, _, ok := c.lookup(t.Context(), 1, ino, 100, fixedTime())
+			c.store(t.Context(), cacheKey{dev: 1, inode: ino, size: 100, mtime: fixedTime().UnixNano()}, sha, false)
+			got, _, ok := c.lookup(t.Context(), cacheKey{dev: 1, inode: ino, size: 100, mtime: fixedTime().UnixNano()})
 			if !ok {
 				t.Errorf("miss for inode %d after store", ino)
 				return

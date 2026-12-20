@@ -103,6 +103,7 @@ func TestPlacedRecordsWithoutWalk(t *testing.T) {
 // Only a sample under incoming/forager, reached without a symlink, is
 // recorded, and a path that is not one does not hold up the rest.
 func TestPlacedSkipsWhatItMustNotRecord(t *testing.T) {
+	useTestClassifier(t)
 	api, db := walkAPI(t)
 	root := t.TempDir()
 	api.dataRoot = root
@@ -149,6 +150,49 @@ func TestPlacedSkipsWhatItMustNotRecord(t *testing.T) {
 	}
 	if len(paths) != 1 || paths[0] != good {
 		t.Errorf("recorded %q, want only %q", paths, good)
+	}
+}
+
+// A placed file is classified as the walk would: one postdoc does not
+// recognize is not recorded, and the walk that follows asks postdoc about
+// neither file.
+func TestPlacedRecordsOnlySamples(t *testing.T) {
+	ctx := t.Context()
+	api, db := walkAPI(t)
+	cache, err := openHashCache(ctx, filepath.Join(t.TempDir(), "hash.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.close(ctx)
+	root := t.TempDir()
+	api.dataRoot, api.hashes = root, cache
+	const sample, notes = "incoming/forager/bazaar/ab/dropper.exe", "incoming/forager/bazaar/ab/notes.txt"
+	sha := placeFile(t, root, sample, []byte("a dropper bazaar served us"), "bazaar", "https://bazaar.abuse.ch/x")
+	placeFile(t, root, notes, []byte("just some words, nothing more"), "bazaar", "https://bazaar.abuse.ch/y")
+	runs := stubClassifier(t, func([]string) (map[string]string, error) {
+		return map[string]string{filepath.Join(root, filepath.FromSlash(sample)): "pe"}, nil
+	})
+
+	if got, want := postPlaced(t, api, sample, notes), (placedResponse{Recorded: 1, New: 1, Skipped: 1}); got != want {
+		t.Errorf("placed = %+v, want %+v", got, want)
+	}
+
+	loadAll(ctx, func() {}, nil, newWorkerTracker(), api, cache,
+		[]struct{ dir, label string }{{filepath.Join(root, "incoming"), "unknown"}}, "harvest", 1, false, 0, "", nil, 0, false, false)
+	if len(*runs) != 1 {
+		t.Errorf("postdoc ran %d times, want once: the walk had nothing left to ask (%v)", len(*runs), *runs)
+	}
+	var paths []string
+	if err := db.pool.QueryRow(ctx, `SELECT array_agg(l.path) FROM locations l JOIN samples s ON s.id = l.sample_id
+		WHERE s.sha256 = decode($1, 'hex')`, sha).Scan(&paths); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.pool.QueryRow(ctx, `SELECT count(*) FROM locations`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || len(paths) != 1 || paths[0] != sample {
+		t.Errorf("%d locations, the sample's %q; want the sample's alone", n, paths)
 	}
 }
 

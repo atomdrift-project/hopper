@@ -24,33 +24,56 @@ type cacheKey struct {
 	mtime int64 // UnixNano
 }
 
-// cacheEntry stores the SHA256 and whether the sample has been inserted into the
-// samples DB. The inserted flag lets the scan skip batch inserts for files that
-// haven't changed since the last successful run.
+// fileKey is the cache key of the file info describes.
+func fileKey(info os.FileInfo) cacheKey {
+	dev, inode := fileStat(info)
+	return cacheKey{dev: dev, inode: inode, size: info.Size(), mtime: info.ModTime().UnixNano()}
+}
+
+// cacheEntry is what the cache knows of one file: its digest and whether the
+// catalog holds the sample, or that postdoc found it is not a sample at all.
+// The inserted flag lets the walk skip batch inserts for files that haven't
+// changed since the last successful run.
 type cacheEntry struct {
 	sha256   [32]byte
 	inserted bool
+	// notSampleAt is when postdoc found the file is not a sample, in Unix
+	// seconds; zero for a sample. Remembering it spares every full walk from
+	// reading the millions of files in the pools that are not samples.
+	notSampleAt int64
 }
 
-// hashCache is a SQLite-persisted, memory-resident cache mapping file identity → sha256.
-// On open it bulk-loads all rows into a map; lookups are O(1) with no I/O.
-// New entries are buffered and flushed to SQLite in batches.
+// hashCache is a SQLite-persisted cache mapping file identity → sha256.
+// Entries the walk still has work for live in memory, so most lookups do no
+// I/O; the rest, files already catalogued or found not to be samples, are
+// served from SQLite once written there, keeping memory proportional to
+// pending work rather than to the corpus. New entries are buffered and
+// flushed to SQLite in batches.
 type hashCache struct {
-	db      *sql.DB
-	mem     map[cacheKey]cacheEntry // dev+inode+size+mtime → sha256 + inserted flag
-	dirty   []dirtyEntry            // new entries pending write
+	db *sql.DB
+	// mem holds the entries not yet inserted, and every entry until the flush
+	// that writes it commits: an entry SQLite does not have yet must still be
+	// found, or the walk reads the file again.
+	mem     map[cacheKey]cacheEntry
+	dirty   []dirtyEntry // entries pending write, oldest first
 	mu      sync.Mutex
 	flushMu sync.Mutex
 	queued  atomic.Bool
 }
 
 type dirtyEntry struct {
-	key      cacheKey
-	sha256   [32]byte
-	inserted bool
+	key   cacheKey
+	entry cacheEntry
 }
 
 const writeBatchSize = 5000
+
+// notSampleRecheck is how long postdoc's word that a file is not a sample
+// stands before the walk asks again, since a postdoc that learns a new file
+// type turns some of them into samples. Each file waits this long plus up to
+// as long again, spread by inode, so the millions one full walk finds come due
+// across a month instead of all in one walk.
+const notSampleRecheck = 30 * 24 * time.Hour
 
 // openHashCache opens (or creates) a hash cache at the given path and
 // preloads all entries into memory for O(1) lookups.
@@ -74,9 +97,11 @@ func openHashCache(ctx context.Context, path string) (*hashCache, error) {
 		}
 		return nil, fmt.Errorf("hashcache: create table: %w", err)
 	}
-	// Migration: add inserted column. Fails harmlessly if it already exists.
+	// Migrations: each fails harmlessly once its column exists.
 	//nolint:errcheck,gosec // ALTER TABLE fails harmlessly if column already exists.
 	db.ExecContext(ctx, `ALTER TABLE hash_cache ADD COLUMN inserted INTEGER NOT NULL DEFAULT 0`)
+	//nolint:errcheck,gosec // ALTER TABLE fails harmlessly if column already exists.
+	db.ExecContext(ctx, `ALTER TABLE hash_cache ADD COLUMN not_sample_at INTEGER NOT NULL DEFAULT 0`)
 
 	c := &hashCache{db: db, mem: make(map[cacheKey]cacheEntry)}
 	if err := c.load(ctx); err != nil {
@@ -89,12 +114,12 @@ func openHashCache(ctx context.Context, path string) (*hashCache, error) {
 }
 
 // load reads non-inserted cache rows into memory for fast lookup. Already-
-// inserted entries (the vast majority at scale) stay in SQLite and are
-// queried on demand, keeping memory usage proportional to pending work
-// rather than total dataset size.
+// inserted entries and files that are not samples (the vast majority at scale)
+// stay in SQLite and are queried on demand, keeping memory usage proportional
+// to pending work rather than total dataset size.
 func (c *hashCache) load(ctx context.Context) error {
 	rows, err := c.db.QueryContext(ctx,
-		`SELECT dev, inode, size, mtime, sha256 FROM hash_cache WHERE inserted = 0`)
+		`SELECT dev, inode, size, mtime, sha256 FROM hash_cache WHERE inserted = 0 AND not_sample_at = 0`)
 	if err != nil {
 		return fmt.Errorf("hashcache: load: %w", err)
 	}
@@ -128,60 +153,75 @@ func (c *hashCache) load(ctx context.Context) error {
 	return rows.Err()
 }
 
-// lookup checks the in-memory cache first (non-inserted entries), then
-// falls back to a SQLite query for already-inserted entries. Safe for
-// concurrent use.
-func (c *hashCache) lookup(ctx context.Context, dev, inode uint64, size int64, mtime time.Time) (sha256Hex string, inserted bool, ok bool) {
-	k := cacheKey{dev: dev, inode: inode, size: size, mtime: mtime.UnixNano()}
+// lookup reports what the cache knows of the file k names. ok is false when
+// it knows nothing; a hit with an empty sha256Hex is a file postdoc found is
+// not a sample, until notSampleRecheck passes. A caller that only wants a
+// digest can test sha256Hex alone and treat that answer as a miss. The
+// in-memory map is checked first, then SQLite, which holds every entry the
+// map has let go. Safe for concurrent use.
+func (c *hashCache) lookup(ctx context.Context, k cacheKey) (sha256Hex string, inserted bool, ok bool) {
 	c.mu.Lock()
-	e, memOK := c.mem[k]
+	e, ok := c.mem[k]
 	c.mu.Unlock()
-	if memOK {
-		return hex.EncodeToString(e.sha256[:]), e.inserted, true
+	if !ok {
+		err := c.db.QueryRowContext(ctx,
+			`SELECT sha256, not_sample_at FROM hash_cache WHERE dev = ? AND inode = ? AND size = ? AND mtime = ?`,
+			sqliteID(k.dev), sqliteID(k.inode), k.size, k.mtime).Scan(&sha256Hex, &e.notSampleAt)
+		if err != nil {
+			return "", false, false
+		}
+		if e.notSampleAt == 0 {
+			// The map keeps every entry not yet inserted, so one SQLite
+			// alone holds is catalogued.
+			return sha256Hex, true, true
+		}
 	}
-
-	// Fall back to SQLite for inserted entries not loaded into memory.
-	var shaHex string
-	err := c.db.QueryRowContext(ctx,
-		`SELECT sha256 FROM hash_cache WHERE dev = ? AND inode = ? AND size = ? AND mtime = ?`,
-		sqliteID(dev), sqliteID(inode), size, k.mtime).Scan(&shaHex)
-	if err != nil {
-		return "", false, false
+	if e.notSampleAt != 0 {
+		recheck := notSampleRecheck + time.Duration(k.inode%30)*24*time.Hour
+		return "", false, time.Since(time.Unix(e.notSampleAt, 0)) < recheck
 	}
-	return shaHex, true, true
+	return hex.EncodeToString(e.sha256[:]), e.inserted, true
 }
 
-// store adds an entry to the in-memory cache and dirty buffer.
-// Flushes to SQLite when the buffer reaches writeBatchSize.
-func (c *hashCache) store(ctx context.Context, dev, inode uint64, size int64, mtime time.Time, sha256Hex string) {
-	k := cacheKey{dev: dev, inode: inode, size: size, mtime: mtime.UnixNano()}
+// store records the digest of the file k names. inserted says the catalog
+// already holds the sample, as it does for bytes hopper has just moved.
+func (c *hashCache) store(ctx context.Context, k cacheKey, sha256Hex string, inserted bool) {
 	var sha [32]byte
 	if _, err := hex.Decode(sha[:], []byte(sha256Hex)); err != nil {
 		slog.Warn("hashcache: decode digest", "error", err)
 		return
 	}
+	c.put(ctx, k, cacheEntry{sha256: sha, inserted: inserted})
+}
 
+// storeNotSample records that postdoc found the file k names is not a sample.
+func (c *hashCache) storeNotSample(ctx context.Context, k cacheKey) {
+	c.put(ctx, k, cacheEntry{notSampleAt: time.Now().Unix()})
+}
+
+// put adds an entry to the in-memory cache and the dirty buffer, flushing to
+// SQLite when the buffer reaches writeBatchSize.
+func (c *hashCache) put(ctx context.Context, k cacheKey, e cacheEntry) {
 	c.mu.Lock()
-	c.mem[k] = cacheEntry{sha256: sha}
-	c.dirty = append(c.dirty, dirtyEntry{key: k, sha256: sha})
+	c.mem[k] = e
+	c.dirty = append(c.dirty, dirtyEntry{key: k, entry: e})
 	shouldFlush := len(c.dirty) >= writeBatchSize
 	c.mu.Unlock()
-
 	if shouldFlush {
 		c.requestFlush(ctx)
 	}
 }
 
 // markInserted marks cache entries as successfully inserted into the samples DB.
-// The flag is persisted on the next flush so future startups can skip re-inserting.
-// Entries are removed from the in-memory map since they'll be served from
-// SQLite on subsequent lookups, keeping memory proportional to pending work.
+// The flag is persisted on the next flush so future startups can skip re-inserting;
+// that flush also lets the entries go from memory, since SQLite then serves them.
 func (c *hashCache) markInserted(ctx context.Context, keys []cacheKey) {
 	c.mu.Lock()
 	for _, k := range keys {
-		if e, ok := c.mem[k]; ok && !e.inserted {
-			c.dirty = append(c.dirty, dirtyEntry{key: k, sha256: e.sha256, inserted: true})
-			delete(c.mem, k)
+		if e, ok := c.mem[k]; ok && !e.inserted && e.notSampleAt == 0 {
+			e.inserted = true
+			c.mem[k] = e
+			c.dirty = append(c.dirty, dirtyEntry{key: k, entry: e})
 		}
 	}
 	shouldFlush := len(c.dirty) >= writeBatchSize
@@ -223,7 +263,7 @@ func (c *hashCache) flush(ctx context.Context) {
 		return
 	}
 	stmt, err := tx.PrepareContext(ctx,
-		`INSERT OR REPLACE INTO hash_cache (dev, inode, size, mtime, sha256, inserted) VALUES (?, ?, ?, ?, ?, ?)`)
+		`INSERT OR REPLACE INTO hash_cache (dev, inode, size, mtime, sha256, inserted, not_sample_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil {
 			slog.Warn("hashcache: rollback after prepare failure", "error", rollbackErr)
@@ -237,13 +277,20 @@ func (c *hashCache) flush(ctx context.Context) {
 			slog.Warn("hashcache: close statement", "error", closeErr)
 		}
 	}()
-	for _, e := range batch {
-		ins := 0
-		if e.inserted {
+	for _, d := range batch {
+		// A file that is not a sample has no digest. It is written as
+		// inserted, which keeps it out of every load, so a hopper that
+		// predates not_sample_at reads it back as a miss, never as a sample
+		// with an empty digest.
+		sha, ins := hex.EncodeToString(d.entry.sha256[:]), 0
+		if d.entry.notSampleAt != 0 {
+			sha = ""
+		}
+		if d.entry.inserted || d.entry.notSampleAt != 0 {
 			ins = 1
 		}
 		if _, execErr := stmt.ExecContext(ctx,
-			sqliteID(e.key.dev), sqliteID(e.key.inode), e.key.size, e.key.mtime, hex.EncodeToString(e.sha256[:]), ins); execErr != nil {
+			sqliteID(d.key.dev), sqliteID(d.key.inode), d.key.size, d.key.mtime, sha, ins, d.entry.notSampleAt); execErr != nil {
 			if rollbackErr := tx.Rollback(); rollbackErr != nil {
 				slog.Warn("hashcache: rollback after write failure", "error", rollbackErr)
 			}
@@ -255,7 +302,17 @@ func (c *hashCache) flush(ctx context.Context) {
 	if err := tx.Commit(); err != nil {
 		c.requeue(batch)
 		slog.Warn("hashcache: commit", "error", err)
+		return
 	}
+	// SQLite answers for these now. Let go of each unless a newer entry for
+	// the same file has replaced it meanwhile.
+	c.mu.Lock()
+	for _, d := range batch {
+		if (d.entry.inserted || d.entry.notSampleAt != 0) && c.mem[d.key] == d.entry {
+			delete(c.mem, d.key)
+		}
+	}
+	c.mu.Unlock()
 }
 
 // requeue restores a failed batch ahead of entries accumulated while it was

@@ -611,6 +611,15 @@ func (s *apiServer) relocateTriaged(ctx context.Context, verdict triageVerdict, 
 		res.Status, res.Error = "error", "move location did not record destination"
 		return res
 	}
+	// The destination holds the bytes catalogued under sha, and the catalog
+	// now records it there. Most moves cross datasets and so make a new inode,
+	// which the walk would otherwise classify and hash: two full reads of a
+	// file whose answer is already known.
+	if s.hashes != nil {
+		if info, err := os.Lstat(newAbs); err == nil && info.Mode().IsRegular() {
+			s.hashes.store(ctx, fileKey(info), sha, true)
+		}
+	}
 	res.BytesFreed = result.BytesFreed
 	res.SourceRemoved = result.SourceRemoved
 	res.Status = "moved"
