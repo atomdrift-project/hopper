@@ -61,6 +61,12 @@ func TestFeedDefaultFPRAndOverride(t *testing.T) {
 			if name == "wide marker" && (row.FiresAt == nil || *row.FiresAt != 32767) {
 				t.Errorf("marker did not round trip: %v", row.FiresAt)
 			}
+			if name == "calibrated default" && (row.Cutoff == nil || *row.Cutoff != 3000) {
+				t.Errorf("calibrated default cutoff = %v, want 3000", row.Cutoff)
+			}
+			if name == "legacy cutoff" && row.Cutoff != nil {
+				t.Errorf("legacy cutoff = %v, want nil", row.Cutoff)
+			}
 		}
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("FPR %v %s: got %v, want %v", tc.fpr, tc.class, got, tc.want)
@@ -108,6 +114,9 @@ func TestDefaultFPRRaiseUsesIndependentMemberDecision(t *testing.T) {
 	_, raised := raise(ctx, t, st, "archive")
 	if len(raised.By) != 1 || !reflect.DeepEqual(raised.By[0].SHA256, digestOf("promoted")) {
 		t.Fatalf("dependency raisers = %+v, want promoted", raised.By)
+	}
+	if raised.By[0].Cutoff == nil || *raised.By[0].Cutoff != 3000 {
+		t.Fatalf("dependency raiser cutoff = %v, want 3000", raised.By[0].Cutoff)
 	}
 }
 

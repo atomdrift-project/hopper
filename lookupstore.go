@@ -118,7 +118,8 @@ func answerFromStore(
 	for range raised.By {
 		why = append(why, RaisedDetected)
 	}
-	for _, c := range raised.Cited {
+	for i := range raised.Cited {
+		c := &raised.Cited[i]
 		if level, ok := Convicts(SightingsOfStore(c.Sightings), c.Version); ok {
 			r := c.Raiser
 			r.FiresAt = &level
@@ -134,7 +135,7 @@ func answerFromStore(
 	rec.RaiseBy(raised)
 	out.FiresAt = rec.FiresAt
 	for i, r := range raised.By {
-		lr := LookupRaiser{FiresAt: r.FiresAt, Kind: r.Kind, Name: r.Name, Version: r.Version, Path: r.Path, Why: why[i]}
+		lr := LookupRaiser{FiresAt: r.FiresAt, Cutoff: r.Cutoff, Kind: r.Kind, Name: r.Name, Version: r.Version, Path: r.Path, Why: why[i]}
 		if len(r.SHA256) > 0 {
 			d := hex.EncodeToString(r.SHA256)
 			lr.SHA256 = &d

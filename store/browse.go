@@ -550,6 +550,7 @@ type FeedRow struct {
 	CreatedAt time.Time
 	ScannedAt time.Time // zero for a member that was never scanned alone
 	FiresAt   *int      // atomscan's level
+	Cutoff    *uint16   // model's recommended hostile cutoff, when known
 	MLProb    *float64  // the model's probability, when it gave one
 	LLMConf   *float64  // the interpreter's confidence, when it read the file
 	Name      string
@@ -669,6 +670,10 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 		var atom summary
 		if len(sum) > 0 && json.Unmarshal(sum, &atom) == nil {
 			r.Reason, r.Top, r.Mol, r.Shape = atom.Reason, atom.Top, atom.Mol, atom.Shape
+			r.Cutoff = atom.Cutoff
+			if r.Cutoff == nil {
+				r.Cutoff = atom.DefaultFPR
+			}
 		}
 		var in struct {
 			Conf   *float64 `json:"conf"`

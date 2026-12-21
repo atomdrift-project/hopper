@@ -103,6 +103,31 @@ func TestHandleSightingsJSONArrayAndNDJSON(t *testing.T) {
 	}
 }
 
+// A NUL, which Postgres text cannot hold, used to fail the whole batch: one
+// claim quoting an indicator carved from a binary kept a feed from storing
+// anything. It is dropped from free text, and a row with one in its identity
+// is refused alone.
+func TestHandleSightingsNUL(t *testing.T) {
+	api, st, _ := verdictAPI(t)
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	rec := postSightings(t, api, "application/json",
+		`[{"source":"wormsign","subject":"`+sha+`","note":"c2 http://www.iec.ch\u0000\u0000 (suspicious)","filename":"a\u0000.js"},`+
+			`{"source":"wormsign","subject":"pkg:npm/evil\u0000","affected":"1.0.0"}]`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	m, err := st.Sightings(t.Context(), []string{sha, "pkg:npm/evil"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m[sha]; len(got) != 1 || got[0].Note != "c2 http://www.iec.ch (suspicious)" || got[0].FileName != "a.js" {
+		t.Errorf("stored %+v, want one sighting with the NULs dropped", got)
+	}
+	if got := m["pkg:npm/evil"]; len(got) != 0 {
+		t.Errorf("stored %+v under a subject that held a NUL", got)
+	}
+}
+
 func TestHandleSightingsBadJSON(t *testing.T) {
 	api, _, _ := verdictAPI(t)
 

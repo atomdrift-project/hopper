@@ -21,6 +21,8 @@ const (
 type Raiser struct {
 	// FiresAt is the raiser's own level, as in Record.
 	FiresAt *int
+	// Cutoff is the raiser's model recommended hostile cutoff, when known.
+	Cutoff *uint16
 	// Kind is dependency, command or url_fetch for a reference, member for a
 	// contained file.
 	Kind string
@@ -128,6 +130,7 @@ func (st *Store) Raise(ctx context.Context, id int64) (*Raised, error) {
 // raiserRow is a [Raiser] as raiseSQL spells it.
 type raiserRow struct {
 	FiresAt *int
+	Cutoff  *uint16
 	Kind    string
 	Name    string
 	Version string
@@ -140,7 +143,7 @@ func (r *raiserRow) raiser() Raiser {
 	if r.Digest != "" {
 		digest, _ = hex.DecodeString(r.Digest) //nolint:errcheck // encode(…, 'hex') wrote it
 	}
-	return Raiser{FiresAt: r.FiresAt, Kind: r.Kind, Name: r.Name, Version: r.Version, Path: r.Path, SHA256: digest}
+	return Raiser{FiresAt: r.FiresAt, Cutoff: r.Cutoff, Kind: r.Kind, Name: r.Name, Version: r.Version, Path: r.Path, SHA256: digest}
 }
 
 // citedRow is a sighting and the raiser it names.
@@ -172,21 +175,28 @@ func hostileSQL(alias string) string {
   THEN ` + defaultClassSQL(alias, "") + ` ELSE ` + alias + `.class END) = 'hostile'`
 }
 
+// verdictCutoffSQL extracts the recorded hostile cutoff from a verdicts row
+// aliased v, preferring "cutoff" over the earlier "default_fpr" spelling.
+const verdictCutoffSQL = `coalesce(
+	CASE WHEN jsonb_typeof(v.summary->'cutoff') = 'number' THEN (v.summary->>'cutoff')::int END,
+	CASE WHEN jsonb_typeof(v.summary->'default_fpr') = 'number' THEN (v.summary->>'default_fpr')::int END
+)`
+
 // hostileTargets selects the hostile files that the reference r resolves to,
 // by the rule on [Store.Raise]. scanner is atomscan's id, as the query spells it.
 func hostileTargets(scanner string) string {
 	verdict := ` JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = ` + scanner + ` AND ` + raiseHostile
-	return `SELECT s.id, s.sha256, v.fires_at
+	return `SELECT s.id, s.sha256, v.fires_at, ` + verdictCutoffSQL + ` AS cutoff
 					FROM samples s` + verdict + `
 					WHERE r.kind <> 'url_fetch' AND s.name_id = r.name_id AND s.version = r.version AND ` + raiseLabel + `
 					UNION ALL
-					SELECT s.id, s.sha256, v.fires_at
+					SELECT s.id, s.sha256, v.fires_at, ` + verdictCutoffSQL + ` AS cutoff
 					FROM (SELECT id, sha256, label FROM samples
 					      WHERE r.kind = 'url_fetch' AND name_id = r.name_id AND version = r.version
 					      ORDER BY id DESC LIMIT 1) s` + verdict + `
 					WHERE ` + raiseLabel + `
 					UNION ALL
-					SELECT s.id, s.sha256, v.fires_at
+					SELECT s.id, s.sha256, v.fires_at, ` + verdictCutoffSQL + ` AS cutoff
 					FROM samples s` + verdict + `
 					WHERE s.sha256 = r.fetched AND ` + raiseLabel
 }
@@ -228,12 +238,12 @@ var raiseSQL = `WITH RECURSIVE walk (id, depth) AS (
 // probe per reference, whatever the size of the tables. As a plain join the
 // planner may scan every release instead.
 var raisingRefs = `SELECT hit.kind::text AS "Kind", n.name AS "Name", hit.version AS "Version",
-			encode(hit.sha256, 'hex') AS "Digest", hit.fires_at AS "FiresAt" FROM (
-		SELECT r.kind, r.name_id, r.version, h.sha256, h.fires_at
+			encode(hit.sha256, 'hex') AS "Digest", hit.fires_at AS "FiresAt", hit.cutoff AS "Cutoff" FROM (
+		SELECT r.kind, r.name_id, r.version, h.sha256, h.fires_at, h.cutoff
 		FROM (SELECT name_id, version, kind, fetched FROM refs WHERE sample_id = $1
 		      ORDER BY name_id, version, kind LIMIT $3) r
 		CROSS JOIN LATERAL (
-			SELECT x.sha256, x.fires_at FROM (
+			SELECT x.sha256, x.fires_at, x.cutoff FROM (
 				` + hostileTargets("$2") + `
 			) x WHERE x.id <> $1 LIMIT 1) h
 		ORDER BY r.name_id, r.version, r.kind
@@ -247,7 +257,7 @@ var raisingRefs = `SELECT hit.kind::text AS "Kind", n.name AS "Name", hit.versio
 // the archives holding it are read, never those of everything walked on the
 // way down. A member reached through several archives gets one of its paths.
 var raisingMembers = `SELECT 'member' AS "Kind", coalesce(n.name, '') AS "Name", h.version AS "Version",
-		encode(h.sha256, 'hex') AS "Digest", h.fires_at AS "FiresAt", coalesce((
+		encode(h.sha256, 'hex') AS "Digest", h.fires_at AS "FiresAt", h.cutoff AS "Cutoff", coalesce((
 		WITH RECURSIVE up (file, path, depth) AS (
 			SELECT h.id, NULL::text, 0
 			UNION ALL
@@ -259,7 +269,7 @@ var raisingMembers = `SELECT 'member' AS "Kind", coalesce(n.name, '') AS "Name",
 				ORDER BY c.parent_id LIMIT 1) k
 			WHERE up.file <> $1 AND up.depth <= $6)
 		SELECT path FROM up WHERE file = $1 LIMIT 1), '') AS "Path"
-	FROM (SELECT s.id, s.name_id, s.version, s.sha256, v.fires_at
+	FROM (SELECT s.id, s.name_id, s.version, s.sha256, v.fires_at, ` + verdictCutoffSQL + ` AS cutoff
 		FROM verdicts v JOIN samples s ON s.id = v.sample_id
 		WHERE v.scanner_id = $2 AND ` + raiseHostile + ` AND v.sample_id = ANY (ARRAY(SELECT id FROM reach)) AND ` + raiseLabel + `
 		ORDER BY s.sha256

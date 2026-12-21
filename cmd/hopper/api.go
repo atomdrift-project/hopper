@@ -2777,22 +2777,38 @@ func (s *apiServer) handleSightings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sightings := make([]hopper.Sighting, len(reqs))
+	// Postgres text cannot hold NUL, and one such row failed the whole batch on
+	// every retry: wormsign quotes indicators carved out of binaries, and one
+	// URL came with its padding (2026-12-20). A NUL means nothing in free text,
+	// so it is dropped there; a row naming its source, subject or claim with
+	// one is refused, since dropping it there could file the claim under
+	// another identity.
+	text := strings.NewReplacer("\x00", "")
+	sightings := make([]hopper.Sighting, 0, len(reqs))
+	var refused int
 	for i := range reqs {
 		req := &reqs[i]
+		if strings.ContainsRune(req.Source+req.Relayer+req.Subject+req.Operator+req.Affected+req.Claim, 0) {
+			refused++
+			continue
+		}
 		subject := req.Subject
 		// Normalize a sha256 subject to lowercase to match stored digests; a PURL
 		// is left verbatim. AddSightings drops anything that is neither.
 		if validSHA256(strings.ToLower(subject)) {
 			subject = strings.ToLower(subject)
 		}
-		sightings[i] = hopper.Sighting{
-			Source: req.Source, Subject: subject, URL: req.URL, Note: req.Note,
+		sightings = append(sightings, hopper.Sighting{
+			Source: req.Source, Subject: subject, URL: text.Replace(req.URL), Note: text.Replace(req.Note),
 			Relayer: req.Relayer, Operator: req.Operator, Affected: req.Affected,
-			Claim: hopper.SightingClaim(req.Claim), FileName: req.FileName, Handle: req.Handle,
+			Claim: hopper.SightingClaim(req.Claim), FileName: text.Replace(req.FileName), Handle: text.Replace(req.Handle),
 			Basis:       sightingBasis(req.Basis),
 			PublishedAt: parseSightingTime(req.PublishedAt),
-		}
+		})
+	}
+	if refused > 0 {
+		slog.WarnContext(r.Context(), "sightings refused: NUL in an identity field",
+			"refused", refused, "received", len(reqs), "remote", r.RemoteAddr)
 	}
 
 	// backfill=1 marks a source's walk of its history: its claims are dated

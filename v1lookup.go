@@ -115,6 +115,7 @@ const (
 type LookupRaiser struct {
 	SHA256  *string `json:"sha256,omitempty"`
 	FiresAt *int    `json:"fires_at"`
+	Cutoff  *uint16 `json:"cutoff,omitempty"`
 	// Kind is dependency, command or url_fetch for a reference, member for a
 	// file the artifact holds.
 	Kind    string `json:"kind"`
