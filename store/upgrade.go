@@ -39,6 +39,9 @@ func (st *Store) Upgrade(ctx context.Context) error {
 	if err := st.describedIdentity(ctx); err != nil {
 		return fmt.Errorf("store: upgrade: %w", err)
 	}
+	if err := st.sightingRecords(ctx); err != nil {
+		return fmt.Errorf("store: upgrade: %w", err)
+	}
 	// 2026-11-27: the queue read from its newest end, what QueueDescribe
 	// remembers, the LLM inputs it hands out, and the scans its sweep walks.
 	for _, step := range []struct{ name, ddl string }{
@@ -211,6 +214,27 @@ func (st *Store) describedIdentity(ctx context.Context) error {
 		return fmt.Errorf("descriptions.identity: %w", err)
 	}
 	slog.InfoContext(ctx, "store: upgrade: added", "column", "descriptions.identity")
+	return nil
+}
+
+// sightingRecords gives the ledger its record column (2026-12-21): the
+// document each claim was made in, NULL for every row written before. A
+// nullable column without a default is added without rewriting the table.
+// The column is last, so a table altered and one created alike match
+// schema.sql; a logical replica gains it from scripts/replica/replica-heal.sh.
+func (st *Store) sightingRecords(ctx context.Context) error {
+	var missing bool
+	if err := st.pool.QueryRow(ctx, `SELECT to_regclass('sightings') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_attribute
+		WHERE attrelid = to_regclass('sightings') AND attname = 'record' AND NOT attisdropped)`).Scan(&missing); err != nil {
+		return fmt.Errorf("sightings.record: %w", err)
+	}
+	if !missing {
+		return nil
+	}
+	if _, err := st.pool.Exec(ctx, `ALTER TABLE sightings ADD COLUMN record jsonb COMPRESSION lz4`); err != nil {
+		return fmt.Errorf("sightings.record: %w", err)
+	}
+	slog.InfoContext(ctx, "store: upgrade: added", "column", "sightings.record")
 	return nil
 }
 

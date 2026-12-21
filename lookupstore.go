@@ -361,6 +361,13 @@ func addSightingsToStore(ctx context.Context, st *store.Store, sightings []Sight
 			Subject: g.Subject, Affected: g.Affected, URL: g.URL, Note: g.Note, FileName: g.FileName,
 			Handle: g.Handle, Claim: string(g.Claim), Basis: string(g.Basis),
 		}
+		if g.Record != nil {
+			record, err := json.Marshal(g.Record)
+			if err != nil {
+				return 0, fmt.Errorf("sighting record: %w", err)
+			}
+			rows[i].Record = string(record)
+		}
 		if backfill || backlog[g.Source] {
 			rows[i].FirstSeen = backdated(g.PublishedAt)
 		}

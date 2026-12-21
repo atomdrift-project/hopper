@@ -27,6 +27,10 @@ type Sighting struct {
 	Handle      string
 	Claim       string
 	Basis       string
+	// Record is the JSON document the claim was made in, empty when none was
+	// kept. AddSightings writes it; no reader here returns it, and the rows
+	// readers serve as JSON leave it out.
+	Record string `json:"-"`
 }
 
 // ledgerRows bounds the rows read for one lookup: the citations of the file,
@@ -101,9 +105,10 @@ func (st *Store) AddSightings(ctx context.Context, rows []Sighting) (int, error)
 		return 0, nil
 	}
 	n := len(rows)
-	src, subj, url, note, op, aff, claim, file, handle, basis, relayer :=
+	src, subj, url, note, op, aff, claim, file, handle, basis, relayer, record :=
 		make([]string, n), make([]string, n), make([]string, n), make([]string, n), make([]string, n),
-		make([]string, n), make([]string, n), make([]string, n), make([]string, n), make([]string, n), make([]string, n)
+		make([]string, n), make([]string, n), make([]string, n), make([]string, n), make([]string, n), make([]string, n),
+		make([]string, n)
 	published, seeded := make([]*time.Time, n), make([]*time.Time, n)
 	for i := range rows {
 		g := &rows[i]
@@ -119,31 +124,36 @@ func (st *Store) AddSightings(ctx context.Context, rows []Sighting) (int, error)
 			basis[i] = "predicted"
 		}
 		src[i], url[i], note[i], op[i], aff[i] = g.Source, g.URL, g.Note, g.Operator, g.Affected
-		claim[i], file[i], handle[i], relayer[i] = g.Claim, g.FileName, g.Handle, g.Relayer
+		claim[i], file[i], handle[i], relayer[i], record[i] = g.Claim, g.FileName, g.Handle, g.Relayer, g.Record
 		if !g.PublishedAt.IsZero() {
 			t := g.PublishedAt.UTC()
 			published[i] = &t
 		}
 	}
-	// Taken in key order, so two writers of the same rows cannot deadlock.
+	// Taken in key order, so two writers of the same rows cannot deadlock. A
+	// row without a record keeps the one stored: a writer that keeps no
+	// documents must not erase another's.
 	rowsOut, err := st.pool.Query(ctx, `INSERT INTO sightings
-			(source, subject, url, note, operator, affected, claim, filename, handle, basis, relayer, published_at, first_seen)
-		SELECT src, subj, u, n, op, aff, cl, fn, h, bas, relay, pub, coalesce(seed, now())
+			(source, subject, url, note, operator, affected, claim, filename, handle, basis, relayer, published_at, first_seen, record)
+		SELECT src, subj, u, n, op, aff, cl, fn, h, bas, relay, pub, coalesce(seed, now()), nullif(rec, '')::jsonb
 		FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
-		            $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::timestamptz[], $13::timestamptz[])
-			AS t(src, subj, u, n, op, aff, cl, fn, h, bas, relay, pub, seed)
+		            $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::timestamptz[], $13::timestamptz[],
+		            $14::text[])
+			AS t(src, subj, u, n, op, aff, cl, fn, h, bas, relay, pub, seed, rec)
 		ORDER BY src, subj, aff
 		ON CONFLICT (source, subject, affected) DO UPDATE
 			SET url = EXCLUDED.url, note = EXCLUDED.note, operator = EXCLUDED.operator, claim = EXCLUDED.claim,
 			    filename = EXCLUDED.filename, handle = EXCLUDED.handle, basis = EXCLUDED.basis,
 			    relayer = EXCLUDED.relayer, published_at = EXCLUDED.published_at,
-			    first_seen = least(sightings.first_seen, EXCLUDED.first_seen)
+			    first_seen = least(sightings.first_seen, EXCLUDED.first_seen),
+			    record = coalesce(EXCLUDED.record, sightings.record)
 			WHERE (sightings.url, sightings.note, sightings.operator, sightings.claim, sightings.filename,
 			       sightings.handle, sightings.basis, sightings.relayer, sightings.published_at)
 			  IS DISTINCT FROM (EXCLUDED.url, EXCLUDED.note, EXCLUDED.operator, EXCLUDED.claim, EXCLUDED.filename,
 			                    EXCLUDED.handle, EXCLUDED.basis, EXCLUDED.relayer, EXCLUDED.published_at)
 			   OR EXCLUDED.first_seen < sightings.first_seen
-		RETURNING subject, affected`, src, subj, url, note, op, aff, claim, file, handle, basis, relayer, published, seeded)
+			   OR (EXCLUDED.record IS NOT NULL AND EXCLUDED.record IS DISTINCT FROM sightings.record)
+		RETURNING subject, affected`, src, subj, url, note, op, aff, claim, file, handle, basis, relayer, published, seeded, record)
 	if err != nil {
 		return 0, fmt.Errorf("store: add sightings: %w", err)
 	}

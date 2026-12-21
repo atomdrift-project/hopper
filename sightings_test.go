@@ -1,6 +1,7 @@
 package hopper
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -80,6 +81,29 @@ func TestPrepareSightingsDedupesBatch(t *testing.T) {
 	}
 	if got[0].URL != "https://a/1" {
 		t.Errorf("first occurrence did not win: URL = %q", got[0].URL)
+	}
+}
+
+// A document that cannot be kept is dropped and its claim kept.
+func TestPrepareSightingsDropsBadRecords(t *testing.T) {
+	good := &SightingRecord{Format: "osv.v1", Raw: json.RawMessage(`{"id":"MAL-1"}`)}
+	huge := json.RawMessage(`"` + strings.Repeat("x", MaxSightingRecordBytes) + `"`)
+	got, err := PrepareSightings([]Sighting{
+		{Source: "osv", Subject: "pkg:npm/a", Record: good},
+		{Source: "osv", Subject: "pkg:npm/b", Record: &SightingRecord{Format: "osv.v1", Raw: json.RawMessage(`not json`)}},
+		{Source: "osv", Subject: "pkg:npm/c", Record: &SightingRecord{Raw: json.RawMessage(`{}`)}},
+		{Source: "osv", Subject: "pkg:npm/d", Record: &SightingRecord{Format: "osv.v1", Raw: huge}},
+	}, "test")
+	if err != nil || len(got) != 4 {
+		t.Fatalf("prepared %d (%v), want every claim", len(got), err)
+	}
+	if got[0].Record != good {
+		t.Error("a good document was dropped")
+	}
+	for _, g := range got[1:] {
+		if g.Record != nil {
+			t.Errorf("%s kept a document it should not: %s", g.Subject, g.Record.Raw[:min(20, len(g.Record.Raw))])
+		}
 	}
 }
 

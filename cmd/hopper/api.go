@@ -2593,16 +2593,21 @@ func (s *apiServer) handleKnown(w http.ResponseWriter, r *http.Request) {
 // at most this size; the store upserts each request in its own transaction.
 const maxSightingsBatch = 50000
 
-// maxSightingBody bounds the request body. Each record is small (a source, a
-// subject, an optional url + note); this leaves generous headroom per row.
+// maxSightingBody bounds the request body. Most rows are small (a source, a
+// subject, an optional url + note); a row carrying its source's document is
+// a few kilobytes, so a writer sending documents sends fewer rows a request.
 const maxSightingBody = maxSightingsBatch * 1024
 
 type sightingRequest struct {
-	Source  string `json:"source"`
-	Relayer string `json:"relayer"`
-	Subject string `json:"subject"`
-	URL     string `json:"url"`
-	Note    string `json:"note"`
+	// Record is the document the source made the claim in. Optional; one
+	// that is not JSON or exceeds hopper.MaxSightingRecordBytes is dropped and
+	// the claim kept (hopper.PrepareSightings).
+	Record  *hopper.SightingRecord `json:"record,omitempty"`
+	Source  string                 `json:"source"`
+	Relayer string                 `json:"relayer"`
+	Subject string                 `json:"subject"`
+	URL     string                 `json:"url"`
+	Note    string                 `json:"note"`
 	// The rest are optional, so a producer that predates them keeps working:
 	// an omitted claim is malicious (what every row meant before the column
 	// existed) and an omitted operator falls back to the source's family.
@@ -2804,6 +2809,7 @@ func (s *apiServer) handleSightings(w http.ResponseWriter, r *http.Request) {
 			Claim: hopper.SightingClaim(req.Claim), FileName: text.Replace(req.FileName), Handle: text.Replace(req.Handle),
 			Basis:       sightingBasis(req.Basis),
 			PublishedAt: parseSightingTime(req.PublishedAt),
+			Record:      req.Record,
 		})
 	}
 	if refused > 0 {

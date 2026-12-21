@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"os"
@@ -646,6 +647,10 @@ const (
 // FirstSeen is when the claim entered OUR world, which for those feeds is the
 // only date that exists, and is what "reported in the last 48 hours" means.
 type Sighting struct {
+	// Record is the document the source made the claim in, kept so what is
+	// fetched because of the claim can carry it as provenance. Nil when the
+	// writer kept none. Acquirers read it; lookups never do.
+	Record *SightingRecord `json:",omitempty"`
 	// FirstSeen is when the claim entered our world. Set by the store; a
 	// writer cannot backdate it, except that a source's first BULK import is
 	// backdated rather than stamped now — see AddSightings. Ignored on write.
@@ -698,6 +703,22 @@ type Sighting struct {
 	// staleness Operator already accepts and heals the same way. Empty reads as
 	// [BasisPredicted]; see [Basis.Firsthand].
 	Basis Basis
+}
+
+// MaxSightingRecordBytes bounds a sighting's document. A source's document
+// about one claim is an advisory or a list entry, a few kilobytes; the bound
+// keeps a million-row ledger from carrying whole feeds. A larger document is
+// dropped and the claim kept.
+const MaxSightingRecordBytes = 64 << 10
+
+// SightingRecord is the document a source made a claim in: the source's own
+// JSON for that one claim (Raw), the shape it has (Format, e.g. "osv.v1"),
+// and the endpoint it came from (URL). It becomes the feed record of the
+// provenance of whatever is fetched because of the claim.
+type SightingRecord struct {
+	Format string          `json:"format"`
+	URL    string          `json:"url,omitempty"`
+	Raw    json.RawMessage `json:"raw"`
 }
 
 // sightingFamilies maps sighting sources that repackage a shared upstream
@@ -846,10 +867,17 @@ func PrepareSightings(s []Sighting, relayer string) ([]Sighting, error) {
 	// (SQLSTATE 21000).
 	seen := make(map[[3]string]struct{}, len(s))
 	valid := s[:0:0]
+	var dropped int
 	for i := range s {
 		x := s[i]
 		if x.Relayer == "" {
 			x.Relayer = relayer
+		}
+		// A document that is not JSON, names no shape, or is too large to
+		// keep costs the claim nothing: the claim stands without it.
+		if r := x.Record; r != nil && (r.Format == "" || len(r.Raw) > MaxSightingRecordBytes || !json.Valid(r.Raw)) {
+			x.Record = nil
+			dropped++
 		}
 		// A producer may supply an exact versioned PURL directly. The ledger
 		// keys package identity on its version-less base, so preserve the
@@ -892,6 +920,10 @@ func PrepareSightings(s []Sighting, relayer string) ([]Sighting, error) {
 		}
 		seen[key] = struct{}{}
 		valid = append(valid, x)
+	}
+	if dropped > 0 {
+		slog.Warn("sightings: documents dropped: empty format, not JSON, or over the bound",
+			"dropped", dropped, "rows", len(s), "relayer", relayer, "max_bytes", MaxSightingRecordBytes)
 	}
 	return valid, nil
 }

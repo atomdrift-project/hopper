@@ -435,6 +435,11 @@ CREATE TABLE sightings (
 	handle       text NOT NULL DEFAULT '',
 	published_at timestamptz,
 	attempted_at timestamptz,
+	-- The document the source made the claim in ({"format","url","raw"}),
+	-- which an acquirer puts in the provenance of what it fetches; NULL when
+	-- the writer kept none. Only acquirers read it, and TOAST keeps it out of
+	-- the rows lookups scan.
+	record       jsonb COMPRESSION lz4,
 	PRIMARY KEY (subject, source, affected)
 );
 -- The sighted queues read claims newest first, digests and packages apart.
