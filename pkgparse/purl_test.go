@@ -44,6 +44,15 @@ func TestSourcePURLIdentity(t *testing.T) {
 		{"github bare name", "github_repo", "github.com", "norepo", "", false},
 		{"github extra segments", "github_repo", "github.com", "a/b/c", "", false},
 
+		// A repository on any other forge: pkg:git/<host>/<path>, the host
+		// lowercased and the path as the forge spells it.
+		{"gitlab repo", "git_repo", "gitlab.com", "GitLab.com/smartpay993/Demo", "pkg:git/gitlab.com/smartpay993/Demo", true},
+		{"gitlab subgroup", "git_repo", "gitlab.com", "gitlab.com/group/sub/project", "pkg:git/gitlab.com/group/sub/project", true},
+		{"sourcehut", "git_repo", "sr.ht", "git.sr.ht/~sircmpwn/scdoc", "pkg:git/git.sr.ht/~sircmpwn/scdoc", true},
+		{"git no owner", "git_repo", "codeberg.org", "codeberg.org/repo", "", false},
+		{"git no host", "git_repo", "", "owner/repo/x", "", false},
+		{"git dot segment", "git_repo", "gitlab.com", "gitlab.com/owner/../repo", "", false},
+
 		// Container images → the ratified pkg:oci type: bare image name,
 		// registry path on the repository_url qualifier (slashes
 		// percent-encoded per the standard), Docker Hub implied for host-less
@@ -162,6 +171,10 @@ func TestSourcePURL(t *testing.T) {
 		{
 			"github versioned", "github_repo", "github.com", "EvilOrg/BadRepo", "244fd47", "",
 			"pkg:github/evilorg/badrepo@244fd47", true,
+		},
+		{
+			"git versioned", "git_repo", "gitlab.com", "gitlab.com/da-nishi/pet-shop", "b5c899235f282774e2e5734fe5c1cd0bcb97adee", "",
+			"pkg:git/gitlab.com/da-nishi/pet-shop@b5c899235f282774e2e5734fe5c1cd0bcb97adee", true,
 		},
 
 		// Malformed coordinate for the type → no PURL.

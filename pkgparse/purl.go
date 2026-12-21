@@ -139,6 +139,10 @@ func ecosystemType(eco string) (string, bool) {
 	// source archive.
 	case "github", "github_repo", "github_actions", "github_release", "agent_plugins":
 		return "github", true
+	// A repository on any other host (GitLab, Codeberg, sourcehut, a
+	// self-hosted forge): pkg:git, named by host and path.
+	case "git_repo":
+		return "git", true
 	// Container images under both forager registry labels ("docker" for the
 	// Docker Hub goodfeed, "oci" for ghcr/quay/generic refs) → the ratified
 	// pkg:oci type, host-qualified via repository_url.
@@ -312,6 +316,9 @@ func renderTyped(key, name, version, arch string) (string, bool) {
 			return "", false
 		}
 		return renderPURL(key, asciiLower(owner), asciiLower(repo), version, ""), true
+
+	case "git":
+		return buildGitPURL(name, version)
 
 	case "skills_sh":
 		// A skills.sh skill names owner/repo[/skill] and installs from the
@@ -1480,6 +1487,26 @@ func lastSegment(name string) string {
 		return name[i+1:]
 	}
 	return name
+}
+
+// buildGitPURL names a repository on a host other than github.com: the host,
+// then the path the forge gives it, at least an owner and a repository
+// (pkg:git/gitlab.com/group/subgroup/project). The host is lowercased, as DNS
+// is; the path keeps its case, because forges disagree on whether it matters (a
+// sourcehut ~user does).
+func buildGitPURL(name, version string) (string, bool) {
+	segments := strings.Split(name, "/")
+	if len(segments) < 3 || !strings.Contains(segments[0], ".") {
+		return "", false
+	}
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", false
+		}
+	}
+	last := len(segments) - 1
+	namespace := asciiLower(segments[0]) + "/" + strings.Join(segments[1:last], "/")
+	return renderPURL("git", namespace, segments[last], version, ""), true
 }
 
 // renderPURL assembles a canonical PURL string, percent-encoding each path

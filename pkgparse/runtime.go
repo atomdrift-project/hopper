@@ -112,7 +112,10 @@ var runtimeMap = map[string]string{
 	"github_actions": "github",
 	"github_repo":    "github",
 	"github_release": "github",
-	"repos":          "github",
+	// Any other forge's repositories.
+	"git":      "git",
+	"git_repo": "git",
+	"repos":    "github",
 	// Legacy file-extension classifiers from old harvest layout.
 	"elf":    "linux",
 	"sh":     "linux",
