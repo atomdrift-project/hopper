@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/atomdrift-project/hopper/pkgparse"
+	"github.com/atomdrift-project/hopper/store"
 )
 
 // CriticalLevel is hopper's consumer-side cutoff between hostile and suspicious
@@ -647,6 +648,7 @@ const (
 // FirstSeen is when the claim entered OUR world, which for those feeds is the
 // only date that exists, and is what "reported in the last 48 hours" means.
 type Sighting struct {
+	Discovery *store.SightingTiming `json:"discovery,omitempty"`
 	// Record is the document the source made the claim in, kept so what is
 	// fetched because of the claim can carry it as provenance. Nil when the
 	// writer kept none. Acquirers read it; lookups never do.

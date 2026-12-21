@@ -105,6 +105,8 @@ type Fetch struct {
 	OriginalURL  string    `json:"original_url,omitempty"`
 	ETag         string    `json:"etag,omitempty"`
 	LastModified string    `json:"last_modified,omitempty"`
+	// Independent marks acquisition directly triggered by a registry release stream.
+	Independent bool `json:"independent,omitempty"`
 }
 
 // FetchedByScan reports whether f records bytes a scan downloaded from a URL:

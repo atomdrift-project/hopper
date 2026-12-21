@@ -39,6 +39,9 @@ func (st *Store) Upgrade(ctx context.Context) error {
 	if err := st.describedIdentity(ctx); err != nil {
 		return fmt.Errorf("store: upgrade: %w", err)
 	}
+	if err := st.upgradeDiscovery(ctx); err != nil {
+		return fmt.Errorf("store: upgrade discovery: %w", err)
+	}
 	if err := st.sightingRecords(ctx); err != nil {
 		return fmt.Errorf("store: upgrade: %w", err)
 	}

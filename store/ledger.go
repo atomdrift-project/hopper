@@ -14,6 +14,7 @@ import (
 // The rule that weighs them is the root package's (hopper.AssessRelease); the
 // store only reads them.
 type Sighting struct {
+	Discovery   *SightingTiming `json:"-"`
 	FirstSeen   time.Time
 	PublishedAt time.Time // zero when the source gave none
 	Source      string
@@ -101,17 +102,30 @@ func (g *Sighting) clean() {
 // row only ever moves back in time. A row that would not change is not
 // written. It returns how many rows were added or changed.
 func (st *Store) AddSightings(ctx context.Context, rows []Sighting) (int, error) {
+	claims, err := insertSightings(ctx, st.pool, rows)
+	if err != nil {
+		return 0, err
+	}
+	return len(claims), st.Cite(ctx, claims)
+}
+
+func insertSightings(ctx context.Context, db interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}, rows []Sighting,
+) ([]Claim, error) {
 	if len(rows) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	n := len(rows)
 	src, subj, url, note, op, aff, claim, file, handle, basis, relayer, record :=
 		make([]string, n), make([]string, n), make([]string, n), make([]string, n), make([]string, n),
 		make([]string, n), make([]string, n), make([]string, n), make([]string, n), make([]string, n), make([]string, n),
 		make([]string, n)
+	timings := make([]*SightingTiming, n)
 	published, seeded := make([]*time.Time, n), make([]*time.Time, n)
 	for i := range rows {
 		g := &rows[i]
+		timings[i] = g.Discovery
 		if !g.FirstSeen.IsZero() {
 			t := g.FirstSeen.UTC()
 			seeded[i] = &t
@@ -133,41 +147,40 @@ func (st *Store) AddSightings(ctx context.Context, rows []Sighting) (int, error)
 	// Taken in key order, so two writers of the same rows cannot deadlock. A
 	// row without a record keeps the one stored: a writer that keeps no
 	// documents must not erase another's.
-	rowsOut, err := st.pool.Query(ctx, `INSERT INTO sightings
-			(source, subject, url, note, operator, affected, claim, filename, handle, basis, relayer, published_at, first_seen, record)
-		SELECT src, subj, u, n, op, aff, cl, fn, h, bas, relay, pub, coalesce(seed, now()), nullif(rec, '')::jsonb
+	rowsOut, err := db.Query(ctx, `INSERT INTO sightings
+			(source, subject, url, note, operator, affected, claim, filename, handle, basis, relayer, published_at, first_seen, record, discovery)
+		SELECT src, subj, u, n, op, aff, cl, fn, h, bas, relay, pub, coalesce(seed, now()), nullif(rec, '')::jsonb, timing
 		FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
 		            $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::timestamptz[], $13::timestamptz[],
-		            $14::text[])
-			AS t(src, subj, u, n, op, aff, cl, fn, h, bas, relay, pub, seed, rec)
+		            $14::text[], $15::jsonb[])
+			AS t(src, subj, u, n, op, aff, cl, fn, h, bas, relay, pub, seed, rec, timing)
 		ORDER BY src, subj, aff
 		ON CONFLICT (source, subject, affected) DO UPDATE
 			SET url = EXCLUDED.url, note = EXCLUDED.note, operator = EXCLUDED.operator, claim = EXCLUDED.claim,
 			    filename = EXCLUDED.filename, handle = EXCLUDED.handle, basis = EXCLUDED.basis,
 			    relayer = EXCLUDED.relayer, published_at = EXCLUDED.published_at,
 			    first_seen = least(sightings.first_seen, EXCLUDED.first_seen),
-			    record = coalesce(EXCLUDED.record, sightings.record)
+			    record = coalesce(EXCLUDED.record, sightings.record),
+			    discovery = merge_sighting_discovery(sightings.discovery, EXCLUDED.discovery)
 			WHERE (sightings.url, sightings.note, sightings.operator, sightings.claim, sightings.filename,
 			       sightings.handle, sightings.basis, sightings.relayer, sightings.published_at)
 			  IS DISTINCT FROM (EXCLUDED.url, EXCLUDED.note, EXCLUDED.operator, EXCLUDED.claim, EXCLUDED.filename,
 			                    EXCLUDED.handle, EXCLUDED.basis, EXCLUDED.relayer, EXCLUDED.published_at)
 			   OR EXCLUDED.first_seen < sightings.first_seen
+			   OR sightings.discovery IS DISTINCT FROM merge_sighting_discovery(sightings.discovery, EXCLUDED.discovery)
 			   OR (EXCLUDED.record IS NOT NULL AND EXCLUDED.record IS DISTINCT FROM sightings.record)
-		RETURNING subject, affected`, src, subj, url, note, op, aff, claim, file, handle, basis, relayer, published, seeded, record)
+		RETURNING subject, affected`, src, subj, url, note, op, aff, claim, file, handle, basis, relayer, published, seeded, record, timings)
 	if err != nil {
-		return 0, fmt.Errorf("store: add sightings: %w", err)
+		return nil, fmt.Errorf("store: add sightings: %w", err)
 	}
 	claims, err := pgx.CollectRows(rowsOut, func(row pgx.CollectableRow) (Claim, error) {
 		var c Claim
 		return c, row.Scan(&c.Subject, &c.Affected)
 	})
 	if err != nil {
-		return 0, fmt.Errorf("store: add sightings: %w", err)
+		return nil, fmt.Errorf("store: add sightings: %w", err)
 	}
-	if err := st.Cite(ctx, claims); err != nil {
-		return len(claims), err
-	}
-	return len(claims), nil
+	return claims, nil
 }
 
 // SightingKey names one row of the ledger.

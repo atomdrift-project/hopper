@@ -856,6 +856,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 		clientWrites := []string{
 			"POST /v1/intake/upload", "POST /v1/intake/placed", "POST /v1/intake/held",
 			"POST /v1/intake/popular", "POST /v1/intake/leverage", "POST /v1/intake/oof-fp",
+			"POST /v1/discovery", "POST /v1/discovery/poll/{step}", "GET /v1/discovery/disputes",
 			"POST /v1/sightings", "POST /v1/sightings/attempted", "POST /v1/sightings/retract",
 			"POST /v1/acquisitions/claim", "POST /v1/acquisitions/finish", "POST /v1/acquisitions/release",
 			"POST /v1/triage/rulings", "POST /v1/triage/reports", "POST /v1/triage/appeals", "POST /v1/gauntlet/runs",
@@ -885,6 +886,9 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 	handle("POST /v1/intake/leverage", s.handleLeverage)
 	handle("POST /v1/intake/oof-fp", s.handleOofFp)
 	handle("POST /v1/sightings", s.handleSightings)
+	handle("POST /v1/discovery", s.handleDiscovery)
+	handle("GET /v1/discovery/disputes", s.handlePublicationReport)
+	handle("POST /v1/discovery/poll/{step}", s.handleDiscoveryPoll)
 	handle("POST /v1/sightings/attempted", s.handleSightingKeys(markAttempted))
 	handle("POST /v1/sightings/retract", s.handleSightingKeys(retract))
 	handle("POST /v1/acquisitions/claim", s.handleAcquisitionClaim)
@@ -2599,6 +2603,7 @@ const maxSightingsBatch = 50000
 const maxSightingBody = maxSightingsBatch * 1024
 
 type sightingRequest struct {
+	Discovery *store.SightingTiming `json:"discovery,omitempty"`
 	// Record is the document the source made the claim in. Optional; one
 	// that is not JSON or exceeds hopper.MaxSightingRecordBytes is dropped and
 	// the claim kept (hopper.PrepareSightings).
@@ -2803,8 +2808,13 @@ func (s *apiServer) handleSightings(w http.ResponseWriter, r *http.Request) {
 		if validSHA256(strings.ToLower(subject)) {
 			subject = strings.ToLower(subject)
 		}
+		timing := req.Discovery
+		if !validDiscoveryTiming(timing, discoveryPolicy()[req.Source], time.Now()) {
+			timing = nil
+		}
 		sightings = append(sightings, hopper.Sighting{
-			Source: req.Source, Subject: subject, URL: text.Replace(req.URL), Note: text.Replace(req.Note),
+			Discovery: timing,
+			Source:    req.Source, Subject: subject, URL: text.Replace(req.URL), Note: text.Replace(req.Note),
 			Relayer: req.Relayer, Operator: req.Operator, Affected: req.Affected,
 			Claim: hopper.SightingClaim(req.Claim), FileName: text.Replace(req.FileName), Handle: text.Replace(req.Handle),
 			Basis:       sightingBasis(req.Basis),

@@ -77,6 +77,9 @@ type Sample struct {
 	Scan *Scan
 	// Location is the newest path the file is held at; nil when none.
 	Location *Location
+	// ModTime is the earliest mtime among the paths the file is held at, as
+	// FeedRow.ModTime; nil when no location recorded one.
+	ModTime *time.Time
 	// Opinions holds each scanner's row by scanner name ("atomscan", "floor",
 	// "ml", "llm", "clamav", …). A scanner with no row has made no statement.
 	Opinions map[string]Opinion
@@ -148,7 +151,7 @@ func (st *Store) sample(ctx context.Context, more, join string, args []any, dest
 		ruleset, engine         *string
 		flagged                 *bool
 		path, source, feed      *string
-		mtime, seen             *time.Time
+		mtime, seen, modTime    *time.Time
 		ident, provenance       []byte
 		opinions                []byte
 		published, fetched      *time.Time
@@ -159,6 +162,7 @@ func (st *Store) sample(ctx context.Context, more, join string, args []any, dest
 			s.label_source, s.created_at, n.name, s.version, s.published_at, coalesce(s.url, ''), s.fetched_at,
 			s.provenance, s.cited, c.ident, sc.scanned_at, sc.ruleset, sc.engine, sc.flagged,
 			l.path, l.source, l.feed, l.mtime, l.seen_at, coalesce(d.description, ''), coalesce(d.identity, ''),
+			(SELECT min(x.mtime) FROM locations x WHERE x.sample_id = s.id),
 			(SELECT json_agg(json_build_object(`+opinionFields("o")+`)) FROM verdicts o WHERE o.sample_id = s.id)`+more+`
 		FROM samples s
 		LEFT JOIN names n ON n.id = s.name_id
@@ -171,7 +175,7 @@ func (st *Store) sample(ctx context.Context, more, join string, args []any, dest
 		&s.ID, &s.SHA256, &s.Size, &fileType, &s.Label,
 		&labelBy, &s.CreatedAt, &name, &s.Version, &published, &s.URL, &fetched,
 		&provenance, &s.Cited, &ident, &scanned, &ruleset, &engine, &flagged,
-		&path, &source, &feed, &mtime, &seen, &ruling, &s.Identity, &opinions,
+		&path, &source, &feed, &mtime, &seen, &ruling, &s.Identity, &modTime, &opinions,
 	}, dest...)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -180,7 +184,7 @@ func (st *Store) sample(ctx context.Context, more, join string, args []any, dest
 		return nil, fmt.Errorf("store: sample: %w", err)
 	}
 	s.Name, s.Type, s.LabelSource = deref(name), deref(fileType), deref(labelBy)
-	s.CreatedAt, s.PublishedAt, s.FetchedAt = s.CreatedAt.UTC(), utc(published), utc(fetched)
+	s.CreatedAt, s.PublishedAt, s.FetchedAt, s.ModTime = s.CreatedAt.UTC(), utc(published), utc(fetched), utc(modTime)
 	s.Provenance, s.Ident = json.RawMessage(provenance), json.RawMessage(ident)
 	if scanned != nil {
 		s.Scan = &Scan{At: scanned.UTC(), Ruleset: deref(ruleset), Engine: deref(engine), Flagged: flagged != nil && *flagged}
@@ -585,6 +589,10 @@ type FeedRow struct {
 	// RegistryPublished is when the registry says this release was published
 	// (the record's published_at); zero when the record gave none.
 	RegistryPublished time.Time
+	// ModTime is the earliest mtime among the paths the file is held at: when
+	// its bytes reached our disk, or an older date a corpus kept for them.
+	// Moves keep it. Zero when no location recorded one.
+	ModTime time.Time
 	// Organization and Project are who the file says made it and what it
 	// says it is, from cleave's identity claim (a PE's version resource, a
 	// Go binary's module path); empty when it named neither, or when the
@@ -640,7 +648,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 			path, source, feed   *string
 			mlProb               *float64
 			downloads            *float64
-			published            *time.Time
+			published, modTime   *time.Time
 			title, desc, fname   string
 			name, fileType, ucls *string
 			labelBy              *string
@@ -648,7 +656,7 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 		)
 		err := row.Scan(&r.ID, &r.SHA256, &name, &r.Version, &fileType, &r.Label, &labelBy, &r.CreatedAt, &r.URL, &r.Cited,
 			&fname, &path, &source, &feed, &r.Class, &fires, &sum, &mlProb, &ucls, &llm, &ruling, &r.Identity, &scanned,
-			&title, &desc, &downloads, &published, &r.Organization, &r.Project, &feeds, &sighted)
+			&title, &desc, &downloads, &published, &modTime, &r.Organization, &r.Project, &feeds, &sighted)
 		if err != nil {
 			return r, err
 		}
@@ -663,6 +671,9 @@ func (st *Store) Feed(ctx context.Context, q *FeedQuery) ([]FeedRow, error) {
 		}
 		if published != nil {
 			r.RegistryPublished = published.UTC()
+		}
+		if modTime != nil {
+			r.ModTime = modTime.UTC()
 		}
 		if scanned != nil {
 			r.ScannedAt = scanned.UTC()
@@ -790,6 +801,7 @@ func feedSQL(filter *FeedQuery, ids idRange, facets []int16) (query string, args
 			CASE WHEN jsonb_typeof(s.provenance->'registry'->'record'->'published_at') = 'number'
 				AND (s.provenance->'registry'->'record'->>'published_at')::float8 > 0
 				THEN to_timestamp((s.provenance->'registry'->'record'->>'published_at')::float8) END,
+			(SELECT min(x.mtime) FROM locations x WHERE x.sample_id = s.id),
 			` + ident + `,
 			` + facetInputs + `
 		FROM page p

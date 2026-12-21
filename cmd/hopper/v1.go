@@ -87,6 +87,14 @@ func (s *apiServer) handleV1Lookup(w http.ResponseWriter, r *http.Request) {
 	if canon != "" {
 		record = withPURL(record, canon)
 	}
+	if !s.readOnly && record.SHA256 != nil && r.URL.Query().Get("discovery") == "1" {
+		if d, err := discoveryPolicy().Assess(ctx, s.results, []string{*record.SHA256}); err == nil {
+			if value, ok := d[*record.SHA256]; ok {
+				record.Discovery = &value
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	v1WriteJSON(w, http.StatusOK, record)
 }
 

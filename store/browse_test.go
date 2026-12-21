@@ -202,6 +202,39 @@ func TestFile(t *testing.T) {
 
 // TestFeedFilters checks each of the feed's filters against files judged one
 // by one.
+// TestFeedModTime reads a file's oldest mtime across the paths holding it,
+// not its newest location's: a dataset copied in later keeps its old date,
+// and that date is what tells a list the file is no new catch.
+func TestFeedModTime(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	judge(ctx, t, st, "old dump", "hostile", 3, nil, nil)
+	if rows, err := st.Feed(ctx, &FeedQuery{Limit: 10}); err != nil || len(rows) != 1 || !rows[0].ModTime.IsZero() {
+		t.Fatalf("feed %+v (%v), want one row with no mtime", rows, err)
+	}
+	old := time.Date(2025, 7, 25, 7, 49, 49, 0, time.UTC)
+	ingest(ctx, t, st, QueueNew,
+		Arrival{SHA256: digestOf("old dump"), Size: 100, Path: "bad/datasets/a/b/old", Mtime: &old},
+		Arrival{SHA256: digestOf("old dump"), Size: 100, Path: "pool/old", Mtime: new(old.Add(48 * time.Hour))})
+	if _, err := st.pool.Exec(ctx, `UPDATE locations SET seen_at = now() + interval '1 hour' WHERE path = 'pool/old'`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.Feed(ctx, &FeedQuery{Limit: 10})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("feed %+v (%v), want one row", rows, err)
+	}
+	if rows[0].Path != "pool/old" || !rows[0].ModTime.Equal(old) {
+		t.Errorf("row at %q has ModTime %v, want the newest path with the oldest mtime %v", rows[0].Path, rows[0].ModTime, old)
+	}
+	s, err := st.Sample(ctx, digestOf("old dump"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.ModTime == nil || !s.ModTime.Equal(old) {
+		t.Errorf("sample ModTime %v, want %v", s.ModTime, old)
+	}
+}
+
 func TestFeedFilters(t *testing.T) {
 	st := open(t)
 	ctx := t.Context()

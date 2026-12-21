@@ -622,7 +622,13 @@ func (w *writer) verdicts(ctx context.Context) error {
 	// atomscan's and the other scanners' rows first, then the jurors': every
 	// writer takes them in that order, each part in key order, so two cannot
 	// deadlock.
+	var discoveryStart, discoveryClear []int64
 	n, err := w.upsert(ctx, &r.lead, reformed, func(id int64, old []byte, rose bool, class *string, from *string, to string) {
+		if to != "hostile" && from != nil && *from == "hostile" {
+			discoveryClear = append(discoveryClear, id)
+		} else if to == "hostile" && from == nil && r.file[id] == 0 && w.reclaim.IsZero() && w.outcome[0].outcome == "ok" {
+			discoveryStart = append(discoveryStart, id)
+		}
 		if report := w.files[r.file[id]].Report; report != nil && !bytes.Equal(old, report) {
 			w.stats.Reports++
 			w.stats.ReportsUnchanged--
@@ -642,6 +648,18 @@ func (w *writer) verdicts(ctx context.Context) error {
 		return fmt.Errorf("verdicts: %w", err)
 	}
 	w.stats.Verdicts = n
+	if len(discoveryClear) > 0 || len(discoveryStart) > 0 {
+		if _, err := w.tx.Exec(ctx, `UPDATE samples s SET first_hostile_at =
+			CASE WHEN s.id = ANY($2) THEN statement_timestamp() END
+			WHERE (s.first_hostile_at IS NOT NULL AND s.id = ANY($1))
+			OR (s.id = ANY($2) AND s.acquired_independently AND s.first_hostile_at IS NULL
+				AND s.label = 'unknown' AND EXISTS (
+					SELECT 1 FROM verdicts v WHERE v.sample_id = s.id AND v.scanner_id = 1
+					AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic')))`,
+			discoveryClear, discoveryStart); err != nil {
+			return fmt.Errorf("record discovery: %w", err)
+		}
+	}
 	if n, err = w.upsert(ctx, &r.held, nil, nil); err != nil {
 		return fmt.Errorf("jurors: %w", err)
 	}

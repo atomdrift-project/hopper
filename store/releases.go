@@ -78,7 +78,7 @@ func addReleases(ctx context.Context, tx pgx.Tx, arrivals []Arrival) error {
 	if len(shas) == 0 {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO sample_releases (name_id, version, sample_id)
+	_, err := tx.Exec(ctx, `WITH added AS (INSERT INTO sample_releases (name_id, version, sample_id)
 		SELECT DISTINCT n.id, a.version, s.id
 		FROM unnest($1::bytea[], $2::text[], $3::text[]) AS a(sha, name, version)
 		JOIN names n ON n.name = a.name
@@ -86,7 +86,10 @@ func addReleases(ctx context.Context, tx pgx.Tx, arrivals []Arrival) error {
 		LEFT JOIN sample_releases r ON (r.name_id, r.version, r.sample_id) = (n.id, a.version, s.id)
 		WHERE r.sample_id IS NULL
 		ORDER BY n.id, a.version, s.id
-		ON CONFLICT DO NOTHING`, shas, names, versions)
+		ON CONFLICT DO NOTHING RETURNING sample_id)
+		UPDATE samples s SET discovery_identity_ambiguous = true
+		WHERE s.id IN (SELECT sample_id FROM added)
+			AND s.acquired_independently AND s.discovery_identity_ambiguous IS DISTINCT FROM true`, shas, names, versions)
 	if err != nil {
 		return fmt.Errorf("releases: %w", err)
 	}

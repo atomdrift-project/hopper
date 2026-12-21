@@ -22,6 +22,7 @@ import (
 // Every field is always present — null where unknown, [] where empty — so a
 // caller writes one code path against a shape that does not move.
 type LookupRecord struct {
+	Discovery *Discovery `json:"discovery,omitempty"`
 	// SHA256 is the bytes this record describes, and is nil when it describes
 	// none: a record standing on threat-feed citations for a package nothing
 	// has analyzed names a package, not an artifact. Null rather than "",

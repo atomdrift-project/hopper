@@ -145,12 +145,17 @@ var upsertSamples = `WITH u AS (
 			LEFT JOIN names n ON a.name <> '' AND n.name = a.name
 			ORDER BY a.sha, a.ord
 		), w AS (
-		INSERT INTO samples (sha256, size_bytes, label, label_source, name_id, version, url, fetched_at, published_at, provenance)
-		SELECT u.sha, u.size_bytes, u.label, u.label_source, u.name_id, u.version, u.url, u.fetched_at, u.published_at, u.provenance
+		INSERT INTO samples (sha256, size_bytes, label, label_source, name_id, version,
+			url, fetched_at, published_at, provenance, acquired_independently)
+		SELECT u.sha, u.size_bytes, u.label, u.label_source, u.name_id, u.version, u.url, u.fetched_at, u.published_at, u.provenance,
+			(u.provenance->'fetch'->'independent' = 'true'::jsonb AND u.provenance->'feed' IS NULL)
 		FROM u LEFT JOIN samples s ON s.sha256 = u.sha
 		WHERE s.id IS NULL OR ` + against(sampleChanged, "s", "u") + `
 		ORDER BY u.sha
-		ON CONFLICT (sha256) DO UPDATE SET ` + against(sampleSet, "samples", "EXCLUDED") + `
+		ON CONFLICT (sha256) DO UPDATE SET ` + against(sampleSet, "samples", "EXCLUDED") + `,
+			discovery_identity_ambiguous = CASE WHEN samples.acquired_independently AND
+				(samples.name_id, samples.version) IS DISTINCT FROM (EXCLUDED.name_id, EXCLUDED.version)
+				THEN true ELSE samples.discovery_identity_ambiguous END
 		WHERE ` + against(sampleChanged, "samples", "EXCLUDED") + `
 		RETURNING id, old.id IS NULL AS fresh, (old.name_id, old.version) IS DISTINCT FROM (name_id, version) AS renamed,
 		          label = 'bad' AND old.label IS DISTINCT FROM 'bad' AS now_bad,

@@ -353,18 +353,42 @@ func addSightingsToStore(ctx context.Context, st *store.Store, sightings []Sight
 			backlog[source] = !known
 		}
 	}
+	rows, err := discoveryStoreRows(prepared, backlog, backfill)
+	if err != nil {
+		return 0, err
+	}
+	return st.AddSightings(ctx, rows)
+}
+
+// DiscoverySnapshot validates and records a completed public listing.
+func DiscoverySnapshot(ctx context.Context, st *store.Store, poll DiscoveryPoll, sightings []Sighting, backfill bool) (int, error) {
+	prepared, err := PrepareSightings(sightings, "forager")
+	if err != nil {
+		return 0, err
+	}
+	if len(prepared) != len(sightings) {
+		return 0, errors.New("discovery snapshot contained invalid or duplicate sightings")
+	}
+	rows, err := discoveryStoreRows(prepared, nil, backfill)
+	if err != nil {
+		return 0, err
+	}
+	return st.AddDiscoverySnapshot(ctx, poll.Source, poll.Revision, poll.StartedAt, rows)
+}
+
+func discoveryStoreRows(prepared []Sighting, backlog map[string]bool, backfill bool) ([]store.Sighting, error) {
 	rows := make([]store.Sighting, len(prepared))
 	for i := range prepared {
 		g := &prepared[i]
 		rows[i] = store.Sighting{
-			PublishedAt: g.PublishedAt, Source: g.Source, Relayer: g.Relayer, Operator: g.Operator,
+			Discovery: g.Discovery, PublishedAt: g.PublishedAt, Source: g.Source, Relayer: g.Relayer, Operator: g.Operator,
 			Subject: g.Subject, Affected: g.Affected, URL: g.URL, Note: g.Note, FileName: g.FileName,
 			Handle: g.Handle, Claim: string(g.Claim), Basis: string(g.Basis),
 		}
 		if g.Record != nil {
 			record, err := json.Marshal(g.Record)
 			if err != nil {
-				return 0, fmt.Errorf("sighting record: %w", err)
+				return nil, fmt.Errorf("sighting record: %w", err)
 			}
 			rows[i].Record = string(record)
 		}
@@ -372,5 +396,5 @@ func addSightingsToStore(ctx context.Context, st *store.Store, sightings []Sight
 			rows[i].FirstSeen = backdated(g.PublishedAt)
 		}
 	}
-	return st.AddSightings(ctx, rows)
+	return rows, nil
 }
