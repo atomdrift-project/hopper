@@ -60,12 +60,12 @@ func DefaultDiscoveryPolicy() DiscoveryPolicy {
 		},
 		"extsentry": {
 			Revision: "extsentry-v1", Operator: "extsentry",
-			Scopes:          []string{"pkg:chrome", "pkg:chrome-extension", "sha256"},
+			Scopes:          []string{"pkg:chrome", "pkg:chrome-extension"},
 			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, CompleteSnapshot: true,
 		},
 		"malext": {
 			Revision: "malext-v1", Operator: "malext",
-			Scopes:          []string{"pkg:chrome", "pkg:chrome-extension", "sha256"},
+			Scopes:          []string{"pkg:chrome", "pkg:chrome-extension"},
 			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, CompleteSnapshot: true,
 		},
 		"osv": {
@@ -111,6 +111,56 @@ func DefaultDiscoveryPolicy() DiscoveryPolicy {
 			Revision: "manifest-v1", Operator: "manifold-manifest",
 			Scopes:          []string{"pkg:clawhub", "pkg:github"},
 			FreshForSeconds: freshDaily, ClockSkewSeconds: skew,
+		},
+		"wormsign": {
+			Revision: "wormsign-v1", Operator: "wormsign",
+			Scopes:          []string{"pkg:npm", "pkg:pypi", "pkg:gem", "pkg:composer", "sha256"},
+			FreshForSeconds: freshHourly, ClockSkewSeconds: skew, TrustPublicationDate: true,
+		},
+		"safedep": {
+			Revision: "safedep-v1", Operator: "safedep",
+			Scopes: []string{
+				"pkg:npm", "pkg:pypi", "pkg:golang", "pkg:cargo", "pkg:gem",
+				"pkg:maven", "pkg:nuget", "pkg:composer", "pkg:github",
+			},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, TrustPublicationDate: true,
+		},
+		"stepsecurity": {
+			Revision: "stepsecurity-v1", Operator: "stepsecurity",
+			Scopes:          []string{"pkg:npm"},
+			FreshForSeconds: freshHourly, ClockSkewSeconds: skew, TrustPublicationDate: true,
+		},
+		"osm": {
+			Revision: "osm-v1", Operator: "opensourcemalware",
+			Scopes: []string{
+				"pkg:npm", "pkg:pypi", "pkg:golang", "pkg:cargo", "pkg:gem", "pkg:maven",
+				"pkg:nuget", "pkg:composer", "pkg:github", "pkg:git", "pkg:vscode",
+				"pkg:vscode-extension", "pkg:openvsx", "pkg:oci",
+			},
+			FreshForSeconds: freshHourly, ClockSkewSeconds: skew, TrustPublicationDate: true,
+		},
+		"lpm": {
+			Revision: "lpm-v1", Operator: "lpm",
+			Scopes:          []string{"pkg:npm"},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew,
+		},
+		"bitbison": {
+			Revision: "bitbison-v1", Operator: "bitbison",
+			Scopes: []string{
+				"pkg:cargo", "pkg:gem", "pkg:golang", "pkg:maven", "pkg:npm", "pkg:nuget",
+				"pkg:openvsx", "pkg:pypi", "pkg:terraform", "pkg:vscode", "pkg:vscode-extension",
+			},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew,
+		},
+		"kmsec": {
+			Revision: "kmsec-v1", Operator: "kmsec",
+			Scopes:          []string{"pkg:npm", "sha256"},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, TrustPublicationDate: true,
+		},
+		"triage": {
+			Revision: "triage-v1", Operator: "hatching-triage",
+			Scopes:          []string{"sha256"},
+			FreshForSeconds: freshHourly, ClockSkewSeconds: skew, TrustPublicationDate: true,
 		},
 	}
 }

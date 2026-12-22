@@ -110,7 +110,7 @@ func (s *apiServer) handleDiscoveryPoll(w http.ResponseWriter, r *http.Request) 
 				scope, _, _ = strings.Cut(g.Subject, "/")
 			}
 			if t == nil || g.Source != req.Source || g.Operator != operator || t.Revision != p.Revision ||
-				!slices.Contains(p.Scopes, scope) || t.ObservedAt.Before(req.StartedAt) ||
+				(scope != "sha256" && !slices.Contains(p.Scopes, scope)) || t.ObservedAt.Before(req.StartedAt) ||
 				!validDiscoveryTiming(t, p, now) {
 				v1Error(w, http.StatusBadRequest, "invalid_discovery_sighting", "Invalid discovery sighting.")
 				return false

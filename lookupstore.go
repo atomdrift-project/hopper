@@ -384,9 +384,6 @@ func DiscoveryBatch(
 	if err != nil {
 		return 0, err
 	}
-	if len(prepared) != len(sightings) {
-		return 0, errors.New("discovery batch contained invalid or duplicate sightings")
-	}
 	rows, err := discoveryStoreRows(prepared, nil, backfill)
 	if err != nil {
 		return 0, err
