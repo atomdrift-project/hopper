@@ -25,6 +25,96 @@ type DiscoverySource struct {
 // DiscoveryPolicy maps each approved source to its evidence and coverage rules.
 type DiscoveryPolicy map[string]DiscoverySource
 
+// DefaultDiscoveryPolicy returns the built-in monitored source policy used when
+// HOPPER_DISCOVERY_SOURCES is unset. Operators can override it (or set "{}" to
+// disable discovery) via HOPPER_DISCOVERY_SOURCES.
+func DefaultDiscoveryPolicy() DiscoveryPolicy {
+	const (
+		freshHourly = 6 * 3600  // 6h budget for frequently polled feeds
+		freshDaily  = 48 * 3600 // 48h budget for daily/slower feeds
+		skew        = 60
+	)
+	return DiscoveryPolicy{
+		"aikido": {
+			Revision: "aikido-lists-v1", Operator: "aikido",
+			Scopes: []string{
+				"pkg:npm", "pkg:pypi", "pkg:nuget", "pkg:composer",
+				"pkg:maven", "pkg:cargo", "pkg:gem", "pkg:golang",
+			},
+			FreshForSeconds: freshHourly, ClockSkewSeconds: skew, CompleteSnapshot: true,
+		},
+		"datadog": {
+			Revision: "datadog-dataset-v1", Operator: "datadog",
+			Scopes:          []string{"pkg:npm", "pkg:pypi"},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, CompleteSnapshot: true,
+		},
+		"vsxsentry": {
+			Revision: "vsxsentry-v1", Operator: "vsxsentry",
+			Scopes:          []string{"pkg:vscode", "pkg:vscode-extension", "pkg:openvsx"},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, CompleteSnapshot: true,
+		},
+		"vsmarketplace": {
+			Revision: "vsmarketplace-v1", Operator: "microsoft",
+			Scopes:          []string{"pkg:vscode", "pkg:vscode-extension"},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, CompleteSnapshot: true,
+		},
+		"extsentry": {
+			Revision: "extsentry-v1", Operator: "extsentry",
+			Scopes:          []string{"pkg:chrome", "pkg:chrome-extension", "sha256"},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, CompleteSnapshot: true,
+		},
+		"malext": {
+			Revision: "malext-v1", Operator: "malext",
+			Scopes:          []string{"pkg:chrome", "pkg:chrome-extension", "sha256"},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, CompleteSnapshot: true,
+		},
+		"osv": {
+			Revision: "osv-public-export-v1", Operator: "ossf-malpkgs",
+			Scopes: []string{
+				"pkg:npm", "pkg:pypi", "pkg:cargo", "pkg:golang", "pkg:maven",
+				"pkg:nuget", "pkg:composer", "pkg:gem", "pkg:hex", "pkg:pub",
+			},
+			FreshForSeconds: freshHourly, ClockSkewSeconds: skew, TrustPublicationDate: true,
+		},
+		"ghsa": {
+			Revision: "ghsa-malware-v1", Operator: "github-advisories",
+			Scopes: []string{
+				"pkg:npm", "pkg:pypi", "pkg:golang", "pkg:cargo", "pkg:gem", "pkg:maven",
+				"pkg:nuget", "pkg:composer", "pkg:hex", "pkg:pub", "pkg:swift", "pkg:github",
+			},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, TrustPublicationDate: true,
+		},
+		"ossf": {
+			Revision: "ossf-pr-v1", Operator: "ossf-malpkgs",
+			Scopes: []string{
+				"pkg:cargo", "pkg:golang", "pkg:maven", "pkg:npm", "pkg:nuget", "pkg:composer",
+				"pkg:pypi", "pkg:gem", "pkg:vscode", "pkg:vscode-extension", "pkg:openvsx",
+			},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew,
+		},
+		"bazaar": {
+			Revision: "bazaar-recent-v1", Operator: "abuse.ch",
+			Scopes:          []string{"sha256"},
+			FreshForSeconds: freshHourly, ClockSkewSeconds: skew, TrustPublicationDate: true,
+		},
+		"malshare": {
+			Revision: "malshare-24h-v1", Operator: "malshare",
+			Scopes:          []string{"sha256"},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew,
+		},
+		"wordfence": {
+			Revision: "wordfence-v1", Operator: "wordfence",
+			Scopes:          []string{"pkg:wordpress"},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew,
+		},
+		"manifest": {
+			Revision: "manifest-v1", Operator: "manifold-manifest",
+			Scopes:          []string{"pkg:clawhub", "pkg:github"},
+			FreshForSeconds: freshDaily, ClockSkewSeconds: skew,
+		},
+	}
+}
+
 // Discovery is the current discovery decision and its supporting evidence.
 type Discovery struct {
 	Evidence    *store.SightingTiming `json:"evidence,omitempty"`
@@ -170,36 +260,46 @@ func (p DiscoveryPolicy) assess(
 		result.Reason = "version_unknown"
 		return result
 	}
-	scopes := []string{"sha256"}
-	if result.Scope != "sha256" {
-		scopes = append(scopes, result.Scope)
-	}
-	for _, scope := range scopes {
-		covered := false
-		for source, policy := range p {
-			if !policy.CompleteSnapshot || !slices.Contains(policy.Scopes, scope) {
-				continue
-			}
-			c := coverage[source]
-			if !c.Healthy || c.Revision != policy.Revision || c.CheckedAt == nil {
-				result.Reason = "coverage_unavailable"
-				return result
-			}
-			skew := time.Duration(policy.ClockSkewSeconds) * time.Second
-			checked := c.CheckedAt.Add(-skew)
-			expiry := checked.Add(time.Duration(policy.FreshForSeconds) * time.Second)
-			if !checked.After(detected.Add(detectionSkew)) || checked.After(now) || !expiry.After(now) {
-				result.Reason = "coverage_stale"
-				return result
-			}
-			result.CheckedAt, result.ExpiresAt = earlierBound(result.CheckedAt, checked), earlierBound(result.ExpiresAt, expiry)
-			result.Sources = append(result.Sources, source)
-			covered = true
+	scope := result.Scope
+	// Prefer complete-snapshot sources when any cover this scope; otherwise
+	// require fresh checkpoints from the monitored sources configured for it.
+	hasComplete := false
+	for _, policy := range p {
+		if policy.CompleteSnapshot && slices.Contains(policy.Scopes, scope) {
+			hasComplete = true
+			break
 		}
-		if !covered {
-			result.Reason = "scope_uncovered"
+	}
+	covered := false
+	for source, policy := range p {
+		if !slices.Contains(policy.Scopes, scope) {
+			continue
+		}
+		if hasComplete && !policy.CompleteSnapshot {
+			continue
+		}
+		if policy.FreshForSeconds <= 0 {
+			continue
+		}
+		c := coverage[source]
+		if !c.Healthy || c.Revision != policy.Revision || c.CheckedAt == nil {
+			result.Reason = "coverage_unavailable"
 			return result
 		}
+		skew := time.Duration(policy.ClockSkewSeconds) * time.Second
+		checked := c.CheckedAt.Add(-skew)
+		expiry := checked.Add(time.Duration(policy.FreshForSeconds) * time.Second)
+		if !checked.After(detected.Add(detectionSkew)) || checked.After(now) || !expiry.After(now) {
+			result.Reason = "coverage_stale"
+			return result
+		}
+		result.CheckedAt, result.ExpiresAt = earlierBound(result.CheckedAt, checked), earlierBound(result.ExpiresAt, expiry)
+		result.Sources = append(result.Sources, source)
+		covered = true
+	}
+	if !covered {
+		result.Reason = "scope_uncovered"
+		return result
 	}
 	slices.Sort(result.Sources)
 	result.Sources = slices.Compact(result.Sources)

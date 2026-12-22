@@ -17,7 +17,10 @@ import (
 )
 
 var discoveryPolicy = sync.OnceValue(func() hopper.DiscoveryPolicy {
-	raw := os.Getenv("HOPPER_DISCOVERY_SOURCES")
+	raw, ok := os.LookupEnv("HOPPER_DISCOVERY_SOURCES")
+	if !ok {
+		return hopper.DefaultDiscoveryPolicy()
+	}
 	if raw == "" {
 		return nil
 	}
@@ -67,6 +70,7 @@ type discoverySnapshotRequest struct {
 
 	Sightings []hopper.Sighting `json:"sightings"`
 	Backfill  bool              `json:"backfill"`
+	Streamed  bool              `json:"streamed,omitempty"`
 }
 
 func (s *apiServer) handleDiscoveryPoll(w http.ResponseWriter, r *http.Request) {
@@ -87,20 +91,17 @@ func (s *apiServer) handleDiscoveryPoll(w http.ResponseWriter, r *http.Request) 
 		operator = req.Source
 	}
 	now := time.Now().UTC()
-	if !p.CompleteSnapshot || p.Revision != req.Revision || req.StartedAt.Before(now.Add(-time.Duration(p.FreshForSeconds)*time.Second)) ||
+	fresh := p.FreshForSeconds
+	if fresh <= 0 {
+		v1Error(w, http.StatusBadRequest, "discovery_source_unapproved", "Discovery poll is outside the approved source policy.")
+		return
+	}
+	if p.Revision != req.Revision || req.StartedAt.Before(now.Add(-time.Duration(fresh)*time.Second)) ||
 		req.StartedAt.After(now.Add(time.Duration(p.ClockSkewSeconds)*time.Second)) {
 		v1Error(w, http.StatusBadRequest, "discovery_source_unapproved", "Discovery poll is outside the approved source policy.")
 		return
 	}
-	var changed int
-	switch r.PathValue("step") {
-	case "begin":
-		err = s.results.BeginDiscoveryPoll(r.Context(), req.Source, req.Revision, req.StartedAt)
-	case "complete":
-		if req.Sightings == nil {
-			v1Error(w, http.StatusBadRequest, "missing_discovery_sightings", "Expected a sightings array.")
-			return
-		}
+	validateSightings := func() bool {
 		for i := range req.Sightings {
 			g := &req.Sightings[i]
 			t := g.Discovery
@@ -112,8 +113,35 @@ func (s *apiServer) handleDiscoveryPoll(w http.ResponseWriter, r *http.Request) 
 				!slices.Contains(p.Scopes, scope) || t.ObservedAt.Before(req.StartedAt) ||
 				!validDiscoveryTiming(t, p, now) {
 				v1Error(w, http.StatusBadRequest, "invalid_discovery_sighting", "Invalid discovery sighting.")
-				return
+				return false
 			}
+		}
+		return true
+	}
+	var changed int
+	switch r.PathValue("step") {
+	case "begin":
+		err = s.results.BeginDiscoveryPoll(r.Context(), req.Source, req.Revision, req.StartedAt)
+	case "batch":
+		if !validateSightings() {
+			return
+		}
+		changed, err = hopper.DiscoveryBatch(r.Context(), s.results, req.DiscoveryPoll, p.CompleteSnapshot, req.Sightings, req.Backfill)
+	case "complete":
+		if req.Streamed {
+			err = s.results.CompleteDiscoveryPoll(r.Context(), req.Source, req.Revision, req.StartedAt)
+			break
+		}
+		if !p.CompleteSnapshot {
+			v1Error(w, http.StatusBadRequest, "discovery_source_unapproved", "Discovery poll is outside the approved source policy.")
+			return
+		}
+		if req.Sightings == nil {
+			v1Error(w, http.StatusBadRequest, "missing_discovery_sightings", "Expected a sightings array.")
+			return
+		}
+		if !validateSightings() {
+			return
 		}
 		changed, err = hopper.DiscoverySnapshot(r.Context(), s.results, req.DiscoveryPoll, req.Sightings, req.Backfill)
 	default:

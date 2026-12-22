@@ -376,6 +376,24 @@ func DiscoverySnapshot(ctx context.Context, st *store.Store, poll DiscoveryPoll,
 	return st.AddDiscoverySnapshot(ctx, poll.Source, poll.Revision, poll.StartedAt, rows)
 }
 
+// DiscoveryBatch validates and records one batch of a streaming discovery poll.
+func DiscoveryBatch(
+	ctx context.Context, st *store.Store, poll DiscoveryPoll, completeSnapshot bool, sightings []Sighting, backfill bool,
+) (int, error) {
+	prepared, err := PrepareSightings(sightings, "forager")
+	if err != nil {
+		return 0, err
+	}
+	if len(prepared) != len(sightings) {
+		return 0, errors.New("discovery batch contained invalid or duplicate sightings")
+	}
+	rows, err := discoveryStoreRows(prepared, nil, backfill)
+	if err != nil {
+		return 0, err
+	}
+	return st.AddDiscoveryBatch(ctx, poll.Source, poll.Revision, poll.StartedAt, completeSnapshot, rows)
+}
+
 func discoveryStoreRows(prepared []Sighting, backlog map[string]bool, backfill bool) ([]store.Sighting, error) {
 	rows := make([]store.Sighting, len(prepared))
 	for i := range prepared {

@@ -131,6 +131,56 @@ func (st *Store) AddDiscoverySnapshot(ctx context.Context, source, revision stri
 	return len(changed), st.Cite(ctx, changed)
 }
 
+// AddDiscoveryBatch writes one chunk of a streaming discovery poll, attaching
+// the previous snapshot's checked_at as LastAbsentAt on newly inserted claims
+// when completeSnapshot is true.
+func (st *Store) AddDiscoveryBatch(
+	ctx context.Context, source, revision string, started time.Time, completeSnapshot bool, rows []Sighting,
+) (int, error) {
+	var changed []Claim
+	err := pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
+		var previous *time.Time
+		var healthy bool
+		err := tx.QueryRow(ctx, `SELECT checked_at, healthy FROM discovery_coverage
+			WHERE source = $1 AND revision = $2 AND started_at = $3 FOR SHARE`,
+			source, revision, started).Scan(&previous, &healthy)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errors.New("discovery poll superseded")
+		}
+		if err != nil || healthy {
+			return err
+		}
+		if completeSnapshot && previous != nil {
+			for i := range rows {
+				if rows[i].Discovery != nil {
+					rows[i].Discovery.LastAbsentAt = *previous
+				}
+			}
+		}
+		changed, err = insertSightings(ctx, tx, rows)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(changed), st.Cite(ctx, changed)
+}
+
+// CompleteDiscoveryPoll certifies a streaming discovery poll after every batch
+// succeeded, advancing checked_at to started and marking coverage healthy.
+func (st *Store) CompleteDiscoveryPoll(ctx context.Context, source, revision string, started time.Time) error {
+	tag, err := st.pool.Exec(ctx, `UPDATE discovery_coverage SET checked_at = started_at, healthy = true
+		WHERE source = $1 AND revision = $2 AND started_at = $3`,
+		source, revision, started)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.New("discovery poll superseded")
+	}
+	return nil
+}
+
 // DiscoverySample is the verdict and acquisition evidence for one artifact.
 type DiscoverySample struct {
 	DetectedAt         *time.Time
@@ -154,11 +204,25 @@ func (st *Store) DiscoveryEvidence(ctx context.Context, hashes [][]byte, sources
 		Coverage: make(map[string]DiscoveryCoverage),
 	}
 	err := pgx.BeginTxFunc(ctx, st.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT s.first_hostile_at, encode(s.sha256, 'hex'), coalesce(n.name, ''), s.version,
-			coalesce(s.acquired_independently AND v.outcome = 'ok' AND `+defaultClassSQL("v", "")+` = 'hostile'
+		rows, err := tx.Query(ctx, `SELECT
+			coalesce(s.first_hostile_at, CASE WHEN s.acquired_independently IS NULL
+				AND s.provenance->'fetch'->>'category' = 'new' AND s.provenance->'feed' IS NULL
+				AND coalesce(s.provenance->'fetch'->>'original_url', '') = ''
+				AND v.outcome = 'ok' AND `+defaultClassSQL("v", "")+` = 'hostile'
+				AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic')
+				AND s.label NOT IN ('good', 'dual-use', 'inconclusive', 'purgatory')
+				THEN v.formed_at END),
+			encode(s.sha256, 'hex'), coalesce(n.name, ''), s.version,
+			coalesce((s.acquired_independently IS TRUE
+				OR (s.acquired_independently IS NULL
+					AND s.provenance->'fetch'->>'category' = 'new' AND s.provenance->'feed' IS NULL
+					AND coalesce(s.provenance->'fetch'->>'original_url', '') = ''
+					AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic')))
+				AND v.outcome = 'ok' AND `+defaultClassSQL("v", "")+` = 'hostile'
 				AND s.label NOT IN ('good', 'dual-use', 'inconclusive', 'purgatory')
 				AND s.discovery_identity_ambiguous IS DISTINCT FROM true, false),
-			s.acquired_independently IS FALSE OR s.label IN ('good', 'dual-use', 'inconclusive', 'purgatory')
+			s.acquired_independently IS FALSE OR s.provenance->'feed' IS NOT NULL
+				OR s.label IN ('good', 'dual-use', 'inconclusive', 'purgatory')
 			FROM samples s LEFT JOIN names n ON n.id = s.name_id
 			LEFT JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = 1
 			WHERE s.sha256 = ANY($1)`, hashes)
