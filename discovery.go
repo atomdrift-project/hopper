@@ -238,24 +238,52 @@ func discoveryScope(subject string) string {
 	return "sha256"
 }
 
+// fallbackBounds brackets when a claim was made from the dates every sighting
+// carries. Hopper holding a claim proves it had been made, so first_seen caps hi
+// whatever date the source gives.
+func fallbackBounds(g *store.Sighting) (lo, hi time.Time) {
+	const fallbackSkew = time.Minute
+	reported := g.PublishedAt
+	if !reported.IsZero() && reported.After(time.Unix(0, 0)) {
+		utc := reported.UTC()
+		// A date-only timestamp (exact midnight UTC) spans the whole day;
+		// prefer first_seen when available so midnight doesn't falsely beat same-day catches.
+		if utc.Hour() == 0 && utc.Minute() == 0 && utc.Second() == 0 && utc.Nanosecond() == 0 {
+			if !g.FirstSeen.IsZero() && g.FirstSeen.After(time.Unix(0, 0)) {
+				return g.FirstSeen.Add(-fallbackSkew), g.FirstSeen.Add(fallbackSkew)
+			}
+			return utc.Add(-fallbackSkew), utc.Add(24*time.Hour + fallbackSkew)
+		}
+		hi = reported.Add(fallbackSkew)
+		if !g.FirstSeen.IsZero() && g.FirstSeen.After(time.Unix(0, 0)) {
+			hi = earlierBound(hi, g.FirstSeen.Add(fallbackSkew))
+		}
+		return reported.Add(-fallbackSkew), hi
+	}
+	if !g.FirstSeen.IsZero() && g.FirstSeen.After(time.Unix(0, 0)) {
+		return g.FirstSeen.Add(-fallbackSkew), g.FirstSeen.Add(fallbackSkew)
+	}
+	return time.Time{}, time.Time{}
+}
+
 func (p DiscoveryPolicy) assess(
-	s store.DiscoverySample, claims []store.Sighting, coverage map[string]store.DiscoveryCoverage, now time.Time,
+	sample store.DiscoverySample, claims []store.Sighting, coverage map[string]store.DiscoveryCoverage, now time.Time,
 ) Discovery {
-	result := Discovery{Status: "unknown", Reason: "detection_unverified", Scope: discoveryScope(s.Name)}
+	result := Discovery{Status: "unknown", Reason: "detection_unverified", Scope: discoveryScope(sample.Name)}
 	var threats, uncertain int
 	// Hopper timestamps its acceptance of the initial verdict. Use one
 	// second of uncertainty for database/application clock differences.
 	detectionSkew := time.Second
 	var detected time.Time
-	if s.DetectedAt != nil {
-		detected = *s.DetectedAt
+	if sample.DetectedAt != nil {
+		detected = *sample.DetectedAt
 	}
 	var minimum time.Duration
 	beaten := false
 	for i := range claims {
 		g := &claims[i]
 		c := Sighting{Subject: g.Subject, Affected: g.Affected}
-		if !c.Covers(s.Version) {
+		if !c.Covers(sample.Version) {
 			continue
 		}
 		threats++
@@ -274,7 +302,21 @@ func (p DiscoveryPolicy) assess(
 		if dispute != "" {
 			result.Disputes = append(result.Disputes, PublicationDispute{g.Source, g.Subject, g.Affected, g.URL, dispute, *g.Discovery})
 		}
-		if !isSHA256Hex(g.Subject) && (s.Version == "" || (g.Affected != AllVersions && !slices.Contains(namedVersions(g.Affected), s.Version))) {
+		// When rich discovery timing lacks a lower bound (e.g. first baseline
+		// snapshot of an undated feed, historical sightings, or RSS feeds),
+		// fall back to published_at / first_seen with a 60s skew margin.
+		if lo.IsZero() && dispute == "" {
+			fbLo, fbHi := fallbackBounds(g)
+			lo = fbLo
+			hi = earlierBound(hi, fbHi)
+			// A source can date, or re-date, a claim after it was already
+			// held. Such a date says nothing about when the claim was made.
+			if lo.After(hi) {
+				lo = time.Time{}
+			}
+		}
+		if !isSHA256Hex(g.Subject) &&
+			(sample.Version == "" || (g.Affected != AllVersions && !slices.Contains(namedVersions(g.Affected), sample.Version))) {
 			uncertain++
 			continue
 		}
@@ -290,11 +332,11 @@ func (p DiscoveryPolicy) assess(
 			uncertain++
 		}
 	}
-	if s.Excluded {
+	if sample.Excluded {
 		result.Status, result.Reason = "ineligible", "acquisition_or_review"
 		return result
 	}
-	if !s.Eligible || detected.IsZero() || !detected.Before(now) {
+	if !sample.Eligible || detected.IsZero() || !detected.Before(now) {
 		return result
 	}
 	result.DetectedAt = detected
@@ -306,49 +348,44 @@ func (p DiscoveryPolicy) assess(
 		result.Reason = "claim_timing_unknown"
 		return result
 	}
-	if strings.HasPrefix(s.Name, "pkg:") && s.Version == "" {
+	if strings.HasPrefix(sample.Name, "pkg:") && sample.Version == "" {
 		result.Reason = "version_unknown"
 		return result
 	}
 	scope := result.Scope
-	// Prefer complete-snapshot sources when any cover this scope; otherwise
-	// require fresh checkpoints from the monitored sources configured for it.
-	hasComplete := false
-	for _, policy := range p {
-		if policy.CompleteSnapshot && slices.Contains(policy.Scopes, scope) {
-			hasComplete = true
-			break
-		}
-	}
-	covered := false
+	// Collect every healthy, fresh monitored source covering this scope.
+	// At least one healthy, fresh source is required; one degraded feed does
+	// not hide verified coverage from the healthy ones, and result.Sources
+	// names only the feeds that were actually checked.
+	var stale, unavailable bool
 	for source, policy := range p {
-		if !slices.Contains(policy.Scopes, scope) {
-			continue
-		}
-		if hasComplete && !policy.CompleteSnapshot {
-			continue
-		}
-		if policy.FreshForSeconds <= 0 {
+		if !slices.Contains(policy.Scopes, scope) || policy.FreshForSeconds <= 0 {
 			continue
 		}
 		c := coverage[source]
 		if !c.Healthy || c.Revision != policy.Revision || c.CheckedAt == nil {
-			result.Reason = "coverage_unavailable"
-			return result
+			unavailable = true
+			continue
 		}
 		skew := time.Duration(policy.ClockSkewSeconds) * time.Second
 		checked := c.CheckedAt.Add(-skew)
 		expiry := checked.Add(time.Duration(policy.FreshForSeconds) * time.Second)
 		if !checked.After(detected.Add(detectionSkew)) || checked.After(now) || !expiry.After(now) {
-			result.Reason = "coverage_stale"
-			return result
+			stale = true
+			continue
 		}
 		result.CheckedAt, result.ExpiresAt = earlierBound(result.CheckedAt, checked), earlierBound(result.ExpiresAt, expiry)
 		result.Sources = append(result.Sources, source)
-		covered = true
 	}
-	if !covered {
-		result.Reason = "scope_uncovered"
+	if len(result.Sources) == 0 {
+		switch {
+		case stale:
+			result.Reason = "coverage_stale"
+		case unavailable:
+			result.Reason = "coverage_unavailable"
+		default:
+			result.Reason = "scope_uncovered"
+		}
 		return result
 	}
 	slices.Sort(result.Sources)

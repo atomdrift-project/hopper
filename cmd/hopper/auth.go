@@ -9,8 +9,8 @@ package main
 // included — the local litmus worker among them.
 //
 // Only the liveness, readiness, and metrics probes are exempt, so monitoring,
-// Prometheus, and the systemd watchdog work without holding a credential.
-// None of them expose sample data. The HTML dashboard is not served by this
+// Prometheus, and the systemd watchdog work without holding a credential, and
+// the security.txt redirect. None of them expose sample data. The HTML dashboard is not served by this
 // listener at all; it has its own, bound to loopback by default.
 
 import (
@@ -35,6 +35,19 @@ var authExemptPaths = map[string]bool{
 	"/_/health": true,
 	"/_/ready":  true,
 	"/_/metrik": true,
+	// A researcher reporting a vulnerability holds no token.
+	securityTxtPath: true,
+}
+
+// securityTxtPath is where RFC 9116 has researchers look for how to report a
+// vulnerability. Every listener redirects it to the organization's one copy.
+const (
+	securityTxtPath = "/.well-known/security.txt"
+	securityTxtURL  = "https://isotope13.io/.well-known/security.txt"
+)
+
+func registerSecurityTxt(mux *http.ServeMux) {
+	mux.Handle("GET "+securityTxtPath, http.RedirectHandler(securityTxtURL, http.StatusFound))
 }
 
 // tokenDigest is the SHA-256 of the bearer token the API requires.

@@ -784,6 +784,7 @@ func (s *apiServer) registerLoadAPI(mux *http.ServeMux) {
 
 func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, func(http.ResponseWriter, *http.Request))) {
 	registerRetired(mux)
+	registerSecurityTxt(mux)
 	// Read routes: safe against any backend, including a logical-replication
 	// subscriber (serve-replica). File-serving routes need a data root; a
 	// replica API typically has no corpus on disk, so they exist only when
@@ -3663,7 +3664,9 @@ func (s *apiServer) handleProvenance(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// The sidecar is fixed for a content-addressed sha256, so it never changes:
 	// mark it immutable with a one-year max-age (HTTP's effective "forever").
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	// Private: "public" lets a shared cache, such as the CDN in front of the
+	// tunnel, answer callers that hold no token (RFC 9111 section 3.5).
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	if _, err := w.Write(prov); err != nil {
 		slog.Warn("write provenance failed", "sha256", sha, "error", err)
 	}
@@ -3860,8 +3863,10 @@ func (s *apiServer) streamOpenedMember(ctx context.Context, w http.ResponseWrite
 	}
 
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// Content-addressed by sha256: the extracted member's bytes never change.
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	// Private, so no shared cache serves them to a caller without a token.
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 
 	// Compressed tars (tar.xz/tar.zst/tar.gz/tar.bz2) are not seekable, so
 	// extracting member K re-runs the whole decompressor from byte 0 — O(N×M) for

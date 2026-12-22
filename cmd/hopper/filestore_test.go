@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/atomdrift-project/hopper/store"
@@ -63,6 +64,10 @@ func TestHandleFileFromStore(t *testing.T) {
 			}
 			if tc.wantCode == http.StatusOK && w.Body.String() != string(content) {
 				t.Errorf("served %q", w.Body)
+			}
+			// "public" would let a shared cache answer callers without a token.
+			if cc := w.Header().Get("Cache-Control"); tc.wantCode == http.StatusOK && !strings.HasPrefix(cc, "private,") {
+				t.Errorf("Cache-Control %q on authenticated bytes", cc)
 			}
 			l, err := st.LabelOf(t.Context(), digestOf(sha))
 			if err != nil {

@@ -123,7 +123,7 @@ loopback for an SSH forward.
 ```
 
 `--token-file` requires `Authorization: Bearer <token>` on every API route
-except the liveness, readiness, and metrics probes — loopback callers included,
+except the liveness, readiness, and metrics probes and `security.txt` — loopback callers included,
 because a Cloudflare tunnel terminates on loopback and a loopback exemption
 would be an internet exemption. Clients (scan's workers and uploader, hopper's
 own `triage` and `post-triage`) read the same token from `~/.tok/hopper`. The

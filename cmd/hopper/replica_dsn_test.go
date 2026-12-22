@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -44,5 +45,18 @@ func TestForceReadOnlyDSN(t *testing.T) {
 
 	if _, err := forceReadOnlyDSN("host=localhost dbname=hopper"); err == nil {
 		t.Fatal("keyword/value DSN accepted; want error")
+	}
+}
+
+// A rejected DSN ends up in the service log, so the error must not quote it.
+func TestForceReadOnlyDSNHidesPassword(t *testing.T) {
+	for _, dsn := range []string{
+		"host=db user=hopper password=hunter2",
+		"mysql://hopper:hunter2@db/hopper",
+		"postgres://hopper:hunter2@db:bad/hopper",
+	} {
+		if _, err := forceReadOnlyDSN(dsn); err == nil || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("forceReadOnlyDSN error = %v", err)
+		}
 	}
 }

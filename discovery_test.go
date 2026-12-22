@@ -93,3 +93,40 @@ func TestDiscoveryNeedsCoverageAndAllAccusations(t *testing.T) {
 	now = checked.Add(2 * time.Hour)
 	check("unknown")
 }
+
+// A claim's own date never outranks hopper having already held the claim: a
+// source that re-dates an old claim must not turn a late detection into a first.
+func TestFallbackDateCannotPostdateReceipt(t *testing.T) {
+	d := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	checked, now := d.Add(time.Hour), d.Add(2*time.Hour)
+	s := store.DiscoverySample{
+		SHA:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Name: "pkg:npm/example", Version: "1", DetectedAt: &d, Eligible: true,
+	}
+	p := DiscoveryPolicy{"pilot": {Revision: "v1", Scopes: []string{"pkg:npm"}, FreshForSeconds: 7200}}
+	c := map[string]store.DiscoveryCoverage{"pilot": {Revision: "v1", CheckedAt: &checked, Healthy: true}}
+	for _, tc := range []struct {
+		name            string
+		published, seen time.Time
+		observed        time.Time
+		want            string
+	}{
+		{name: "dated after detection", published: d.Add(time.Hour), seen: d.Add(90 * time.Minute), want: "first"},
+		{name: "dated before detection", published: d.Add(-time.Hour), seen: d.Add(time.Hour), want: "beaten"},
+		{name: "undated, received later", seen: d.Add(time.Hour), want: "first"},
+		{name: "held before detection, re-dated after", published: d.Add(time.Hour), seen: d.Add(-time.Hour), want: "beaten"},
+		{name: "held just after detection, dated much later", published: d.Add(24 * time.Hour), seen: d.Add(30 * time.Second), want: "unknown"},
+		{name: "observed before its date", published: d.Add(24 * time.Hour), observed: d.Add(time.Hour), want: "unknown"},
+	} {
+		g := store.Sighting{
+			Source: "pilot", Operator: "pilot", Subject: s.Name, Affected: "1",
+			PublishedAt: tc.published, FirstSeen: tc.seen,
+		}
+		if !tc.observed.IsZero() {
+			g.Discovery = &store.SightingTiming{Revision: "v1", ObservedAt: tc.observed}
+		}
+		if got := p.assess(s, []store.Sighting{g}, c, now); got.Status != tc.want {
+			t.Errorf("%s: want %s, got %+v", tc.name, tc.want, got)
+		}
+	}
+}

@@ -248,3 +248,28 @@ func TestAuthorizeRequestWithoutATokenSendsNoHeader(t *testing.T) {
 		t.Errorf("Authorization set without a token: %q", got)
 	}
 }
+
+// security.txt redirects through the whole chain, on a primary (even while it
+// is starting) and a replica, for a caller with neither token nor user agent.
+func TestSecurityTxtRedirects(t *testing.T) {
+	for name, register := range map[string]func(*http.ServeMux){
+		"primary": (&apiServer{}).registerLoadAPI,
+		"replica": (&apiServer{readOnly: true}).registerAPI,
+	} {
+		mux := http.NewServeMux()
+		register(mux)
+		h := authMiddleware(testDigest(t), agentMiddleware(mux))
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(method, "/.well-known/security.txt", http.NoBody))
+			if got := rec.Header().Get("Location"); rec.Code != http.StatusFound || got != "https://isotope13.io/.well-known/security.txt" {
+				t.Errorf("%s %s: status %d, Location %q", name, method, rec.Code, got)
+			}
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/.well-known/other", http.NoBody))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: neighbouring path status %d, want 401", name, rec.Code)
+		}
+	}
+}

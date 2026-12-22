@@ -700,7 +700,9 @@ func cmdServeReplica(ctx context.Context) error {
 func forceReadOnlyDSN(dsn string) (string, error) {
 	u, err := url.Parse(dsn)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
-		return "", fmt.Errorf("--db must be a postgres:// DSN (got %q)", dsn)
+		// Neither the DSN nor the parse error, which quotes it: both can carry
+		// the password into the service log.
+		return "", errors.New("--db must be a postgres:// URL")
 	}
 	q := u.Query()
 	opts := strings.TrimSpace(q.Get("options") + " -c default_transaction_read_only=on")
@@ -1098,6 +1100,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 		dashMux := http.NewServeMux()
 		dashMux.HandleFunc("GET /workers.json", wd.workersJSON)
 		dashMux.HandleFunc("/", wd.handler)
+		registerSecurityTxt(dashMux)
 		if err := startHTTPServer(ctx, *dashAddr, recoverMiddleware(obs.Middleware(dashMux))); err != nil {
 			slog.Warn("web dashboard disabled", "error", err)
 			wd = nil

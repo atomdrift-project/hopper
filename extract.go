@@ -46,12 +46,12 @@ func IsCorruptArchive(err error) bool {
 const maxNestedArchiveBytes = 2 << 30 // 2 GiB
 
 // NestedSpoolDir is the directory streamNestedMember spools intermediate
-// archives into. An empty value falls back to os.TempDir() (i.e. $TMPDIR or
-// /tmp), which under systemd's PrivateTmp is frequently a tmpfs (RAM-backed) —
-// spooling a multi-GB inner container there would defeat the point of
-// streaming. main sets this to an on-disk path under the data root before the
-// server starts serving; it is only read afterwards, so no synchronisation is
-// needed.
+// archives into, and streamWithPasswords the members it decrypts. An empty
+// value falls back to os.TempDir() (i.e. $TMPDIR or /tmp), which under
+// systemd's PrivateTmp is frequently a tmpfs (RAM-backed) — spooling a
+// multi-GB inner container there would defeat the point of streaming. main
+// sets this to an on-disk path under the data root before the server starts
+// serving; it is only read afterwards, so no synchronisation is needed.
 var NestedSpoolDir string
 
 // StreamArchiveMember writes the single member innerPath out of an archive to w
@@ -369,7 +369,7 @@ func stream7zMember(src io.ReaderAt, size int64, member string, maxBytes int64, 
 // first: a wrong password may only fail partway through (a decode/CRC error),
 // so decoding to the side keeps corrupt bytes from ever reaching w.
 func streamWithPasswords(kind string, setLen func(int64), w io.Writer, try func(pw string, out io.Writer) (int64, error)) error {
-	tmp, err := os.CreateTemp("", "hopper-"+kind+"-*")
+	tmp, err := os.CreateTemp(NestedSpoolDir, "hopper-"+kind+"-*")
 	if err != nil {
 		return fmt.Errorf("%s temp: %w", kind, err)
 	}
@@ -567,7 +567,7 @@ func streamCpioMember(r io.Reader, member string, maxBytes int64, setLen func(in
 		// namesize comes straight from an untrusted header field; a crafted
 		// value would otherwise allocate up to 4 GiB for a single member name.
 		// Real paths are far smaller than the cap.
-		if namesize < 0 || namesize > cpioMaxNameSize {
+		if namesize > cpioMaxNameSize {
 			return fmt.Errorf("cpio: implausible name size %d", namesize)
 		}
 		name := make([]byte, namesize)
@@ -603,14 +603,15 @@ func streamCpioMember(r io.Reader, member string, maxBytes int64, setLen func(in
 }
 
 // cpioField parses the k-th 8-char hex field of a newc cpio header (fields
-// follow the 6-byte magic).
+// follow the 6-byte magic). Parsed as unsigned, so a header cannot smuggle in a
+// negative size with a leading "-".
 func cpioField(hdr []byte, k int) (int64, error) {
 	off := 6 + k*8
-	v, err := strconv.ParseInt(string(hdr[off:off+8]), 16, 64)
+	v, err := strconv.ParseUint(string(hdr[off:off+8]), 16, 32)
 	if err != nil {
 		return 0, fmt.Errorf("cpio field %d: %w", k, err)
 	}
-	return v, nil
+	return int64(v), nil
 }
 
 // streamDebMember reads the deb's outer ar archive, finds its data.tar.* member
@@ -635,6 +636,11 @@ func streamDebMember(src io.ReaderAt, size int64, member string, maxBytes int64,
 			return fmt.Errorf("deb ar size: %w", err)
 		}
 		dataOff := off + 60
+		// The size is untrusted: a negative one would step the scan backwards,
+		// and could loop it over the same header forever.
+		if msize < 0 || msize > size-dataOff {
+			return fmt.Errorf("deb: implausible ar member size %d", msize)
+		}
 		if strings.HasPrefix(name, "data.tar") {
 			sub := io.NewSectionReader(src, dataOff, msize)
 			// cleave records deb members under the ar member's stem, e.g.

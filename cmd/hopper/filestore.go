@@ -39,8 +39,10 @@ func (s *apiServer) serveFileFromStore(ctx context.Context, w http.ResponseWrite
 		}
 		defer o.f.Close() //nolint:errcheck // best-effort close
 		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		// Content-addressed by sha256: the bytes never change, so cache forever.
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		// Private, so no shared cache serves them to a caller without a token.
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 		http.ServeContent(w, r, o.stat.Name(), o.stat.ModTime(), o.f)
 		return
 	}

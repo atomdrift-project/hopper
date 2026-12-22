@@ -655,7 +655,7 @@ func (w *writer) verdicts(ctx context.Context) error {
 			OR (s.id = ANY($2) AND s.acquired_independently AND s.first_hostile_at IS NULL
 				AND s.label = 'unknown' AND EXISTS (
 					SELECT 1 FROM verdicts v WHERE v.sample_id = s.id AND v.scanner_id = 1
-					AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic')))`,
+					AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic', 'llm', 'drift_llm')))`,
 			discoveryClear, discoveryStart); err != nil {
 			return fmt.Errorf("record discovery: %w", err)
 		}

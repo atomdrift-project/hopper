@@ -209,7 +209,7 @@ func (st *Store) DiscoveryEvidence(ctx context.Context, hashes [][]byte, sources
 				AND s.provenance->'fetch'->>'category' = 'new' AND s.provenance->'feed' IS NULL
 				AND coalesce(s.provenance->'fetch'->>'original_url', '') = ''
 				AND v.outcome = 'ok' AND `+defaultClassSQL("v", "")+` = 'hostile'
-				AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic')
+				AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic', 'llm', 'drift_llm')
 				AND s.label NOT IN ('good', 'dual-use', 'inconclusive', 'purgatory')
 				THEN v.formed_at END),
 			encode(s.sha256, 'hex'), coalesce(n.name, ''), s.version,
@@ -217,7 +217,7 @@ func (st *Store) DiscoveryEvidence(ctx context.Context, hashes [][]byte, sources
 				OR (s.acquired_independently IS NULL
 					AND s.provenance->'fetch'->>'category' = 'new' AND s.provenance->'feed' IS NULL
 					AND coalesce(s.provenance->'fetch'->>'original_url', '') = ''
-					AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic')))
+					AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic', 'llm', 'drift_llm')))
 				AND v.outcome = 'ok' AND `+defaultClassSQL("v", "")+` = 'hostile'
 				AND s.label NOT IN ('good', 'dual-use', 'inconclusive', 'purgatory')
 				AND s.discovery_identity_ambiguous IS DISTINCT FROM true, false),
@@ -242,12 +242,13 @@ func (st *Store) DiscoveryEvidence(ctx context.Context, hashes [][]byte, sources
 		if len(subjects) == 0 {
 			return nil
 		}
-		rows, err = tx.Query(ctx, `SELECT C.subject, C.source, C.operator, C.affected, C.claim, C.url, C.discovery
+		rows, err = tx.Query(ctx, `SELECT C.subject, C.source, C.operator, C.affected, C.claim, C.url, C.discovery,
+			coalesce(C.published_at, 'epoch'::timestamptz), coalesce(C.first_seen, 'epoch'::timestamptz)
 			FROM (
-				SELECT subject, source, operator, affected, claim, url, discovery
+				SELECT subject, source, operator, affected, claim, url, discovery, published_at, first_seen
 				FROM sightings WHERE subject = ANY($1) AND claim IN ('malicious', 'suspicious')
 				UNION ALL
-				SELECT subject, source, '', affected, 'malicious', '', NULL::jsonb
+				SELECT subject, source, '', affected, 'malicious', '', NULL::jsonb, NULL::timestamptz, NULL::timestamptz
 				FROM discovery_withdrawals WHERE subject = ANY($1)
 			) C LIMIT $2`, subjects, ledgerRows+1)
 		if err != nil {
@@ -255,9 +256,17 @@ func (st *Store) DiscoveryEvidence(ctx context.Context, hashes [][]byte, sources
 		}
 		for rows.Next() {
 			var g Sighting
-			if err := rows.Scan(&g.Subject, &g.Source, &g.Operator, &g.Affected, &g.Claim, &g.URL, &g.Discovery); err != nil {
+			err := rows.Scan(
+				&g.Subject, &g.Source, &g.Operator, &g.Affected, &g.Claim,
+				&g.URL, &g.Discovery, &g.PublishedAt, &g.FirstSeen,
+			)
+			if err != nil {
 				rows.Close()
 				return err
+			}
+			g.clean()
+			if g.FirstSeen.Equal(time.Unix(0, 0)) {
+				g.FirstSeen = time.Time{}
 			}
 			inputs.Claims[g.Subject] = append(inputs.Claims[g.Subject], g)
 		}
