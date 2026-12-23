@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -642,4 +643,121 @@ func TestWriteAgreeingNewerScanRefreshes(t *testing.T) {
 	member("r2", day("2026-11-12", 17))
 	from("archive c", "2026-12-14", 17, "r2").write(ctx, t, st)
 	member("r2", day("2026-12-14", 17))
+}
+
+// A scan that did not ask the LLM does not lower a verdict the LLM raised, nor
+// drop its opinion; one that asked, or that is as severe, replaces it. From
+// pymilvus 3.0.6 (2026-12-22), a credential stealer the rules and the model
+// called benign and the LLM hostile: two triage rescans with no LLM each put
+// it back to benign, the second for 47 minutes.
+func TestWriteKeepsLLMVerdict(t *testing.T) {
+	const wheel, reason = "pymilvus wheel", "Credential stealer injected into pymilvus"
+	verdict := func(class, by string, more map[string]any) map[string]any {
+		v := map[string]any{"outcome": "ok", "class": class, "by": by}
+		if class == "benign" {
+			v["fires_at"] = -1
+		} else {
+			v["fires_at"] = 250
+		}
+		maps.Copy(v, more)
+		return v
+	}
+	graded := func(class string) map[string]any {
+		return map[string]any{"class": class, "conf": 0.95, "reason": reason}
+	}
+	// scan uploads a scan of the wheel alone, minute minutes past the hour.
+	scan := func(t *testing.T, st *Store, minute int, verdict, llm map[string]any) Stats {
+		t.Helper()
+		root := map[string]any{
+			"sha256": sum(wheel), "size": 100, "type": "wheel", "verdict": verdict,
+			"ml": map[string]any{"class": "benign", "fires_at": -1, "prob": 0.05},
+		}
+		if llm != nil {
+			root["llm"] = llm
+		}
+		r := &result{
+			header: fmt.Sprintf(`{"v":8,"scan":{"engine":"3.2.0","ruleset":"r%d","level":25,"worker":"w1","at":"2026-12-22T07:%02d:00Z","ms":40},"files":1}`, minute, minute),
+			files:  []map[string]any{root},
+		}
+		return r.write(t.Context(), t, st)
+	}
+	// raised is a store holding the LLM's verdict, as the worker left it: the
+	// verdict without the LLM first, then the LLM's.
+	raised := func(t *testing.T) *Store {
+		t.Helper()
+		st := open(t)
+		scan(t, st, 25, verdict("benign", "ml", map[string]any{"llm_admission": "required"}), nil)
+		scan(t, st, 25, verdict("hostile", "llm", map[string]any{"llm_admission": "required", "reason": reason}), graded("hostile"))
+		if got := atomscanClass(t.Context(), t, st, wheel); got != "hostile" {
+			t.Fatalf("stored %s: the LLM's amendment did not raise the verdict", got)
+		}
+		return st
+	}
+	hasLLM := func(t *testing.T, st *Store) bool {
+		t.Helper()
+		var has bool
+		if err := st.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM verdicts v JOIN samples s ON s.id = v.sample_id
+			WHERE s.sha256 = $1 AND v.scanner_id = $2)`, digestOf(wheel), jurors["llm"]).Scan(&has); err != nil {
+			t.Fatal(err)
+		}
+		return has
+	}
+
+	for _, tt := range []struct {
+		name    string
+		verdict map[string]any
+		llm     map[string]any
+		class   string
+		llmRow  bool
+	}{
+		{"no LLM, benign", verdict("benign", "ml", nil), nil, "hostile", true},
+		{"no LLM, suspicious", verdict("suspicious", "ml", nil), nil, "hostile", true},
+		{"LLM still to answer", verdict("benign", "ml", map[string]any{"llm_admission": "required"}), nil, "hostile", true},
+		{
+			"LLM call failed",
+			verdict("benign", "ml", map[string]any{"llm_admission": "required"}),
+			map[string]any{"outcome": "error", "error": "endpoint timed out", "model": "test-8B"},
+			"hostile", true,
+		},
+		{"LLM says benign", verdict("benign", "llm", map[string]any{"llm_admission": "required"}), graded("benign"), "benign", true},
+		{"nothing to ask the LLM", verdict("benign", "ml", map[string]any{"llm_admission": "none"}), nil, "benign", false},
+		{"rules convict without it", verdict("hostile", "floor", nil), nil, "hostile", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := raised(t)
+			scan(t, st, 34, tt.verdict, tt.llm)
+			if got := atomscanClass(t.Context(), t, st, wheel); got != tt.class {
+				t.Errorf("stored %s, want %s", got, tt.class)
+			}
+			if got := hasLLM(t, st); got != tt.llmRow {
+				t.Errorf("LLM opinion stored: %v, want %v", got, tt.llmRow)
+			}
+		})
+	}
+
+	t.Run("a kept verdict keeps its ruleset and is replaced by the next answer", func(t *testing.T) {
+		st := raised(t)
+		if got := scan(t, st, 34, verdict("benign", "ml", nil), nil); got.Verdicts != 0 || got.JurorsRemoved != 0 || got.Deferred != 1 || got.Judged != 0 {
+			t.Errorf("stats %+v: want the scan's verdict deferred and nothing written", got)
+		}
+		rec, err := st.BySHA256(t.Context(), digestOf(wheel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Class != "hostile" || rec.Reason != reason || rec.Ruleset != "r25" {
+			t.Errorf("record %s %q ruleset %s: want the LLM's verdict under the ruleset it was formed with", rec.Class, rec.Reason, rec.Ruleset)
+		}
+		var at time.Time
+		if err := st.pool.QueryRow(t.Context(), `SELECT c.scanned_at FROM scans c JOIN samples s ON s.id = c.sample_id WHERE s.sha256 = $1`,
+			digestOf(wheel)).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		if at.UTC().Minute() != 34 {
+			t.Errorf("scanned at %s: the rescan was not recorded", at.UTC())
+		}
+		scan(t, st, 35, verdict("benign", "llm", map[string]any{"llm_admission": "required"}), graded("benign"))
+		if got := atomscanClass(t.Context(), t, st, wheel); got != "benign" {
+			t.Errorf("stored %s: the LLM's newer answer did not replace the kept verdict", got)
+		}
+	})
 }

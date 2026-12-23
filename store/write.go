@@ -219,6 +219,10 @@ type writer struct {
 	stats     Stats
 	// labelled is set when the scanned artifact is labelled good or bad.
 	labelled bool
+	// kept is set when the scanned artifact's stored verdict is one the LLM
+	// raised, and this scan would lower it without having asked the LLM
+	// (askedLLM): the stored opinion stands.
+	kept bool
 }
 
 // conclusion is the outcome of a verdict, its class, and its error text when
@@ -305,7 +309,7 @@ func (w *writer) read(ctx context.Context, idx []int) (stale []int, err error) {
 			coalesce(a.formed_at >= $6, false),
 			(u.type <> '' AND s.file_type IS DISTINCT FROM u.type) OR (s.size_bytes IS NULL AND u.size > 0),
 			a.class::text, a.fires_at, coalesce(a.summary->>'reason', '') <> '', coalesce(a.summary ? 'top', false),
-			a.formed_at, a.outcome::text, a.ruleset, a.digest, a.summary - 'eng'
+			a.formed_at, a.outcome::text, a.ruleset, a.digest, a.summary - 'eng', coalesce(a.summary->>'by', '')
 		FROM unnest($1::bytea[], $3::text[], $4::bigint[]) WITH ORDINALITY AS u(sha, type, size, ord)
 		JOIN samples s ON s.sha256 = u.sha
 		LEFT JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = $5`,
@@ -322,7 +326,7 @@ func (w *writer) read(ctx context.Context, idx []int) (stale []int, err error) {
 	if _, err := pgx.ForEachRow(rows, []any{
 		&ord, &id, &held, &scanned, &settled, &retype,
 		&stored.class, &stored.firesAt, &stored.reason, &stored.top, &stored.formedAt,
-		&stored.outcome, &stored.ruleset, &stored.digest, &stored.summary,
+		&stored.outcome, &stored.ruleset, &stored.digest, &stored.summary, &stored.by,
 	}, func() error {
 		i := idx[ord-1]
 		own := slices.ContainsFunc(held, func(s int16) bool {
@@ -332,7 +336,7 @@ func (w *writer) read(ctx context.Context, idx []int) (stale []int, err error) {
 		w.scanned[i], w.settled[i], w.thinner[i] = scanned, settled && i > 0, false
 		w.same[i] = len(held) == 0 && w.sameAs(i, &stored)
 		if i == 0 {
-			w.reclaim = time.Time{}
+			w.reclaim, w.kept = time.Time{}, false
 		}
 		old, hasOld := stored.facts()
 		line, hasLine := factsOf(w.files[i].Verdict)
@@ -340,6 +344,8 @@ func (w *writer) read(ctx context.Context, idx []int) (stale []int, err error) {
 		case !hasOld || !hasLine:
 		case i > 0:
 			w.thinner[i] = heldBack(old, line)
+		case stored.by == "llm" && classRank[line.class] < classRank[old.class] && !w.askedLLM():
+			w.kept = true
 		case stored.formedAt.After(w.files[0].Scan.At) && heldBack(line, old):
 			w.reclaim = *stored.formedAt
 		default:
@@ -352,6 +358,27 @@ func (w *writer) read(ctx context.Context, idx []int) (stale []int, err error) {
 		return nil, fmt.Errorf("sample ids: %w", err)
 	}
 	return stale, nil
+}
+
+// askedLLM reports whether the scan put the artifact to the LLM: its line
+// carries the opinion of a call that worked, or says scan's gate ran and found
+// nothing to ask. A worker with no LLM runs no gate, and one whose call is
+// still out, or failed, has admitted the artifact without an answer. None of
+// those can say the LLM was wrong. On 2026-12-22 triage rescans with no LLM
+// twice lowered pymilvus 3.0.6, a live credential stealer the LLM had called
+// hostile, to benign. A worker that has the LLM posts again with its answer,
+// whatever it is, so a kept verdict lasts only until the LLM is next asked.
+func (w *writer) askedLLM() bool {
+	var opinion struct {
+		Outcome string `json:"outcome"`
+	}
+	if o, has := w.files[0].Jurors["llm"]; has && json.Unmarshal(o, &opinion) == nil && cmp.Or(opinion.Outcome, "ok") == "ok" {
+		return true
+	}
+	var verdict struct {
+		LLMAdmission string `json:"llm_admission"`
+	}
+	return json.Unmarshal(w.files[0].Verdict, &verdict) == nil && verdict.LLMAdmission == "none"
 }
 
 // formed is the time file i's opinion rows are written as formed: the scan's,
@@ -371,6 +398,7 @@ type storedOpinion struct {
 	firesAt  *int
 	outcome  *string
 	ruleset  *string
+	by       string // the juror that decided it
 	digest   []byte
 	summary  []byte // without the engine, which no comparison reads
 	reason   bool   // it carries a reason: the interpretation a person reads
@@ -513,7 +541,8 @@ func heldBack(older, newer opinionFacts) bool {
 // the time, so the verdict from the last scan that worked keeps the ruleset
 // it was confirmed under (on a first row too: a member scanned alone for the
 // first time takes its verdict's) and the file stops looking overdue to the
-// rescan-by-age sweep. An earlier upload than the one recorded, or the same
+// rescan-by-age sweep. So does a scan whose verdict was not taken
+// (writer.kept). An earlier upload than the one recorded, or the same
 // one again, writes nothing.
 //
 // It also records whether the scan left something for triage (scans.flagged):
@@ -530,13 +559,14 @@ func (w *writer) stamp(ctx context.Context) error {
 	if outcome == "" {
 		return nil // the artifact's line carries no verdict: nothing was concluded
 	}
+	formed := outcome == "ok" && !w.kept // the stored verdict is this scan's
 	var (
 		admission *string
 		v         struct {
 			LLMAdmission string `json:"llm_admission"`
 		}
 	)
-	if outcome == "ok" && json.Unmarshal(w.files[0].Verdict, &v) == nil {
+	if formed && json.Unmarshal(w.files[0].Verdict, &v) == nil {
 		switch v.LLMAdmission {
 		case "":
 		case "required", "optional", "none":
@@ -560,12 +590,12 @@ func (w *writer) stamp(ctx context.Context) error {
 		WHERE scans.scanned_at < EXCLUDED.scanned_at
 		   OR (scans.scanned_at = EXCLUDED.scanned_at AND $5
 		       AND (scans.ruleset, scans.engine) IS DISTINCT FROM (EXCLUDED.ruleset, EXCLUDED.engine))`,
-		w.ids[0], scan.At, scan.Ruleset, scan.Engine, outcome == "ok", atomscan,
+		w.ids[0], scan.At, scan.Ruleset, scan.Engine, formed, atomscan,
 		[]int16{atomscan, jurors["floor"], jurors["ml"]}, admission)
 	if err != nil {
 		return fmt.Errorf("stamp: %w", err)
 	}
-	if outcome == "ok" {
+	if formed {
 		w.stats.Stamped = tag.RowsAffected()
 	}
 	return nil
@@ -612,6 +642,11 @@ func (w *writer) verdicts(ctx context.Context) error {
 		return err
 	}
 	w.stats.Judged, w.stats.Deferred, w.stats.ReportsUnchanged = r.judged, r.deferred, r.reports
+	if w.kept {
+		slog.InfoContext(ctx, "store: write: kept the LLM's verdict; this scan lowers it without asking the LLM",
+			"artifact", hex.EncodeToString(w.files[0].SHA256), "scanned_class", w.outcome[0].class,
+			"ruleset", w.files[0].Scan.Ruleset, "scanned_at", w.files[0].Scan.At)
+	}
 	if len(r.lead.ids) == 0 {
 		return nil
 	}
@@ -721,7 +756,11 @@ func (w *writer) rows(only map[int64]bool) (*verdictRows, error) {
 			r.deferred++
 			continue
 		}
-		r.judged++
+		if i == 0 && w.kept {
+			r.deferred++
+		} else {
+			r.judged++
+		}
 		var verdict struct {
 			Outcome string `json:"outcome"`
 			Class   string `json:"class"`
@@ -753,7 +792,13 @@ func (w *writer) rows(only map[int64]bool) (*verdictRows, error) {
 // benign drops it, as it always did: the LLM is asked to explain a flagged
 // verdict (no worker asks it of a benign one), so what it wrote explains a
 // verdict this scan no longer reaches.
+//
+// An artifact whose stored verdict is kept (writer.kept) keeps its jurors with
+// it; only the outside scanners, which speak for themselves, are added.
 func (w *writer) fileRows(i int, r *verdictRows) error {
+	if i == 0 && w.kept {
+		return w.scannerRows(i, &r.lead)
+	}
 	f := &w.files[i]
 	if w.outcome[i].outcome == "ok" {
 		// Only a scan that succeeded speaks for its jurors, and a member's
