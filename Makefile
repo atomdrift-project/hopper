@@ -37,6 +37,11 @@ SCANNERS      ?= none
 # the token stays out of the repository and out of ps(1) on the deploy host.
 CLOUDFLARED   ?= auto
 LLM           ?= http://10.9.8.149:8000/v1
+# 1 keeps hopper's load off the sample disks: no corpus walks, no permission
+# healer and no local postdoc worker, so remote workers do all the analysis.
+# Files collectors upload or report are still ingested; other changes wait for a
+# deploy without it.
+REMOTE_ONLY   ?= 0
 
 help:
 	@echo "Available targets:"
@@ -50,6 +55,7 @@ help:
 	@echo "                               before restarting; they outlive an abrupt stop)"
 	@echo "                              (DATA_DIR=$(DATA_DIR) DB=... SOURCE=$(SOURCE)"
 	@echo "                               API_ADDR=$(API_ADDR) DASH_ADDR=$(DASH_ADDR) TOKEN_SRC=~/.tok/hopper"
+	@echo "                               REMOTE_ONLY=1 for no corpus walks, permission healer or local postdoc;"
 	@echo "                               Linux: WORKERS=$(WORKERS) MAX_MEMORY_GB=$(MAX_MEMORY_GB)"
 	@echo "                               FreeBSD: POSTDOC_DIR=$(POSTDOC_DIR)"
 	@echo "                                        CLOUDFLARED=$(CLOUDFLARED); first tunnel deploy needs CF_TUNNEL_TOKEN=...)"
@@ -106,7 +112,7 @@ deploy:
 deploy-linux:
 	DATA_DIR='$(DATA_DIR)' DB='$(DB)' SOURCE='$(SOURCE)' \
 	API_ADDR='$(API_ADDR)' DASH_ADDR='$(DASH_ADDR)' WORKERS='$(WORKERS)' \
-	MAX_MEMORY_GB='$(MAX_MEMORY_GB)' \
+	MAX_MEMORY_GB='$(MAX_MEMORY_GB)' REMOTE_ONLY='$(REMOTE_ONLY)' \
 	./scripts/master/linux-systemd.sh
 
 # Read-only lookup API on a replica box (systemd): serves GET /api/sample and
@@ -119,7 +125,7 @@ deploy-replica: build
 deploy-freebsd:
 	DATA_DIR='$(DATA_DIR)' DB='$(DB)' SOURCE='$(SOURCE)' \
 	API_ADDR='$(API_ADDR)' DASH_ADDR='$(DASH_ADDR)' POSTDOC_DIR='$(POSTDOC_DIR)' LLM='$(LLM)' \
-	SCANNERS='$(SCANNERS)' CLOUDFLARED='$(CLOUDFLARED)' \
+	SCANNERS='$(SCANNERS)' CLOUDFLARED='$(CLOUDFLARED)' REMOTE_ONLY='$(REMOTE_ONLY)' \
 		./scripts/master/freebsd.sh
 
 rollout-replica-bastille:

@@ -158,6 +158,16 @@ The deploy also builds and installs postdoc, runs Hopper migrations,
 and configures `hopper` to listen on port 8081. The worker is supervised
 independently, so a worker crash or memory failure does not stop the Hopper API.
 
+To keep load off the sample disks, deploy with `REMOTE_ONLY=1` (`hopper load
+--remote-only`). Hopper then runs no corpus walks and no local postdoc worker;
+remote workers do all the analysis, and reading samples to serve them is the
+main disk load left. Uploads and files forager reports are still ingested, but
+files placed, moved or deleted by hand go unnoticed until a deploy without it.
+The setting lasts until the next deploy; on FreeBSD, `sysrc hopper_remote_only=1`
+makes it stick. It also turns off the periodic permission healer, so files with
+permissions hopper cannot read stay that way until it runs again or
+`scripts/master/heal-perms.sh` is run by hand as root.
+
 ## Operations
 
 - [Production readiness packet](docs/production-readiness.md) — architecture,

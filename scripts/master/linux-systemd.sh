@@ -42,6 +42,8 @@
 #   DATASET_INCOMPLETE  --dataset-incomplete  (default: 1) non-authoritative
 #                 posture: never mark locally-absent files skip='missing'.
 #                 Set 0 for a node that owns the full sample tree.
+#   REMOTE_ONLY  1 adds --remote-only: no corpus walks and no local postdoc
+#                 worker. Also turns the perms-heal timer off (default: 0)
 #   PULL_DISABLE  set to 1 to skip the git pull of ../postdoc and
 #                 build the current checkouts as-is (e.g. when the remote is down)
 #   OTEL_EXPORTER_OTLP_ENDPOINT  OTLP/HTTP base for metrics (default:
@@ -87,6 +89,7 @@ DATASET_INCOMPLETE="${DATASET_INCOMPLETE:-1}"
 # keep the two in step so every worker interprets against one model.
 LLM="${LLM:-http://10.9.8.149:8000/v1}"
 PULL_DISABLE="${PULL_DISABLE:-0}"
+REMOTE_ONLY="${REMOTE_ONLY:-0}"
 
 readonly SERVICE_USER=hopper
 readonly SERVICE_NAME=hopper
@@ -144,6 +147,7 @@ trap 'if (( ${#TMP_FILES[@]} > 0 )); then rm -f -- "${TMP_FILES[@]}"; fi' EXIT
 command -v systemctl >/dev/null || die "systemctl not found"
 command -v git       >/dev/null || die "git not found"
 [[ -f Makefile ]]                || die "run from the repository root"
+[[ ${REMOTE_ONLY} == [01] ]]     || die "REMOTE_ONLY must be 0 or 1, not '${REMOTE_ONLY}'"
 [[ -d ${DATA_DIR} ]]             || die "DATA_DIR does not exist: ${DATA_DIR}"
 
 # Privilege escalation: prefer doas (BSD default, and passwordless on some Linux
@@ -422,6 +426,10 @@ dataset_arg=""
 llm_arg=""
 [[ -n "${LLM}" ]] && llm_arg=" --postdoc-llm ${LLM}"
 
+# --remote-only keeps --postdoc: hopper still classifies reported files with it.
+remote_arg=""
+[[ "${REMOTE_ONLY}" == 1 ]] && remote_arg=" --remote-only"
+
 cat >"$tmp_unit" <<EOF
 [Unit]
 Description=Hopper sample ingester (spawns postdoc workers)
@@ -452,7 +460,7 @@ CacheDirectory=${SERVICE_NAME}
 CacheDirectoryMode=0750
 
 WorkingDirectory=%S/${SERVICE_NAME}
-ExecStart=${BIN_PATH} load --data ${DATA_DIR} --db ${DB} --source ${SOURCE} --api-addr ${API_ADDR} --dashboard-addr ${DASH_ADDR}${token_arg} --postdoc ${POSTDOC_BIN}${dataset_arg}${workers_arg}${max_mem_arg}${llm_arg}
+ExecStart=${BIN_PATH} load --data ${DATA_DIR} --db ${DB} --source ${SOURCE} --api-addr ${API_ADDR} --dashboard-addr ${DASH_ADDR}${token_arg} --postdoc ${POSTDOC_BIN}${dataset_arg}${workers_arg}${max_mem_arg}${llm_arg}${remote_arg}
 Restart=on-failure
 RestartSec=10s
 TimeoutStopSec=60s
@@ -870,15 +878,23 @@ fi
 (( heal_changed )) && priv systemctl daemon-reload
 # Clear any prior failed run so the timer reschedules cleanly.
 priv systemctl reset-failed hopper-heal-perms.service 2>/dev/null || true
-priv systemctl enable --now hopper-heal-perms.timer >/dev/null
-# Kick one run now, but do NOT block the deploy on it: the first heal walks the
-# entire sample tree and can take many minutes (Type=oneshot would otherwise
-# make `make deploy` hang until it finishes). --no-block enqueues the start and
-# returns; the result lands in the journal. Steady-state runs are cheap (only
-# drift), so the timer cadence stays light.
-priv systemctl start --no-block hopper-heal-perms.service || true
-log "perms-heal run scheduled; watch: journalctl -u hopper-heal-perms.service -f"
-log "perms-heal timer active (every ${HEAL_PERMS_INTERVAL_MIN}min): systemctl list-timers hopper-heal-perms.timer"
+if [[ ${REMOTE_ONLY} == 1 ]]; then
+    # The heal walks the whole sample tree, which REMOTE_ONLY exists to avoid.
+    # Stopping one midway is safe: the next run repairs what is left.
+    priv systemctl disable --now hopper-heal-perms.timer >/dev/null
+    priv systemctl stop hopper-heal-perms.service
+    log "perms-heal timer off (REMOTE_ONLY=1)"
+else
+    priv systemctl enable --now hopper-heal-perms.timer >/dev/null
+    # Kick one run now, but do NOT block the deploy on it: the first heal walks the
+    # entire sample tree and can take many minutes (Type=oneshot would otherwise
+    # make `make deploy` hang until it finishes). --no-block enqueues the start and
+    # returns; the result lands in the journal. Steady-state runs are cheap (only
+    # drift), so the timer cadence stays light.
+    priv systemctl start --no-block hopper-heal-perms.service || true
+    log "perms-heal run scheduled; watch: journalctl -u hopper-heal-perms.service -f"
+    log "perms-heal timer active (every ${HEAL_PERMS_INTERVAL_MIN}min): systemctl list-timers hopper-heal-perms.timer"
+fi
 
 priv systemctl --no-pager --full status "${SERVICE_NAME}.service" || true
 log "Deployment complete"

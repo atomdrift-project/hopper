@@ -922,7 +922,19 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	forceWalk := f.Bool("force-walk", false,
 		"run a full reconcile walk on this start even if one already ran today; "+
 			"the once-a-day guard exists because a full pass can outlast the gap between restarts")
+	// Unlike --postdoc '', this keeps the postdoc path: files reported to
+	// /v1/intake/placed are still classified with it, and with no walk to retry
+	// them a file that cannot be classified there would never be ingested.
+	remoteOnly := f.Bool("remote-only", false,
+		"leave analysis to remote workers and keep load off the sample disks: implies --pause-walk and runs no "+
+			"local postdoc worker; --postdoc is still used to classify files reported to /v1/intake/placed")
 	parseFlags(f, os.Args[2:])
+	if *remoteOnly {
+		if *forceWalk {
+			return errors.New("--remote-only runs no corpus walks; it cannot be combined with --force-walk")
+		}
+		*pauseWalk = true
+	}
 	if !slices.Contains(rulesFeeds, *rulesFeed) {
 		return fmt.Errorf("--rules-feed %q: want one of %s", *rulesFeed, strings.Join(rulesFeeds, ", "))
 	}
@@ -1174,7 +1186,9 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	// (remote workers keep running). Failures surface on the dashboard banner
 	// via the server's published health.
 	var litmus *litmusServer
-	if *postdocBin != "" {
+	if *remoteOnly {
+		slog.Log(ctx, levelNotice, "remote-only: no local postdoc worker; remote workers do all analysis")
+	} else if *postdocBin != "" {
 		// Local worker always connects to the API over loopback. Replace
 		// 0.0.0.0 with 127.0.0.1 since 0.0.0.0 is a bind address, not a
 		// destination. It authenticates like any other client — loopback is not
@@ -1978,7 +1992,8 @@ func loadAll( //nolint:nolintlint,revive // many params reflect the many subsyst
 	// unconsumed; their goroutines exit with ctx.
 	initialStart := time.Now()
 	if pauseWalk {
-		slog.Warn("corpus walks paused by --pause-walk; new files will not be ingested until restarted without it")
+		slog.Warn("corpus walks paused by --pause-walk or --remote-only; until restarted without it, " +
+			"only uploads and files reported to /v1/intake/placed are ingested")
 		progress.walkDone.Store(true)
 	} else {
 		cutoff, reconcile := startupWalkScope(ctx, stamps, forceWalk)

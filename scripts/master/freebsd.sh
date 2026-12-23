@@ -38,6 +38,10 @@ PULL_DISABLE="${PULL_DISABLE:-0}"
 # a host that deliberately carries only part of the corpus. ReconcilePools' own
 # breakers are what stop a short walk from acting on that authority.
 DATASET_INCOMPLETE="${DATASET_INCOMPLETE:-0}"
+# 1 deploys with --remote-only: no corpus walks and no local postdoc worker. The
+# daily permission healer is skipped too. It only sets the default for
+# hopper_remote_only, which rc.conf overrides.
+REMOTE_ONLY="${REMOTE_ONLY:-0}"
 REQUIRED_MOUNTS="${REQUIRED_MOUNTS:-bad,good,incoming,pending,review}"
 # Cloudflare Tunnel exposure. "auto" configures the tunnel only when a token is
 # supplied or one was stored by an earlier deploy, so hosts that serve Hopper
@@ -76,6 +80,10 @@ log() {
 [ "$(uname -s)" = "FreeBSD" ] || die "this script is for FreeBSD"
 [ -d "$DATA_DIR" ] || die "DATA_DIR does not exist: $DATA_DIR"
 [ -f Makefile ] || die "run from the Hopper repository root"
+case "$REMOTE_ONLY" in
+0 | 1) ;;
+*) die "REMOTE_ONLY must be 0 or 1, not '$REMOTE_ONLY'" ;;
+esac
 [ -d "$POSTDOC_DIR" ] || die "postdoc source not found at $POSTDOC_DIR"
 
 if command -v doas >/dev/null 2>&1; then
@@ -214,13 +222,21 @@ install_if_changed scripts/master/postdoc-cpuset.sh "$POSTDOC_LAUNCHER" "Postdoc
 
 # A full corpus walk must not hold up Hopper readiness. Install the shared-tree
 # healer as a daily periodic task instead; it repairs drift from manual moves,
-# imports, and files restored with numeric IDs from another host.
+# imports, and files restored with numeric IDs from another host. It walks the
+# whole tree, so it reads hopper_remote_only as the rc.d service does and does
+# nothing while that is set.
 log "Installing sample permission healer"
 $SUDO install -d -m 0755 -o root -g wheel /usr/local/sbin /usr/local/etc/periodic/daily
 $SUDO install -m 0755 -o root -g wheel scripts/master/heal-perms.sh "$HEAL_PERMS_BIN"
 PERIODIC_TMP=$(mktemp -t hopper.heal-periodic.XXXXXX)
 cat >"$PERIODIC_TMP" <<EOF
 #!/bin/sh
+. /etc/rc.subr
+load_rc_config hopper
+: \${hopper_remote_only:="$REMOTE_ONLY"}
+if checkyesno hopper_remote_only; then
+	exit 0
+fi
 exec env DATA_DIR='$DATA_DIR' SAMPLES_GROUP='$SAMPLES_GROUP' '$HEAL_PERMS_BIN'
 EOF
 if ! $SUDO cmp -s "$PERIODIC_TMP" "$HEAL_PERMS_PERIODIC" 2>/dev/null; then
@@ -335,6 +351,14 @@ load_rc_config \$name
 : \${hopper_store_max_conns:=""}
 # Local postdoc worker memory budget in GB (--max-memory-gb). smaug: 96 of 256.
 : \${hopper_max_memory_gb:=""}
+# 1 runs no corpus walks, no local Postdoc (--remote-only) and no daily
+# permission healer.
+: \${hopper_remote_only:="$REMOTE_ONLY"}
+
+remote_arg=""
+if checkyesno hopper_remote_only; then
+	remote_arg=" --remote-only"
+fi
 
 mount_args=""
 old_ifs=\$IFS
@@ -353,7 +377,7 @@ command="/usr/sbin/daemon"
 # renames the file while daemon keeps writing to the now-unlinked inode: the
 # rotated copies look correct, the disk never frees, and the log grows without
 # bound (this is how hopper.log reached 4.7G).
-command_args="-c -f -r -H -R 10 -P \${pidfile} -o \${hopper_logfile} -u hopper /usr/bin/env HOME=/home/hopper DATABASE_URL=\${hopper_db} POSTDOC_SCANNERS=$SCANNERS HOPPER_POSTDOC_CPUS=\${hopper_postdoc_cpus} $HOPPER_BIN load --data \${hopper_data} --db \${hopper_db} --source \${hopper_source} --api-addr \${hopper_api_bind} --dashboard-addr \${hopper_bind}$token_arg --postdoc $POSTDOC_LAUNCHER$llm_arg\${mount_args}$dataset_arg \${hopper_result_slots:+--result-slots=\$hopper_result_slots} \${hopper_store_max_conns:+--store-max-conns=\$hopper_store_max_conns} \${hopper_max_memory_gb:+--max-memory-gb=\$hopper_max_memory_gb}"
+command_args="-c -f -r -H -R 10 -P \${pidfile} -o \${hopper_logfile} -u hopper /usr/bin/env HOME=/home/hopper DATABASE_URL=\${hopper_db} POSTDOC_SCANNERS=$SCANNERS HOPPER_POSTDOC_CPUS=\${hopper_postdoc_cpus} $HOPPER_BIN load --data \${hopper_data} --db \${hopper_db} --source \${hopper_source} --api-addr \${hopper_api_bind} --dashboard-addr \${hopper_bind}$token_arg --postdoc $POSTDOC_LAUNCHER$llm_arg\${mount_args}$dataset_arg\${remote_arg} \${hopper_result_slots:+--result-slots=\$hopper_result_slots} \${hopper_store_max_conns:+--store-max-conns=\$hopper_store_max_conns} \${hopper_max_memory_gb:+--max-memory-gb=\$hopper_max_memory_gb}"
 
 run_rc_command "\$1"
 EOF

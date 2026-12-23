@@ -1489,6 +1489,53 @@ func TestCmdLoadBothDirs(t *testing.T) {
 	}
 }
 
+// --remote-only neither walks the corpus nor starts the worker --postdoc names.
+func TestCmdLoadRemoteOnly(t *testing.T) {
+	ctx := t.Context()
+	dsn, schema := loadSchema(t)
+	data := t.TempDir()
+	mustMkdir(t, filepath.Join(data, "bad"))
+	mustWriteFile(t, filepath.Join(data, "bad", "evil.bin"), []byte("malicious payload!"))
+	ran := filepath.Join(t.TempDir(), "ran")
+	postdoc := filepath.Join(t.TempDir(), "postdoc")
+	if err := os.WriteFile(postdoc, []byte("#!/bin/sh\ntouch '"+ran+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := postdocBinary
+	t.Cleanup(func() { postdocBinary = old })
+
+	args := []string{
+		"hopper", "load", "-db", dsn, "-store", schema, "-data", data, "-postdoc", postdoc,
+		"-pprof-addr", "", "-dashboard-addr", "", "-api-addr", "", "-no-cache", "-remote-only",
+	}
+	// With no API and no local worker there is nothing to stay up for, so this
+	// returns; a started worker would keep it running.
+	withArgs(args, func() {
+		if err := cmdLoad(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("postdoc ran under --remote-only (stat: %v)", err)
+	}
+	if postdocBinary != postdoc {
+		t.Errorf("postdocBinary = %q, want %q for classifying placed files", postdocBinary, postdoc)
+	}
+	counts, err := loadedCatalog(t, dsn, schema).CountByLabel(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["bad"] != 0 {
+		t.Errorf("bad = %d, want 0: the corpus was walked", counts["bad"])
+	}
+
+	withArgs(append(args, "-force-walk"), func() {
+		if err := cmdLoad(ctx); err == nil {
+			t.Error("--remote-only with --force-walk was accepted")
+		}
+	})
+}
+
 func TestCmdLoadReviewedPools(t *testing.T) {
 	useTestClassifier(t)
 	ctx := t.Context()
