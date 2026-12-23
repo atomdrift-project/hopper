@@ -360,14 +360,27 @@ func addSightingsToStore(ctx context.Context, st *store.Store, sightings []Sight
 	return st.AddSightings(ctx, rows)
 }
 
+// prepareSnapshot prepares a complete listing. PrepareSightings drops a row it
+// cannot key, which would certify a listing hopper did not record in full, so
+// one refuses the snapshot. A repeat does not: listings carry them (Microsoft's
+// removal table names an extension once per removal), and the claim is recorded
+// either way.
+func prepareSnapshot(sightings []Sighting) ([]Sighting, error) {
+	for i := range sightings {
+		s := sightings[i]
+		s.Subject = normalizeSubject(s.Subject)
+		if !s.valid() {
+			return nil, fmt.Errorf("discovery snapshot contained an invalid sighting: source=%q subject=%q", s.Source, s.Subject)
+		}
+	}
+	return PrepareSightings(sightings, "forager")
+}
+
 // DiscoverySnapshot validates and records a completed public listing.
 func DiscoverySnapshot(ctx context.Context, st *store.Store, poll DiscoveryPoll, sightings []Sighting, backfill bool) (int, error) {
-	prepared, err := PrepareSightings(sightings, "forager")
+	prepared, err := prepareSnapshot(sightings)
 	if err != nil {
 		return 0, err
-	}
-	if len(prepared) != len(sightings) {
-		return 0, errors.New("discovery snapshot contained invalid or duplicate sightings")
 	}
 	rows, err := discoveryStoreRows(prepared, nil, backfill)
 	if err != nil {

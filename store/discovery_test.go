@@ -145,3 +145,39 @@ func TestDiscoveryUpgradePreservesLegacyDates(t *testing.T) {
 		t.Fatalf("legacy evidence changed: %v %v %v", noDiscovery, published, seen)
 	}
 }
+
+// A source that changes what it lists takes a new revision. The claims its old
+// one made, and the new one does not, must not read as an incomplete listing.
+func TestDiscoverySnapshotNewRevision(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	source := "revised"
+	row := func(subject, revision string, at time.Time) Sighting {
+		return Sighting{
+			Source: source, Operator: source, Subject: subject, Affected: "*", Claim: "malicious",
+			Discovery: &SightingTiming{Revision: revision, ObservedAt: at},
+		}
+	}
+	const kept, misread = "pkg:chrome/abcdefghijklmnopabcdefghijklmnop", "pkg:chrome/firefox"
+	for i, poll := range []struct {
+		revision string
+		subjects []string
+	}{
+		{"v1", []string{kept, misread}},
+		{"v2", []string{kept}},
+		{"v2", []string{kept}},
+	} {
+		at := now.Add(time.Duration(i) * time.Minute)
+		var rows []Sighting
+		for _, subject := range poll.subjects {
+			rows = append(rows, row(subject, poll.revision, at))
+		}
+		if err := st.BeginDiscoveryPoll(ctx, source, poll.revision, at); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AddDiscoverySnapshot(ctx, source, poll.revision, at, rows); err != nil {
+			t.Errorf("poll %d (%s) was not certified: %v", i, poll.revision, err)
+		}
+	}
+}

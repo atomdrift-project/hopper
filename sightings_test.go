@@ -85,6 +85,18 @@ func TestPrepareSightingsDedupesBatch(t *testing.T) {
 }
 
 // A document that cannot be kept is dropped and its claim kept.
+func TestPrepareSnapshot(t *testing.T) {
+	removal := Sighting{Source: "vsmarketplace", Subject: "pkg:vscode-extension/orangex4/hsnips"}
+	other := Sighting{Source: "vsmarketplace", Subject: "pkg:vscode-extension/inu1255/easy-sftp"}
+	got, err := prepareSnapshot([]Sighting{removal, other, removal})
+	if err != nil || len(got) != 2 {
+		t.Errorf("prepareSnapshot with a repeat = %d rows, %v; want 2 rows", len(got), err)
+	}
+	if _, err := prepareSnapshot([]Sighting{removal, {Source: "vsmarketplace", Subject: "hsnips"}}); err == nil {
+		t.Error("prepareSnapshot accepted a row it cannot record")
+	}
+}
+
 func TestPrepareSightingsDropsBadRecords(t *testing.T) {
 	good := &SightingRecord{Format: "osv.v1", Raw: json.RawMessage(`{"id":"MAL-1"}`)}
 	huge := json.RawMessage(`"` + strings.Repeat("x", MaxSightingRecordBytes) + `"`)

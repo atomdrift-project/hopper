@@ -59,7 +59,7 @@ func DefaultDiscoveryPolicy() DiscoveryPolicy {
 			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, CompleteSnapshot: true,
 		},
 		"extsentry": {
-			Revision: "extsentry-v1", Operator: "extsentry",
+			Revision: "extsentry-v2", Operator: "extsentry",
 			Scopes:          []string{"pkg:chrome", "pkg:chrome-extension"},
 			FreshForSeconds: freshDaily, ClockSkewSeconds: skew, CompleteSnapshot: true,
 		},
