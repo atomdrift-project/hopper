@@ -247,15 +247,17 @@ func (st *Store) SourceKnown(ctx context.Context, source string) (bool, error) {
 }
 
 // ClaimAcquisition claims target, a fetch an acquirer has in mind, for the
-// caller, and reports whether it did. A target is claimed once ever: a
-// second claim, whether the first finished or not, is refused, so a fetch
-// that failed is not repeated by every pass. lease is when a person might
-// reasonably open it again; nothing reopens it by itself. Only the claimant
-// may give back a claim it could not finish (ReleaseAcquisition).
+// caller, and reports whether it did. A second claim, whether the first
+// finished or not, is refused, so a fetch that failed is not repeated by every
+// pass; it can be claimed again once ReofferAcquisitions has offered it again,
+// one claim to an offer. lease is how long the claimant may take. Only the
+// claimant may give back a claim it could not finish (ReleaseAcquisition).
 func (st *Store) ClaimAcquisition(ctx context.Context, target string, lease time.Duration) (bool, error) {
-	tag, err := st.pool.Exec(ctx, `INSERT INTO sighting_acquisitions (target, attempts, last_attempt, next_attempt)
+	tag, err := st.pool.Exec(ctx, `INSERT INTO sighting_acquisitions AS a (target, attempts, last_attempt, next_attempt)
 		VALUES ($1, 1, now(), now() + make_interval(secs => $2))
-		ON CONFLICT (target) DO NOTHING`, target, lease.Seconds())
+		ON CONFLICT (target) DO UPDATE
+		SET attempts = a.attempts + 1, last_attempt = now(), next_attempt = excluded.next_attempt, finished_at = NULL
+		WHERE NOT a.acquired AND a.next_attempt = '-infinity'`, target, lease.Seconds())
 	if err != nil {
 		return false, fmt.Errorf("store: claim acquisition: %w", err)
 	}
@@ -263,11 +265,13 @@ func (st *Store) ClaimAcquisition(ctx context.Context, target string, lease time
 }
 
 // FinishAcquisition records how the fetch of a claimed target ended:
-// acquired, or not, with when a retry would be reasonable and why it failed.
-// It reports false for a target nothing claimed.
+// acquired, or not, with when a first retry would be reasonable and why it
+// failed. The wait doubles with each attempt. It reports false for a target
+// nothing claimed.
 func (st *Store) FinishAcquisition(ctx context.Context, target string, acquired bool, retryAfter time.Duration, reason string) (bool, error) {
 	tag, err := st.pool.Exec(ctx, `UPDATE sighting_acquisitions
-		SET acquired = $2, next_attempt = now() + make_interval(secs => $3), last_error = $4, finished_at = now()
+		SET acquired = $2, next_attempt = now() + make_interval(secs => $3 * 2 ^ greatest(attempts - 1, 0)),
+			last_error = $4, finished_at = now()
 		WHERE target = $1`, target, acquired, max(retryAfter, 0).Seconds(), reason)
 	if err != nil {
 		return false, fmt.Errorf("store: finish acquisition: %w", err)
@@ -289,6 +293,63 @@ func (st *Store) ReleaseAcquisition(ctx context.Context, target string) (bool, e
 	return tag.RowsAffected() == 1, nil
 }
 
+const (
+	// maxAcquisitionAttempts bounds the tries at one target. With forager's
+	// first wait of an hour, the last is some fifteen hours after the first.
+	maxAcquisitionAttempts = 5
+	// maxAcquisitionWait separates a fetch that failed from one whose outcome
+	// was an answer: an acquirer that would wait longer than this found the
+	// release gone, or does not want it.
+	maxAcquisitionWait = 12 * time.Hour
+	// maxAcquisitionOverdue is how late a retry may be and still be made, so a
+	// backlog older than this is an operator's to reopen (ReopenAcquisitions).
+	maxAcquisitionOverdue = 3 * 24 * time.Hour
+)
+
+// ReofferAcquisitions offers acquirers up to limit targets whose fetch failed,
+// or was never finished, and is due another try, and returns how many. Each
+// offer admits one more claim (ClaimAcquisition).
+//
+// The offer is next_attempt = -infinity, which takes the target out of the due
+// range: an acquirer that finds it needs no claim, because the bytes have come
+// some other way, is not asked again every pass. As with ReopenAcquisitions, the
+// sightings must be offered again too.
+func (st *Store) ReofferAcquisitions(ctx context.Context, limit int) (int64, error) {
+	var offered int64
+	err := pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `UPDATE sighting_acquisitions SET next_attempt = '-infinity'
+			WHERE target IN (
+				SELECT target FROM sighting_acquisitions
+				WHERE NOT acquired AND attempts < $1
+				  AND next_attempt <= now() AND next_attempt > now() - make_interval(secs => $2)
+				  AND next_attempt - coalesce(finished_at, last_attempt) <= make_interval(secs => $3)
+				ORDER BY next_attempt DESC LIMIT $4 FOR UPDATE SKIP LOCKED)
+			RETURNING target`,
+			maxAcquisitionAttempts, maxAcquisitionOverdue.Seconds(), maxAcquisitionWait.Seconds(), limit)
+		if err != nil {
+			return err
+		}
+		targets, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil || len(targets) == 0 {
+			return err
+		}
+		offered = int64(len(targets))
+		subjects := make([]string, len(targets)) // "" for a target that names none, which no sighting has
+		for i, target := range targets {
+			subjects[i] = acquisitionSubject(target)
+		}
+		slices.Sort(subjects)
+		_, err = tx.Exec(ctx, `UPDATE sightings SET attempted_at = NULL
+			WHERE subject = ANY ($1) AND attempted_at IS NOT NULL AND claim IN ('malicious', 'suspicious')`,
+			slices.Compact(subjects))
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("store: reoffer acquisitions: %w", err)
+	}
+	return offered, nil
+}
+
 // Reopened counts what ReopenAcquisitions changed, or would change.
 type Reopened struct {
 	// Targets is how many acquisition claims were deleted.
@@ -302,9 +363,8 @@ type Reopened struct {
 
 // ReopenAcquisitions deletes the acquisition claims on targets, or on every
 // target when none is named, so each can be claimed again, and offers the
-// sightings they came from to acquirers again. Short of a claimant releasing
-// a claim it never finished (ReleaseAcquisition), it is the only way a claimed
-// target is retried, and it is an operator's to take (see ClaimAcquisition).
+// sightings they came from to acquirers again. It is an operator's to take,
+// for what ReofferAcquisitions has given up on or never tries again.
 // An acquired target is never reopened: hopper holds its bytes.
 // onlyUnfinished keeps to targets claimed without an outcome ever recorded,
 // work lost with the pass that claimed it rather than work that failed.

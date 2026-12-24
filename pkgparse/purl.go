@@ -321,15 +321,7 @@ func renderTyped(key, name, version, arch string) (string, bool) {
 		return buildGitPURL(name, version)
 
 	case "skills_sh":
-		// A skills.sh skill names owner/repo[/skill] and installs from the
-		// backing GitHub repository (see forager's DownloadSkillsSH): the repo
-		// archive is the artifact that gets hashed, so skills sharing a repo
-		// share bytes and correctly share the repo's pkg:github identity.
-		parts := strings.SplitN(name, "/", 3)
-		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
-			return "", false
-		}
-		return renderPURL("github", asciiLower(parts[0]), asciiLower(parts[1]), version, ""), true
+		return buildSkillsSHPURL(name, version)
 
 	case "terraform":
 		// A Terraform provider is namespace/type, exactly, and the registry
@@ -413,6 +405,27 @@ func renderTyped(key, name, version, arch string) (string, bool) {
 		// group and a BSD port's category tell it from others of its name.
 		return renderNamed(key, "", name, version)
 	}
+}
+
+// buildSkillsSHPURL names a skills.sh skill, owner/repo[/skill], by the GitHub
+// repository it installs from (see forager's DownloadSkillsSH): the repo archive
+// is the artifact that gets hashed, so skills sharing a repo share bytes and
+// correctly share the repo's pkg:github identity.
+//
+// One a website serves itself is site/<host>/<skill>. It has no repository and
+// no registry, so the host is its namespace, under an invented type.
+func buildSkillsSHPURL(name, version string) (string, bool) {
+	parts := strings.SplitN(name, "/", 3)
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return "", false
+	}
+	if parts[0] != "site" {
+		return renderPURL("github", asciiLower(parts[0]), asciiLower(parts[1]), version, ""), true
+	}
+	if len(parts) < 3 || parts[2] == "" || strings.Contains(parts[2], "/") {
+		return "", false
+	}
+	return renderPURL("agent-skill", asciiLower(parts[1]), parts[2], version, ""), true
 }
 
 func buildClawhubPURL(name, version string) (string, bool) {
@@ -755,7 +768,7 @@ const (
 // the whole module path.
 func purlNamespaceRequirement(typ string) int {
 	switch typ {
-	case "alpm", "apk", "aqua", "bitbucket", "composer", "deb", "ebuild", "git", "github",
+	case "agent-skill", "alpm", "apk", "aqua", "bitbucket", "composer", "deb", "ebuild", "git", "github",
 		"huggingface", "maven", "ollama", "qpkg", "rpm", "spack", "swift", "terraform", "vscode-extension":
 		return purlNamespaceRequired
 	case "bazel", "bitnami", "cargo", "chrome-extension", "cocoapods", "conda", "cran",

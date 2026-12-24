@@ -65,6 +65,28 @@ func isSidecarPath(path string) bool {
 // vanishes when the rename runs. Keep in sync with forager's stagingSubdir.
 const stagingDirName = ".tmp"
 
+// noIndexMarker names the file an operator creates (touch .hopper-noindex) to
+// keep the walk out of a directory and everything below it. It governs only
+// what the walk ingests: rows already in the catalog stay for as long as their
+// files are on disk.
+const noIndexMarker = ".hopper-noindex"
+
+// isNoIndexDir reports whether dir holds a noIndexMarker. Only an empty regular
+// file counts. An uploader chooses its file's name but cannot upload an empty
+// one, so a sample named like the marker cannot hide its neighbors.
+func isNoIndexDir(dir string) bool {
+	marker := filepath.Join(dir, noIndexMarker)
+	info, err := os.Lstat(marker)
+	if err != nil {
+		return false // no marker; a directory that cannot be read fails its listing next
+	}
+	if !info.Mode().IsRegular() || info.Size() != 0 {
+		slog.Warn("no-index marker ignored: not an empty regular file", "path", marker)
+		return false
+	}
+	return true
+}
+
 // legacyUnpkgScratchSuffix matches the pre-staging scratch name forager wrote
 // directly into the sample dir for unpkg-reconstructed tarballs. A forager that
 // predates the staging-dir change still produces these, so skip them by name
@@ -191,6 +213,7 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 		firstNonUTF8    string
 		current         atomic.Pointer[string]
 		seen            atomic.Int64 // read by the stall report
+		noIndex         int64        // directories skipped for their noIndexMarker
 	)
 
 	stop := make(chan struct{})
@@ -238,6 +261,11 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 				return filepath.SkipDir
 			}
 			current.Store(&path)
+			if isNoIndexDir(path) {
+				noIndex++
+				slog.Info("directory skipped: marked no-index", "path", path)
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if !d.Type().IsRegular() || notASample(path) {
@@ -279,7 +307,7 @@ func enumerate(ctx context.Context, dir string, newerThan time.Time, cache *hash
 	slog.Log(ctx, levelNotice, "walked", "dir", dir, "files", seen.Load(), "known", files.known+files.notSamples,
 		"known_samples", files.known, "not_samples", files.notSamples, "classified", files.classified,
 		"samples", files.samples, "unrecognized", files.classified-files.samples, "unclassified", skips.unclassified,
-		"unreadable", skips.unreadable, "non_utf8", skips.nonUTF8, "incremental", !newerThan.IsZero(),
+		"unreadable", skips.unreadable, "non_utf8", skips.nonUTF8, "no_index_dirs", noIndex, "incremental", !newerThan.IsZero(),
 		"elapsed", time.Since(start).Round(time.Millisecond))
 	if skips.unreadable > 0 {
 		slog.Warn("entries skipped: unreadable", "dir", dir, "entries", skips.unreadable, "first", firstUnreadable)

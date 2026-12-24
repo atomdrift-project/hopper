@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -192,6 +193,54 @@ func TestEnumerateSkipsNonUTF8Paths(t *testing.T) {
 	}
 	if _, ok := got["ok.bin"]; !ok || len(got) != 1 {
 		t.Errorf("emitted %v, want only ok.bin", got)
+	}
+}
+
+// An empty .hopper-noindex keeps the walk out of its directory and everything
+// below it, and out of nothing else. One with content could be an upload, so it
+// hides nothing.
+func TestEnumerateSkipsNoIndexDirs(t *testing.T) {
+	sample := []byte("sixteen bytes!!!")
+	tests := []struct {
+		name      string
+		markerDir string
+		content   []byte
+		want      []string
+	}{
+		{"subdirectory", "marked", nil, []string{"beside.bin", "top.bin"}},
+		{"pool root", ".", nil, nil},
+		{"marker with content", "marked", sample, []string{"beside.bin", "deep.bin", "in.bin", "top.bin"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mustMkdirAll(t, filepath.Join(dir, "marked", "below"))
+			mustMkdirAll(t, filepath.Join(dir, "marked-not"))
+			for _, p := range []string{"top.bin", "marked/in.bin", "marked/below/deep.bin", "marked-not/beside.bin"} {
+				mustWriteFile(t, filepath.Join(dir, p), sample)
+			}
+			mustWriteFile(t, filepath.Join(dir, tt.markerDir, noIndexMarker), tt.content)
+			stubClassifier(t, func(paths []string) (map[string]string, error) {
+				types := make(map[string]string, len(paths))
+				for _, p := range paths {
+					if strings.HasSuffix(p, ".bin") {
+						types[p] = "elf"
+					}
+				}
+				return types, nil
+			})
+
+			got, skips, err := walkAll(t, dir, time.Time{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skips != (walkSkips{}) {
+				t.Errorf("skips = %+v, want none: a marked directory is not a fault", skips)
+			}
+			if names := slices.Sorted(maps.Keys(got)); !slices.Equal(names, tt.want) {
+				t.Errorf("emitted %q, want %q", names, tt.want)
+			}
+		})
 	}
 }
 

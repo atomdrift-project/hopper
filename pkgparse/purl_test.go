@@ -67,6 +67,8 @@ func TestSourcePURLIdentity(t *testing.T) {
 		{"clawhub bare slug", "clawhub", "clawhub.ai", "coolskill", "pkg:clawhub/coolskill", true},
 		{"skills.sh three segments", "skills_sh", "skills.sh", "Owner/Repo/skill-name", "pkg:github/owner/repo", true},
 		{"skills.sh two segments", "skills_sh", "skills.sh", "owner/repo", "pkg:github/owner/repo", true},
+		{"skills.sh hosted skill", "skills_sh", "skills.sh", "site/Docs.Example.com/Deploy", "pkg:agent-skill/docs.example.com/Deploy", true},
+		{"skills.sh host alone", "skills_sh", "skills.sh", "site/docs.example.com", "", false},
 		{"skills.sh bare name", "skills_sh", "skills.sh", "norepo", "", false},
 		// An agent plugin is the GitHub repo its marketplace pins.
 		{"agent plugin repo", "agent_plugins", "github.com", "Owner/Plugins", "pkg:github/owner/plugins", true},

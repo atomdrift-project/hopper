@@ -118,8 +118,11 @@ func TestFletchReadsGeneratedPURLs(t *testing.T) {
 			"apk", "alpine/musl", "1.2.4-r0", "alpine", false,
 		},
 		{
+			// The store's update service names the current release's CRX and
+			// digest, so there is none to resolve offline (as with pypi).
 			"chrome", "chrome", "google.com", "khkimiladblfhhmefghkpkoikghmdddf", "", "",
-			"chrome-extension", "khkimiladblfhhmefghkpkoikghmdddf", "", "", true,
+			"chrome-extension", "khkimiladblfhhmefghkpkoikghmdddf", "",
+			"chromewebstore.google.com/detail/khkimiladblfhhmefghkpkoikghmdddf", false,
 		},
 		{
 			"vscode pinned", "vscode", "vsassets.io", "saoudrizwan.claude-dev", "1.0.0", "",

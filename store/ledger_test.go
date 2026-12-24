@@ -1,8 +1,11 @@
 package store
 
 import (
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestAcquisitionSubject(t *testing.T) {
@@ -173,4 +176,109 @@ func TestReleaseAcquisition(t *testing.T) {
 			t.Errorf("claim %s = %v, %v; want still held", target, ok, err)
 		}
 	}
+}
+
+// A failed fetch is tried again by itself, once per offer and a bounded number
+// of times; an answer ("gone", "unwanted"), an old backlog and an acquired
+// target are not.
+func TestReofferAcquisitions(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	const (
+		failed   = "pkg:github/evil/kit@HEAD"
+		lost     = "pkg:npm/lost@1.0.0"
+		gone     = "pkg:npm/gone@1.0.0"
+		old      = "pkg:npm/old@1.0.0"
+		acquired = "pkg:npm/held@1.0.0"
+		waiting  = "pkg:npm/waiting@1.0.0"
+	)
+	var claims []Sighting
+	var keys []SightingKey
+	for _, target := range []string{failed, lost, gone, old, acquired, waiting} {
+		if ok, err := st.ClaimAcquisition(ctx, target, 30*time.Minute); err != nil || !ok {
+			t.Fatalf("ClaimAcquisition(%q) = %v, %v", target, ok, err)
+		}
+		c := Sighting{Source: "osm", Subject: acquisitionSubject(target), Claim: "malicious"}
+		claims = append(claims, c)
+		keys = append(keys, SightingKey{Source: c.Source, Subject: c.Subject})
+	}
+	if _, err := st.AddSightings(ctx, claims); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkAttempted(ctx, keys); err != nil {
+		t.Fatal(err)
+	}
+	finish := func(target string, ok bool, retry time.Duration) {
+		t.Helper()
+		if done, err := st.FinishAcquisition(ctx, target, ok, retry, "why"); err != nil || !done {
+			t.Fatalf("FinishAcquisition(%q) = %v, %v", target, done, err)
+		}
+	}
+	// age moves every row's clock back, as if by had passed.
+	age := func(by time.Duration, target string) {
+		t.Helper()
+		if _, err := st.pool.Exec(ctx, `UPDATE sighting_acquisitions SET last_attempt = last_attempt - make_interval(secs => $1),
+			next_attempt = next_attempt - make_interval(secs => $1), finished_at = finished_at - make_interval(secs => $1)
+			WHERE target = $2`, by.Seconds(), target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	offer := func(want int64) {
+		t.Helper()
+		if n, err := st.ReofferAcquisitions(ctx, 100); err != nil || n != want {
+			t.Fatalf("ReofferAcquisitions = %d, %v; want %d", n, err, want)
+		}
+	}
+	claim := func(target string, want bool) {
+		t.Helper()
+		if ok, err := st.ClaimAcquisition(ctx, target, 30*time.Minute); err != nil || ok != want {
+			t.Fatalf("ClaimAcquisition(%q) = %v, %v; want %v", target, ok, err, want)
+		}
+	}
+	finish(failed, false, time.Hour)
+	finish(gone, false, 24*time.Hour)
+	finish(old, false, time.Hour)
+	finish(acquired, true, 0)
+	finish(waiting, false, time.Hour)
+	offer(0) // nothing is due yet
+	claim(failed, false)
+
+	age(61*time.Minute, failed)
+	age(31*time.Minute, lost) // its pass died: the lease ran out with no outcome
+	age(25*time.Hour, gone)
+	age(10*24*time.Hour, old)
+	claim(failed, false) // due is not offered
+	offer(2)
+	offer(0) // an offer stands until it is taken
+
+	rows, err := st.pool.Query(ctx, `SELECT subject FROM sightings WHERE attempted_at IS NULL ORDER BY subject`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subjects, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(subjects, " "), "pkg:github/evil/kit pkg:npm/lost"; got != want {
+		t.Errorf("sightings offered again: %s; want %s", got, want)
+	}
+	for _, target := range []string{gone, old, acquired, waiting} {
+		claim(target, false)
+	}
+
+	// Each further failure doubles the wait, until the tries run out.
+	for attempt := 2; attempt <= maxAcquisitionAttempts; attempt++ {
+		claim(failed, true)
+		claim(failed, false)
+		finish(failed, false, time.Hour)
+		wait := time.Hour << (attempt - 1)
+		age(wait-time.Minute, failed)
+		offer(0)
+		age(2*time.Minute, failed)
+		if attempt < maxAcquisitionAttempts {
+			offer(1)
+		}
+	}
+	offer(0)
+	claim(failed, false)
 }

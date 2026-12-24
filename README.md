@@ -206,6 +206,22 @@ exclude allocator rounding, xsync map/lock internals and in-flight requests;
 shared storage may be counted more than once. Use heap profiles for independent
 measurement. Existing `hopper_lookup_*` sample-cache metrics remain available.
 
+### Keeping a directory out of the index
+
+Create an empty `.hopper-noindex` file in a directory, and the corpus walk
+skips it and everything below it:
+
+```bash
+touch good/scratch/.hopper-noindex
+```
+
+The file must be empty; one with content is ignored with a warning, so that an
+uploaded sample of that name cannot hide others. The marker stops only the
+walk: samples already indexed stay until their files leave the disk, and
+uploads and `post-triage` do not consult it. After removing the marker, run a
+full walk (`--force-walk`): an incremental one passes over files older than its
+cutoff.
+
 ### Dataset registry metadata
 
 Curated corpora that do not pass through forager can still carry registry

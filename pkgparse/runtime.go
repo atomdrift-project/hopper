@@ -263,6 +263,8 @@ var purlTypeAliases = map[string]string{
 	// The purl-spec's extension types, which buildTyped emits.
 	"chrome-extension": "chrome", "vscode-extension": "vscode",
 	"edge-extension": "edge",
+	// A skill a website serves itself, which skills.sh lists.
+	"agent-skill": "skills_sh",
 	// Stores whose type is the spec's name for them, not ours.
 	"brew": "homebrew", "ebuild": "gentoo", "nix": "nixpkgs", "powershell": "powershell_gallery",
 }

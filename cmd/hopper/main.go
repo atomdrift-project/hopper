@@ -2283,12 +2283,29 @@ func runQueueMaintenance(
 		if metrics != nil {
 			sampleQueueMetrics(ctx, st, progress, metrics, retention)
 		}
+		reofferAcquisitions(ctx, st)
 
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+// reofferAcquisitions offers failed fetches that are due another try. The limit
+// is an acquisition pass's worth, so retries never crowd out what is new.
+func reofferAcquisitions(ctx context.Context, st *store.Store) {
+	const limit = 100
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	n, err := st.ReofferAcquisitions(ctx, limit)
+	if err != nil {
+		slog.WarnContext(ctx, "reoffering failed acquisitions failed; trying again next tick", "error", err)
+		return
+	}
+	if n > 0 {
+		slog.InfoContext(ctx, "failed acquisitions offered again", "targets", n)
 	}
 }
 
