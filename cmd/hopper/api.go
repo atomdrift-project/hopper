@@ -796,6 +796,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 	// wrapper when no relay is configured, including on the primary itself).
 	handle("GET /v1/lookup", s.freshOr(s.handleV1Lookup))
 	handle("GET /v1/files/{sha256}/provenance", s.freshOr(s.handleProvenance))
+	handle("GET /v1/files/{sha256}/result", s.freshOr(s.handleFileResult))
 	handle("GET /v1/storage/incoming", s.handleIncomingLocations)
 	// Triage selection. GET /v1/triage/{queue} does not collide with the POST
 	// routes below, and the literal rulings, reports and appeals outrank the
