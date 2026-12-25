@@ -107,11 +107,6 @@ func DefaultDiscoveryPolicy() DiscoveryPolicy {
 			Scopes:          []string{"pkg:wordpress"},
 			FreshForSeconds: freshDaily, ClockSkewSeconds: skew,
 		},
-		"manifest": {
-			Revision: "manifest-v1", Operator: "manifold-manifest",
-			Scopes:          []string{"pkg:clawhub", "pkg:github"},
-			FreshForSeconds: freshDaily, ClockSkewSeconds: skew,
-		},
 		"wormsign": {
 			Revision: "wormsign-v1", Operator: "wormsign",
 			Scopes:          []string{"pkg:npm", "pkg:pypi", "pkg:gem", "pkg:composer", "sha256"},

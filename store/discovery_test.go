@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -179,5 +180,61 @@ func TestDiscoverySnapshotNewRevision(t *testing.T) {
 		if _, err := st.AddDiscoverySnapshot(ctx, source, poll.revision, at, rows); err != nil {
 			t.Errorf("poll %d (%s) was not certified: %v", i, poll.revision, err)
 		}
+	}
+}
+
+// A source may take a claim back. The rest of its listing must still certify,
+// the claim must stay in the ledger, and a listing that lost most of its claims
+// must still be refused without withdrawing anything.
+func TestDiscoverySnapshotWithdrawal(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	const source, revision, listed = "retracting", "v1", 40
+	poll := func(minute, claims int) error {
+		t.Helper()
+		at := now.Add(time.Duration(minute) * time.Minute)
+		rows := make([]Sighting, claims)
+		for i := range rows {
+			rows[i] = Sighting{
+				Source: source, Operator: source, Subject: fmt.Sprintf("pkg:npm/claim-%d", i), Affected: "*", Claim: "malicious",
+				Discovery: &SightingTiming{Revision: revision, ObservedAt: at},
+			}
+		}
+		if err := st.BeginDiscoveryPoll(ctx, source, revision, at); err != nil {
+			t.Fatal(err)
+		}
+		_, err := st.AddDiscoverySnapshot(ctx, source, revision, at, rows)
+		return err
+	}
+	held := func() (total, monitored int) {
+		t.Helper()
+		if err := st.pool.QueryRow(ctx, `SELECT count(*), count(discovery) FROM sightings WHERE source = $1`, source).
+			Scan(&total, &monitored); err != nil {
+			t.Fatal(err)
+		}
+		return total, monitored
+	}
+	for i, claims := range []int{listed, listed - 1, listed - 1} {
+		if err := poll(i, claims); err != nil {
+			t.Fatalf("poll %d listing %d claims was not certified: %v", i, claims, err)
+		}
+	}
+	if total, monitored := held(); total != listed || monitored != listed-1 {
+		t.Fatalf("after a withdrawal: %d claims, %d monitored; want %d and %d", total, monitored, listed, listed-1)
+	}
+	for minute, claims := range []int{listed / 2, 0} {
+		if err := poll(10+minute, claims); err == nil {
+			t.Errorf("certified a listing cut to %d claims", claims)
+		}
+	}
+	if _, monitored := held(); monitored != listed-1 {
+		t.Errorf("a refused snapshot withdrew claims: %d monitored, want %d", monitored, listed-1)
+	}
+	if err := poll(20, listed); err != nil {
+		t.Errorf("a claim listed again was not certified: %v", err)
+	}
+	if _, monitored := held(); monitored != listed {
+		t.Errorf("a claim listed again is not monitored: %d of %d", monitored, listed)
 	}
 }

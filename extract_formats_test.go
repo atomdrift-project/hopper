@@ -349,3 +349,95 @@ func TestExtractMissingAndUnsupported(t *testing.T) {
 		t.Error("rar: expected unsupported error")
 	}
 }
+
+// TestExtractByContent covers containers catalogued under the name of their
+// ecosystem, which says nothing of the format, or under another format's name.
+func TestExtractByContent(t *testing.T) {
+	tarBytes := makeTar(t, memberDir)
+	zipBytes := makeZip(t, map[string][]byte{memberDir: []byte(memberBody)})
+	cases := []struct {
+		fileType string
+		archive  []byte
+	}{
+		{"npm", gzipBytes(t, tarBytes)},
+		{"go_module", zipBytes},
+		{"composer", zipBytes},
+		{"composer", gzipBytes(t, tarBytes)},
+		{"pkg_arch", zstdBytes(t, tarBytes)},
+		{"pkg_freebsd", xzBytes(t, tarBytes)},
+		{"gem", tarBytes},
+		{"zip", gzipBytes(t, tarBytes)},
+		{"", fixture7z},
+		{"unknown", makeDeb(t, "data.tar.gz", gzipBytes(t, tarBytes))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.fileType, func(t *testing.T) {
+			assertMember(t, tc.archive, tc.fileType, memberRequest)
+		})
+	}
+}
+
+// TestExtractNestedGem descends into the data.tar.gz of a gem inside a tar.
+func TestExtractNestedGem(t *testing.T) {
+	gem := tarWith(t, "data.tar.gz", gzipBytes(t, makeTar(t, "lib/tool.rb")))
+	assertMember(t, tarWith(t, "cache/tool.gem", gem), "tar.gz", "cache/tool.gem!data.tar.gz!lib/tool.rb")
+}
+
+// tarWith builds a tar holding body under name.
+func tarWith(t *testing.T, name string, body []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: name, Size: int64(len(body)), Mode: 0o644}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// TestExtractCompressedFile reads the one file in a compressed file that is
+// not a tar, whether extraction decompresses it or DecompressTar already has.
+func TestExtractCompressedFile(t *testing.T) {
+	long := bytes.Repeat([]byte("module text\n"), 1000)
+	for _, body := range [][]byte{[]byte(memberBody), long} {
+		for fileType, archive := range map[string][]byte{
+			"gz":         gzipBytes(t, body),
+			"xz":         xzBytes(t, body),
+			"zst":        zstdBytes(t, body),
+			Decompressed: body,
+		} {
+			got, err := extractMember(archive, fileType, "tool.ko", 1<<20)
+			if err != nil || !bytes.Equal(got, body) {
+				t.Errorf("%s: %d bytes, %v; want %d", fileType, len(got), err, len(body))
+			}
+			if _, err := extractMember(archive, fileType, "lib/tool.ko", 1<<20); !errors.Is(err, ErrArchiveMemberNotFound) {
+				t.Errorf("%s: member in a directory: %v, want ErrArchiveMemberNotFound", fileType, err)
+			}
+			if _, err := extractMember(archive, fileType, "tool.ko", int64(len(body))-1); !errors.Is(err, ErrArchiveMemberTooLarge) {
+				t.Errorf("%s: over the cap: %v, want ErrArchiveMemberTooLarge", fileType, err)
+			}
+		}
+	}
+	assertMember(t, makeTar(t, memberDir), Decompressed, memberRequest)
+}
+
+// TestArchiveFormatInconclusive keeps the catalogued type of bytes that name
+// no container.
+func TestArchiveFormatInconclusive(t *testing.T) {
+	for name, src := range map[string][]byte{
+		"empty":          nil,
+		"short":          []byte("PK"),
+		"disk image":     make([]byte, 4096),
+		"static library": []byte("!<arch>\n/               0           0     0     0       4         `\n"),
+		"text":           bytes.Repeat([]byte("plain text "), 100),
+	} {
+		if got := ArchiveFormat(bytes.NewReader(src), "iso"); got != "iso" {
+			t.Errorf("ArchiveFormat(%s) = %q, want the type given", name, got)
+		}
+	}
+}

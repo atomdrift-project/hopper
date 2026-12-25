@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -76,11 +77,20 @@ func (st *Store) BeginDiscoveryPoll(ctx context.Context, source, revision string
 	return err
 }
 
+// maxWithdrawnShare bounds what one snapshot may withdraw, as a fraction of what
+// it lists: 1/20. Sources do take claims back (Microsoft dropped one extension
+// from its removal table on 2026-12-25), but a listing that lost more than that
+// was cut short or changed shape. A source that really changed what it lists
+// takes a new revision.
+const maxWithdrawnShare = 20
+
 // AddDiscoverySnapshot commits claims and the checkpoint together. Only a
-// newly inserted key can borrow the previous snapshot's absence. Retrying
-// a committed run or completing a superseded run leaves coverage alone.
+// newly inserted key can borrow the previous snapshot's absence. A snapshot
+// that omits a few claims withdraws them; one that omits many is refused.
+// Retrying a committed run or completing a superseded run leaves coverage alone.
 func (st *Store) AddDiscoverySnapshot(ctx context.Context, source, revision string, started time.Time, rows []Sighting) (int, error) {
 	var changed []Claim
+	var withdrawn int64
 	err := pgx.BeginFunc(ctx, st.pool, func(tx pgx.Tx) error {
 		var previous *time.Time
 		var healthy bool
@@ -102,18 +112,20 @@ func (st *Store) AddDiscoverySnapshot(ctx context.Context, source, revision stri
 					subjects[i] = NameOf(subjects[i])
 				}
 			}
-			var missing bool
-			err = tx.QueryRow(ctx, `SELECT EXISTS (
-				SELECT 1 FROM sightings g WHERE g.source = $1 AND g.discovery IS NOT NULL AND g.discovery->>'revision' = $2
+			// A claim the listing no longer makes was withdrawn upstream. It
+			// stays in the ledger, but without discovery evidence, so no later
+			// snapshot is expected to carry it.
+			tag, err := tx.Exec(ctx, `UPDATE sightings g SET discovery = NULL
+				WHERE g.source = $1 AND g.discovery IS NOT NULL AND g.discovery->>'revision' = $2
 				AND (g.discovery->>'observed_at')::timestamptz <= $3
 				AND NOT EXISTS (SELECT 1 FROM unnest($4::text[], $5::text[]) AS incoming(subject, affected)
-					WHERE incoming.subject = g.subject AND incoming.affected = g.affected)
-			)`, source, revision, started, subjects, affected).Scan(&missing)
+					WHERE incoming.subject = g.subject AND incoming.affected = g.affected)`,
+				source, revision, started, subjects, affected)
 			if err != nil {
 				return err
 			}
-			if missing {
-				return errors.New("discovery snapshot omitted a previously observed claim")
+			if withdrawn = tag.RowsAffected(); withdrawn*maxWithdrawnShare > int64(len(rows)) {
+				return fmt.Errorf("discovery snapshot of %d claims omitted %d previously observed", len(rows), withdrawn)
 			}
 		}
 		changed, err = insertSightings(ctx, tx, rows)
@@ -125,6 +137,9 @@ func (st *Store) AddDiscoverySnapshot(ctx context.Context, source, revision stri
 	})
 	if err != nil {
 		return 0, err
+	}
+	if withdrawn > 0 {
+		slog.InfoContext(ctx, "discovery snapshot withdrew claims", "source", source, "withdrawn", withdrawn, "listed", len(rows))
 	}
 	// As with AddSightings, the queue hint is written after the ledger commits.
 	// Discovery reads the ledger directly.

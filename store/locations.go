@@ -95,6 +95,13 @@ const (
 		  AND EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = p.id)`
 )
 
+// unreadable are the types of the archives atomscan opens that this server
+// cannot extract from: Source names one as a holder only for want of another.
+var unreadable = []string{
+	"cab", "chm", "deflate", "dmg", "doc", "elf", "iso", "msi", "ole", "pdf",
+	"pe", "phar", "pkg_macos", "rar", "snap", "static_lib", "xls",
+}
+
 // Source returns where the file with this digest can be read. A file known
 // but nowhere to be read has neither paths nor a holder. ErrNotFound means
 // the file is not known at all.
@@ -113,16 +120,21 @@ func (st *Store) Source(ctx context.Context, sha256 []byte) (*Source, error) {
 	if len(src.Paths) > 0 {
 		return &src, nil
 	}
-	var h Holder
-	err = st.pool.QueryRow(ctx, holdersWith+` SELECT encode(p.sha256, 'hex'), coalesce(p.file_type, ''), m.path,
-			array(SELECT l.path FROM locations l WHERE l.sample_id = p.id ORDER BY l.seen_at DESC, l.path)
-		`+holdersFrom+` ORDER BY p.id LIMIT 1`, id).Scan(&h.SHA256, &h.FileType, &h.Member, &h.Paths)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-	case err != nil:
-		return nil, fmt.Errorf("store: source: holder: %w", err)
-	default:
-		src.Holder = &h
+	// Two queries rather than one that ranks the holders: ranking would unnest
+	// the listing of every holder, where LIMIT 1 stops at the first.
+	for _, skip := range [][]string{unreadable, {}} {
+		var h Holder
+		err = st.pool.QueryRow(ctx, holdersWith+` SELECT encode(p.sha256, 'hex'), coalesce(p.file_type, ''), m.path,
+				array(SELECT l.path FROM locations l WHERE l.sample_id = p.id ORDER BY l.seen_at DESC, l.path)
+			`+holdersFrom+` AND coalesce(p.file_type, '') <> ALL ($2::text[])
+			ORDER BY p.id LIMIT 1`, id, skip).Scan(&h.SHA256, &h.FileType, &h.Member, &h.Paths)
+		if err == nil {
+			src.Holder = &h
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("store: source: holder: %w", err)
+		}
 	}
 	return &src, nil
 }

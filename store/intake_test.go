@@ -166,3 +166,28 @@ func TestAnonymousLeafIsNotHeldThroughItsHolder(t *testing.T) {
 		t.Errorf("named member source %+v, %v; want its holder", src, err)
 	}
 }
+
+// A member of several archives is read out of one this server can extract
+// from, though an older one it cannot lists it too, and out of that only when
+// there is no other: the refusal then names the format that is missing.
+func TestSourcePrefersReadableHolder(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	script := digestOf("script bytes")
+	for _, a := range []struct{ bytes, fileType, path string }{
+		{"installer bytes", "ole", "incoming/setup.msi"},
+		{"package bytes", "npm", "incoming/pkg.tgz"},
+	} {
+		r := archive()
+		r.files[0]["sha256"], r.files[0]["type"] = sum(a.bytes), a.fileType
+		r.write(ctx, t, st)
+		ingest(ctx, t, st, QueueNew, Arrival{SHA256: digestOf(a.bytes), Size: 4000, Path: a.path})
+		src, err := st.Source(ctx, script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if src.Holder == nil || src.Holder.FileType != a.fileType {
+			t.Errorf("with %s stored, holder %+v; want it", a.path, src.Holder)
+		}
+	}
+}

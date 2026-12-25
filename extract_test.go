@@ -88,6 +88,10 @@ func TestArchivePathMatches(t *testing.T) {
 		{"a/b/c.txt", "c.txt", false}, // only one level stripped
 		{"index.js", "index.js", true},
 		{"index.js", "package/index.js", false},
+		{"/man3/RRD::Simple.3.gz", "man3/RRD%3A%3ASimple.3.gz", true}, // escaped by cleave
+		{"lib/50%.txt", "50%25.txt", true},
+		{"50%.txt", "50%.txt", true},
+		{"a:b", "a%253Ab", false}, // the escaped form of "a%3Ab"
 	}
 	for _, tc := range tests {
 		if got := archivePathMatches(tc.header, tc.want); got != tc.match {
@@ -196,8 +200,9 @@ func TestStreamArchiveMemberErrors(t *testing.T) {
 	if err := StreamArchiveMember(src, size, "zip", "only.txt", 100, mustNotSetLen, io.Discard); !errors.Is(err, ErrArchiveMemberTooLarge) {
 		t.Errorf("oversize member: got %v, want ErrArchiveMemberTooLarge", err)
 	}
-	if err := StreamArchiveMember(src, size, "rar", "only.txt", 1<<20, mustNotSetLen, io.Discard); err == nil {
-		t.Error("unsupported type: expected error")
+	rar := []byte("Rar!\x1a\x07\x01\x00")
+	if err := StreamArchiveMember(bytes.NewReader(rar), int64(len(rar)), "rar", "only.txt", 1<<20, mustNotSetLen, io.Discard); !errors.Is(err, ErrUnsupportedArchive) {
+		t.Errorf("rar: got %v, want ErrUnsupportedArchive", err)
 	}
 }
 

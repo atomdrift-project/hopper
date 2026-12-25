@@ -3876,12 +3876,14 @@ func (s *apiServer) streamOpenedMember(ctx context.Context, w http.ResponseWrite
 	// that work), and every later member streams off the resulting seekable tar
 	// with no slot contention. A disabled or over-budget cache falls through to
 	// direct streaming below.
-	if hopper.IsCompressedTar(parent.FileType) {
-		ct, cerr := s.extractCache.readerAt(ctx, parent.SHA256, f, stat.Size(), parent.FileType)
+	//
+	// The bytes say what the container is: an npm package's type is "npm".
+	if format := hopper.ArchiveFormat(f, parent.FileType); hopper.IsCompressedTar(format) {
+		ct, cerr := s.extractCache.readerAt(ctx, parent.SHA256, f, stat.Size(), format)
 		switch {
 		case cerr == nil:
 			defer ct.done()
-			streamMember(ctx, w, ct.r, ct.size, "tar", innerPath, sha, parent)
+			streamMember(ctx, w, ct.r, ct.size, hopper.Decompressed, innerPath, sha, parent)
 			return
 		case errors.Is(cerr, errCacheDisabled), errors.Is(cerr, errCacheTooLarge):
 			// Fall through to direct streaming.

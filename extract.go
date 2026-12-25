@@ -3,6 +3,8 @@ package hopper
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
+	"bytes"
 	"compress/bzip2"
 	"compress/flate"
 	"compress/gzip"
@@ -65,6 +67,11 @@ var NestedSpoolDir string
 // data.tar.*). Unsupported types return an "unsupported archive: <type>" error
 // that the HTTP layer maps to 415.
 //
+// The container is read as what its bytes say it is (see ArchiveFormat);
+// fileType, which may name an ecosystem ("npm", "go_module") rather than a
+// format, decides only when they are not conclusive. A compressed file that is
+// not a tar (tool.ko.zst) has one member, the file itself.
+//
 // innerPath may descend through more than one archive — a .conda (zip) whose
 // member is itself a .tar.zst holding the leaf — written by cleave as
 // `outer!!inner.tar.zst!leaf`. Such chains are peeled one level at a time: the
@@ -79,28 +86,88 @@ var NestedSpoolDir string
 // pre-write error (member missing, too large, unsupported type) it is never
 // called, so the caller can still choose a status code.
 func StreamArchiveMember(src io.ReaderAt, size int64, fileType, innerPath string, maxBytes int64, setLen func(int64), w io.Writer) error {
+	if fileType != Decompressed {
+		fileType = ArchiveFormat(src, fileType)
+	}
 	if head, tail, nested := splitArchiveChain(innerPath); nested {
 		return streamNestedMember(src, size, fileType, head, tail, maxBytes, setLen, w)
 	}
 	return streamArchiveLeaf(src, size, fileType, innerPath, maxBytes, setLen, w)
 }
 
+// Decompressed is the fileType of what DecompressTar writes: a tar, or the one
+// file a compressed file that is not a tar holds.
+const Decompressed = "decompressed"
+
+// tarBlock is the size of a tar header.
+const tarBlock = 512
+
+// ArchiveFormat returns the container format of src as its leading bytes show
+// it, or fileType when they show none this package reads. Catalogued types
+// often name where a package came from, and one such type can cover several
+// formats: a composer package may be a zip or a tar.gz.
+func ArchiveFormat(src io.ReaderAt, fileType string) string {
+	head := make([]byte, tarBlock)
+	n, err := src.ReadAt(head, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fileType // the extraction meets the same error and reports it
+	}
+	head = head[:n]
+	for _, f := range []struct{ magic, format string }{
+		{"PK\x03\x04", "zip"},
+		{"PK\x05\x06", "zip"}, // empty
+		{"\x1f\x8b", "tar.gz"},
+		{"\xfd7zXZ\x00", "tar.xz"},
+		{"\x28\xb5\x2f\xfd", "tar.zst"},
+		{"BZh", "tar.bz2"},
+		{"Cr24", "crx"},
+		{"7z\xbc\xaf\x27\x1c", "7z"},
+		{"\xed\xab\xee\xdb", "rpm"},
+		{"!<arch>\ndebian-binary", "deb"}, // a bare ar is a static library
+	} {
+		if bytes.HasPrefix(head, []byte(f.magic)) {
+			return f.format
+		}
+	}
+	if isTar(head) {
+		return "tar"
+	}
+	return fileType
+}
+
+// isTar reports whether head, the first bytes of a file, starts with a valid
+// tar header. Zeros, which end a tar but also begin a disk image, do not.
+func isTar(head []byte) bool {
+	if len(head) < tarBlock {
+		return false
+	}
+	_, err := tar.NewReader(bytes.NewReader(head[:tarBlock])).Next()
+	return !errors.Is(err, tar.ErrHeader) && !errors.Is(err, io.EOF)
+}
+
 // streamArchiveLeaf extracts a member that lives directly inside this archive
 // (no further nesting), dispatching on the container type.
 func streamArchiveLeaf(src io.ReaderAt, size int64, fileType, member string, maxBytes int64, setLen func(int64), w io.Writer) error {
+	if comp, ok := tarCompression(fileType); ok {
+		return streamCompressed(src, size, comp, member, maxBytes, setLen, w)
+	}
 	switch strings.ToLower(strings.TrimSpace(fileType)) {
-	case "tar":
+	case "tar", "gem":
 		return streamTarMember(io.NewSectionReader(src, 0, size), member, maxBytes, setLen, w)
-	case "tar.gz", "tgz", "gz", "crate":
-		return streamCompressedTar(src, size, "gz", member, maxBytes, setLen, w)
-	case "tar.xz", "txz", "xz":
-		return streamCompressedTar(src, size, "xz", member, maxBytes, setLen, w)
-	case "tar.zst", "tzst", "zst":
-		return streamCompressedTar(src, size, "zst", member, maxBytes, setLen, w)
-	case "tar.bz2", "tbz2", "tbz", "bz2":
-		return streamCompressedTar(src, size, "bz2", member, maxBytes, setLen, w)
+	case Decompressed:
+		if ArchiveFormat(src, "") == "tar" {
+			return streamTarMember(io.NewSectionReader(src, 0, size), member, maxBytes, setLen, w)
+		}
+		if err := checkSoleMember(member, size, maxBytes); err != nil {
+			return err
+		}
+		setLen(size)
+		if _, err := io.Copy(w, io.NewSectionReader(src, 0, size)); err != nil {
+			return fmt.Errorf("stream file: %w", err)
+		}
+		return nil
 	case "zip", "jar", "war", "ear", "apk", "apk_android", "aab", "ipa",
-		"whl", "egg", "gem", "nupkg", "xpi", "vsix", "conda":
+		"whl", "egg", "nupkg", "xpi", "vsix", "conda":
 		return streamZipMember(src, size, member, maxBytes, setLen, w)
 	case "crx":
 		return streamCrxMember(src, size, member, maxBytes, setLen, w)
@@ -185,7 +252,7 @@ func archiveTypeFromName(name string) string {
 		return "tar.zst"
 	case strings.HasSuffix(n, ".tar.bz2"), strings.HasSuffix(n, ".tbz2"), strings.HasSuffix(n, ".tbz"):
 		return "tar.bz2"
-	case strings.HasSuffix(n, ".tar"):
+	case strings.HasSuffix(n, ".tar"), strings.HasSuffix(n, ".gem"):
 		return "tar"
 	case strings.HasSuffix(n, ".conda"):
 		return "zip"
@@ -223,6 +290,48 @@ func streamCompressedTar(src io.ReaderAt, size int64, comp, member string, maxBy
 	}
 	defer closeFn()
 	return streamTarMember(dr, member, maxBytes, setLen, w)
+}
+
+// streamCompressed streams member out of a compressed file: a tar's entry, or,
+// when what it holds is not a tar, that one file.
+func streamCompressed(src io.ReaderAt, size int64, comp, member string, maxBytes int64, setLen func(int64), w io.Writer) error {
+	dr, closeFn, err := newDecompressor(comp, io.NewSectionReader(src, 0, size))
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	br := bufio.NewReader(dr)
+	head, err := br.Peek(tarBlock)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("decompress: %w", err)
+	}
+	if isTar(head) {
+		return streamTarMember(br, member, maxBytes, setLen, w)
+	}
+	if err := checkSoleMember(member, 0, maxBytes); err != nil {
+		return err
+	}
+	// The length is known only once it is all decompressed.
+	return streamSpooled(comp, setLen, w, func(tmp *os.File) (int64, error) {
+		n, err := io.Copy(tmp, io.LimitReader(br, maxBytes+1))
+		if err != nil {
+			return 0, fmt.Errorf("decompress: %w", err)
+		}
+		return n, checkSoleMember(member, n, maxBytes)
+	})
+}
+
+// checkSoleMember reports why the size-byte file that is all a compressed file
+// holds cannot be served as member. Such a file has a name but no directory, so
+// a member with one was listed in some other layer.
+func checkSoleMember(member string, size, maxBytes int64) error {
+	if strings.Contains(member, "/") {
+		return fmt.Errorf("%w: %s (not a tar)", ErrArchiveMemberNotFound, member)
+	}
+	if size > maxBytes {
+		return fmt.Errorf("%w (>%d bytes)", ErrArchiveMemberTooLarge, maxBytes)
+	}
+	return nil
 }
 
 // tarCompression maps a compressed-tar fileType to the codec newDecompressor
@@ -369,6 +478,14 @@ func stream7zMember(src io.ReaderAt, size int64, member string, maxBytes int64, 
 // first: a wrong password may only fail partway through (a decode/CRC error),
 // so decoding to the side keeps corrupt bytes from ever reaching w.
 func streamWithPasswords(kind string, setLen func(int64), w io.Writer, try func(pw string, out io.Writer) (int64, error)) error {
+	return streamSpooled(kind, setLen, w, func(tmp *os.File) (int64, error) {
+		return tryPasswords(kind, tmp, try)
+	})
+}
+
+// streamSpooled copies to w what fill writes to a temp file, whose size it
+// returns, so that nothing reaches w unless all of it was decoded.
+func streamSpooled(kind string, setLen func(int64), w io.Writer, fill func(tmp *os.File) (int64, error)) error {
 	tmp, err := os.CreateTemp(NestedSpoolDir, "hopper-"+kind+"-*")
 	if err != nil {
 		return fmt.Errorf("%s temp: %w", kind, err)
@@ -376,7 +493,7 @@ func streamWithPasswords(kind string, setLen func(int64), w io.Writer, try func(
 	defer os.Remove(tmp.Name()) //nolint:errcheck // best-effort cleanup
 	defer tmp.Close()           //nolint:errcheck // closed again is harmless
 
-	n, err := tryPasswords(kind, tmp, try)
+	n, err := fill(tmp)
 	if err != nil {
 		return err
 	}

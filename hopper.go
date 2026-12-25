@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -416,15 +417,22 @@ func streamZipMember(src io.ReaderAt, size int64, innerPath string, maxBytes int
 // conventional one-level "package/" or "./" prefix that npm/pypi archives
 // wrap their content in. Cleave records the post-strip path so the inner-
 // path string we get rarely matches the in-archive header verbatim.
+// Cleave also percent-escapes the characters Windows forbids in a file name
+// ("RRD%3A%3ASimple.3.gz"), so want matches unescaped too.
 func archivePathMatches(headerName, want string) bool {
 	headerName = strings.TrimPrefix(headerName, "./")
 	if headerName == want {
 		return true
 	}
-	if _, rest, ok := strings.Cut(headerName, "/"); ok && rest == want {
+	_, rest, nested := strings.Cut(headerName, "/")
+	if nested && rest == want {
 		return true
 	}
-	return false
+	if !strings.Contains(want, "%") {
+		return false
+	}
+	name, err := url.PathUnescape(want)
+	return err == nil && (headerName == name || nested && rest == name)
 }
 
 // IncomingQuery selects one page of the hot-pool drain feed.

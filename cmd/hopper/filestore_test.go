@@ -1,6 +1,11 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/atomdrift-project/hopper"
 	"github.com/atomdrift-project/hopper/store"
 )
 
@@ -77,5 +83,66 @@ func TestHandleFileFromStore(t *testing.T) {
 				t.Errorf("paths %q, want %q", l.Paths, tc.wantPaths)
 			}
 		})
+	}
+}
+
+// A member is served out of a package whose type names its ecosystem, not its
+// format, with the decompressed-archive cache and without it.
+func TestStreamMemberOfPackage(t *testing.T) {
+	const body = "module.exports = 1\n"
+	var tgz bytes.Buffer
+	gw := gzip.NewWriter(&tgz)
+	tw := tar.NewWriter(gw)
+	if err := tw.WriteHeader(&tar.Header{Name: "package/index.js", Size: int64(len(body)), Mode: 0o644}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(tw, body); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(tw.Close(), gw.Close()); err != nil {
+		t.Fatal(err)
+	}
+	var ko bytes.Buffer
+	gw = gzip.NewWriter(&ko)
+	if _, err := io.WriteString(gw, body); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := newExtractCache(t.TempDir(), 1<<20, 1<<20, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, fileType, member string
+		archive                []byte
+	}{
+		{"npm package", "npm", "package/index.js", tgz.Bytes()},
+		{"compressed file", "gz", "tool.ko", ko.Bytes()},
+	} {
+		path := filepath.Join(t.TempDir(), "archive")
+		if err := os.WriteFile(path, tc.archive, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, api := range []*apiServer{{extractCache: cache}, {}} {
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stat, err := f.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/v1/files/x", http.NoBody)
+			api.streamOpenedMember(t.Context(), w, r, f, stat, &hopper.Sample{SHA256: tc.name, FileType: tc.fileType}, tc.member, "x")
+			if err := f.Close(); err != nil {
+				t.Error(err)
+			}
+			if w.Code != http.StatusOK || w.Body.String() != body {
+				t.Errorf("%s, cache %t: status %d, body %q", tc.name, api.extractCache != nil, w.Code, w.Body)
+			}
+		}
 	}
 }
