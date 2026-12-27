@@ -197,7 +197,14 @@ func setOpinions(f *scanresult.File, opinions map[string]Opinion, jurors []strin
 		if !ok {
 			continue
 		}
-		obj, err := opinionObject(&o)
+		var obj json.RawMessage
+		var err error
+		if isDriftJuror(name) {
+			// The scan in the header may be newer than the comparison.
+			obj, err = scannerObject(&o)
+		} else {
+			obj, err = opinionObject(&o)
+		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}

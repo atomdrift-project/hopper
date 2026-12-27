@@ -45,6 +45,10 @@ var (
 	outside = map[string]int16{"clamav": 6, "malcontent": 7, "guarddog": 9}
 )
 
+func isDriftJuror(name string) bool {
+	return name == "drift_heuristic" || name == "drift_llm"
+}
+
 // NameOf spells a package name as every table that holds one does: canonical,
 // without a version, and without qualifiers other than repository_url. It is
 // the sightings ledger's spelling of a package subject (normalizeSubject in

@@ -793,6 +793,10 @@ func (w *writer) rows(only map[int64]bool) (*verdictRows, error) {
 // verdict (no worker asks it of a benign one), so what it wrote explains a
 // verdict this scan no longer reaches.
 //
+// Drift opinions describe a release pair. A scan that did not compare a
+// pair leaves them and their original ruleset in place. A new comparison
+// replaces the pair together, including removing an omitted juror.
+//
 // An artifact whose stored verdict is kept (writer.kept) keeps its jurors with
 // it; only the outside scanners, which speak for themselves, are added.
 func (w *writer) fileRows(i int, r *verdictRows) error {
@@ -806,8 +810,9 @@ func (w *writer) fileRows(i int, r *verdictRows) error {
 		// no row has nothing to remove: most members have none, and listing
 		// every one cost a probe each.
 		flagged := w.outcome[i].class == "hostile" || w.outcome[i].class == "suspicious"
+		compared := i == 0 && (w.speaks(i, "drift_heuristic") || w.speaks(i, "drift_llm"))
 		for name, scanner := range jurors {
-			if name == "llm" && flagged {
+			if name == "llm" && flagged || isDriftJuror(name) && !compared {
 				continue
 			}
 			if !w.speaks(i, name) && (i == 0 || name == "floor" || name == "ml") && slices.Contains(w.stored[i], scanner) {
@@ -988,6 +993,12 @@ const impliedLevel = 25
 // score of the files they hand out (store/triage.go).
 func (w *writer) speaks(i int, name string) bool {
 	opinion, has := w.files[i].Jurors[name]
+	if has && isDriftJuror(name) {
+		var o struct {
+			Outcome string `json:"outcome"`
+		}
+		return json.Unmarshal(opinion, &o) == nil && cmp.Or(o.Outcome, "ok") == "ok"
+	}
 	if !has || i == 0 || w.scanned[i] || (name != "floor" && name != "ml") {
 		return has
 	}

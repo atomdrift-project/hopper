@@ -632,7 +632,7 @@ func TestWriteScanners(t *testing.T) {
 	r.files[0]["drift_heuristic"] = map[string]any{"class": "suspicious", "fires_at": 400, "base": sum("the release before")}
 	r.files[0]["drift_llm"] = map[string]any{"class": "hostile", "conf": 0.8, "base": sum("the release before")}
 	if got := r.write(ctx, t, st); got.Verdicts != 3 {
-		t.Fatalf("stats %+v (first write %+v), want clamav's row and isomer's two", got, base)
+		t.Fatalf("stats %+v (first write %+v), want clamav’s row and the two drift opinions", got, base)
 	}
 	if got, _ := rowOf("clamav"); got != (row{"ok", "hostile", "27450", "1.4.1", "Js.Trojan.Agent-1", false}) {
 		t.Errorf("clamav row %+v: want its database as the ruleset and its stamp out of the summary", got)
@@ -686,25 +686,69 @@ func TestWriteScanners(t *testing.T) {
 		}
 	})
 
-	t.Run("a scan that names no scanner removes isomer's jurors and no scanner's row", func(t *testing.T) {
-		// As atomscan --hopper uploads: atomdrift's own jurors and nothing else.
+	t.Run("a scan without a comparison keeps the original drift opinions", func(t *testing.T) {
 		delete(r.files[0], "scanners")
 		delete(r.files[0], "drift_heuristic")
 		delete(r.files[0], "drift_llm")
-		if got := r.write(ctx, t, st); got.JurorsRemoved != 2 {
-			t.Errorf("stats %+v, want isomer's two removed", got)
+		r.header = strings.NewReplacer("r1", "r2", "15:00:00", "16:00:00").Replace(r.header)
+		if got := r.write(ctx, t, st); got.JurorsRemoved != 0 || got.Stamped != 1 {
+			t.Errorf("stats %+v, want the scan stamped and both drift opinions kept", got)
 		}
 		for _, name := range []string{"drift_heuristic", "drift_llm"} {
-			if _, held := rowOf(name); held {
-				t.Errorf("%s still holds a row", name)
+			if got, held := rowOf(name); !held || got.ruleset != "r1" {
+				t.Errorf("%s row %+v, want its original ruleset", name, got)
 			}
 		}
+		checkRebuiltDriftComparison(ctx, t, st, pkg)
 		for _, name := range []string{"clamav", "malcontent"} {
 			if _, held := rowOf(name); !held {
 				t.Errorf("%s's row was removed by a result that did not name it", name)
 			}
 		}
 	})
+
+	t.Run("a failed comparison keeps the previous result", func(t *testing.T) {
+		r.header = strings.Replace(r.header, "16:00:00", "17:00:00", 1)
+		r.files[0]["drift_heuristic"] = map[string]any{"outcome": "error"}
+		if got := r.write(ctx, t, st); got.JurorsRemoved != 0 {
+			t.Errorf("stats %+v, want both drift opinions kept", got)
+		}
+		if got, held := rowOf("drift_heuristic"); !held || got.outcome != "ok" || got.ruleset != "r1" {
+			t.Errorf("heuristic row %+v, want the successful r1 comparison", got)
+		}
+	})
+
+	t.Run("a new comparison replaces the old pair", func(t *testing.T) {
+		r.header = strings.Replace(r.header, "17:00:00", "18:00:00", 1)
+		r.files[0]["drift_heuristic"] = map[string]any{"class": "benign", "base": sum("a different release")}
+		if got := r.write(ctx, t, st); got.JurorsRemoved != 1 {
+			t.Errorf("stats %+v, want the old drift LLM opinion removed", got)
+		}
+		if got, held := rowOf("drift_heuristic"); !held || got.class != "benign" || got.ruleset != "r2" {
+			t.Errorf("heuristic row %+v, want the new r2 comparison", got)
+		}
+		if _, held := rowOf("drift_llm"); held {
+			t.Error("the previous comparison's LLM opinion is still present")
+		}
+	})
+}
+
+func checkRebuiltDriftComparison(ctx context.Context, t *testing.T, st *Store, pkg []byte) {
+	t.Helper()
+	rebuilt, err := st.Result(ctx, pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var drift struct {
+		Ruleset string `json:"ruleset"`
+		Base    string `json:"base"`
+	}
+	if err := json.Unmarshal(rebuilt[0].Jurors["drift_heuristic"], &drift); err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt[0].Scan.Ruleset != "r2" || drift.Ruleset != "r1" || drift.Base != sum("the release before") {
+		t.Errorf("rebuilt scan ruleset %q, comparison %+v, want r2 with the original r1 comparison", rebuilt[0].Scan.Ruleset, drift)
+	}
 }
 
 // What a file says it is rides on its line and is stored beside its verdicts.
