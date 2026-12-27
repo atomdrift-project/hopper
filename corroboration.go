@@ -166,7 +166,13 @@ func AssessRelease(sightings []Sighting, version string) Assessment {
 			// package as externally disputed.
 			continue
 		}
-		if !convicts(s, version) {
+		// An advisory that names releases beside a range above zero means
+		// those: GHSA-rqxj-g25x-4v9v gives both "= 0.5.144" and ">= 0" for
+		// pkg:npm/tensorlake, a real package with one compromised release.
+		narrowed := aboveZero(s.Affected) && slices.ContainsFunc(sightings, func(o Sighting) bool {
+			return o.Source == s.Source && o.URL == s.URL && o.Subject == s.Subject && len(namedVersions(o.Affected)) > 0
+		})
+		if narrowed || !convicts(s, version) {
 			a.Scoped++
 			continue
 		}
@@ -224,8 +230,8 @@ func AssessRelease(sightings []Sighting, version string) Assessment {
 //
 // The empty string is NOT the same claim. Empty means nobody told us the scope
 // — the source published none, or a producer lost it — and those are opposite
-// facts that wore one spelling until now. Only [AllVersions] convicts every
-// release; see [coversEveryRelease].
+// facts that wore one spelling until now. [coversEveryRelease] says which
+// claims convict every release.
 //
 // Chosen over a word like "all" because the code that already parses version
 // constraints reads it correctly without being taught: "*" is the semver range
@@ -239,7 +245,10 @@ const AllVersions = "*"
 // A digest names exact bytes, which have no versions, so a digest claim always
 // covers its subject entirely however Affected is spelled.
 //
-// A package claim must say [AllVersions]. An empty Affected is NOT that: it
+// A package claim must say [AllVersions], or be a reviewed GHSA or OSV claim
+// on every version above zero: GHSA has no "*" and spells it "> 0" or ">= 0".
+// From any other source that range may be a default nobody chose, so there it
+// stays a range. An empty Affected is NOT every release: it
 // means the scope is unknown — the source published none, or a producer lost it
 // on the way in — and convicting every release of a real package on a field
 // nobody filled is how pkg:pypi/num2words@0.5.14 was graded hostile while
@@ -251,7 +260,16 @@ func coversEveryRelease(s *Sighting) bool {
 	if isSHA256Hex(strings.ToLower(strings.TrimSpace(s.Subject))) {
 		return true
 	}
+	if aboveZero(s.Affected) {
+		return s.Basis == BasisReviewed && (s.Source == "ghsa" || s.Source == "osv")
+	}
 	return strings.TrimSpace(s.Affected) == AllVersions
+}
+
+// aboveZero reports whether a scope is the range of every version above zero.
+func aboveZero(affected string) bool {
+	r := strings.ReplaceAll(affected, " ", "")
+	return r == ">0" || r == ">=0"
 }
 
 // convicts reports whether a claim is evidence AGAINST the release in hand.

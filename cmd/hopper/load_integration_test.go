@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/atomdrift-project/hopper"
+	"github.com/atomdrift-project/hopper/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -177,23 +178,23 @@ type loadProcess struct {
 	args    []string
 }
 
-// checkFiled checks what the walk filed and the worker reported: each file
-// has a location, atomscan's verdict and no queue row, and each archive its
-// members.
+// checkFiled checks that each file has a location and an atomscan verdict,
+// and that each archive lists its members. A successful scan can queue an
+// LLM description even when the worker has no LLM configured.
 func checkFiled(ctx context.Context, t *testing.T, pool *pgxpool.Pool, first map[string][]byte) {
 	t.Helper()
 	for path, sha := range first {
-		var locations, verdicts, queued int
+		var locations, verdicts, unexpectedJobs int
 		if err := pool.QueryRow(ctx, `SELECT
 				(SELECT count(*) FROM locations l WHERE l.sample_id = s.id),
 				(SELECT count(*) FROM verdicts v WHERE v.sample_id = s.id AND v.scanner_id = 1),
-				(SELECT count(*) FROM queue q WHERE q.sample_id = s.id)
-			FROM samples s WHERE s.sha256 = $1`, sha).Scan(&locations, &verdicts, &queued); err != nil {
+				(SELECT count(*) FROM queue q WHERE q.sample_id = s.id AND q.priority <> $2)
+			FROM samples s WHERE s.sha256 = $1`, sha, int16(store.QueueDescribe)).Scan(&locations, &verdicts, &unexpectedJobs); err != nil {
 			t.Fatalf("%s: %v", path, err)
 		}
-		if locations == 0 || verdicts != 1 || queued != 0 {
-			t.Errorf("%s: %d locations, %d atomscan verdicts, %d queue rows; want a location, a verdict and no queue row",
-				path, locations, verdicts, queued)
+		if locations == 0 || verdicts != 1 || unexpectedJobs != 0 {
+			t.Errorf("%s: %d locations, %d atomscan verdicts, %d unexpected queue entries. Want a location, one verdict and no unexpected queue entries",
+				path, locations, verdicts, unexpectedJobs)
 		}
 	}
 	for path, sha := range first {

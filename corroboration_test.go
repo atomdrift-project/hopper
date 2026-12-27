@@ -327,6 +327,62 @@ func TestWildcardAffectedIsAWholePackageClaim(t *testing.T) {
 	}
 }
 
+// An advisory that names releases beside its range above zero means those
+// releases: GHSA-rqxj-g25x-4v9v must not convict every tensorlake.
+func TestAdvisoryNamingReleasesNarrowsItsRange(t *testing.T) {
+	claim := func(url, affected string) Sighting {
+		return Sighting{
+			Subject: "pkg:npm/tensorlake", Source: "ghsa", Operator: "github-advisories", URL: url,
+			Claim: ClaimMalicious, Basis: BasisReviewed, Affected: affected,
+		}
+	}
+	const advisory = "https://github.com/advisories/GHSA-rqxj-g25x-4v9v"
+	rows := []Sighting{claim(advisory, "= 0.5.144"), claim(advisory, ">= 0")}
+	if a := AssessRelease(rows, "0.5.149"); a.Confidence != NoClaim || a.Scoped != 2 {
+		t.Errorf("clean release: confidence %v, scoped %d, want none and 2", a.Confidence, a.Scoped)
+	}
+	if a := AssessRelease(rows, "0.5.144"); a.Confidence != Strong {
+		t.Errorf("compromised release: confidence %v, want strong", a.Confidence)
+	}
+	// Another advisory on every version stands on its own.
+	rows = append(rows, claim("https://github.com/advisories/GHSA-other", ">= 0"))
+	if a := AssessRelease(rows, "0.5.149"); a.Confidence != Strong {
+		t.Errorf("separate whole-package advisory: confidence %v, want strong", a.Confidence)
+	}
+}
+
+// GHSA says "every version" as a range above zero. Only a reviewed claim of
+// GHSA's or OSV's is believed when it does; any other range stays a range.
+func TestRangeAboveZeroIsAWholePackageClaimWhenVetted(t *testing.T) {
+	for _, tc := range []struct {
+		source   string
+		basis    Basis
+		affected string
+		want     bool
+	}{
+		{"ghsa", BasisReviewed, "> 0", true},
+		{"ghsa", BasisReviewed, ">= 0", true},
+		{"osv", BasisReviewed, ">=0", true},
+		{"ghsa", BasisPredicted, "> 0", false},
+		{"ghsa", "", "> 0", false},
+		{"datadog", BasisReviewed, "> 0", false},
+		{"ghsa", BasisReviewed, ">= 0.1", false},
+		{"ghsa", BasisReviewed, "> 0, < 2.0.0", false},
+		{"ghsa", BasisReviewed, "", false},
+	} {
+		rows := []Sighting{{
+			Subject: "pkg:npm/evil", Source: tc.source, Operator: tc.source,
+			Claim: ClaimMalicious, Basis: tc.basis, Affected: tc.affected,
+		}}
+		for _, version := range []string{"", "1.2.3"} {
+			if a := AssessRelease(rows, version); (len(a.Operators) == 1) != tc.want || (a.Scoped == 0) != tc.want {
+				t.Errorf("%s %q %q at %q: operators=%v scoped=%d, want counted %v",
+					tc.source, tc.basis, tc.affected, version, a.Operators, a.Scoped, tc.want)
+			}
+		}
+	}
+}
+
 // A real version scope must still be excluded — that is the num2words guard.
 func TestExplicitVersionsAreStillScoped(t *testing.T) {
 	a := assess([]Sighting{
