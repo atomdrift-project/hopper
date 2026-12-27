@@ -2,16 +2,20 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/atomdrift-project/hopper"
 	"github.com/atomdrift-project/hopper/pkgparse"
+	"github.com/atomdrift-project/hopper/store"
 )
 
 // v1LookupTimeout bounds one lookup. Shorter than apiQueryTimeout because this
@@ -35,12 +39,13 @@ func (s *apiServer) handleV1Lookup(w http.ResponseWriter, r *http.Request) {
 		writeRetryable(w, retryAfterStarting, "starting", "Starting.")
 		return
 	}
-	sha := strings.TrimSpace(r.URL.Query().Get("sha256"))
-	if purls := r.URL.Query()["purl"]; len(purls) > 1 && sha == "" {
+	query := r.URL.Query()
+	sha := strings.ToLower(strings.TrimSpace(query.Get("sha256")))
+	if purls := query["purl"]; len(purls) > 1 && sha == "" {
 		s.handleV1LookupBatch(w, r, purls)
 		return
 	}
-	raw := strings.TrimSpace(r.URL.Query().Get("purl"))
+	raw := strings.TrimSpace(query.Get("purl"))
 	if sha == "" && raw == "" {
 		v1Error(w, http.StatusBadRequest, "missing_package", "Name an artifact with ?sha256= or ?purl=.")
 		return
@@ -49,7 +54,7 @@ func (s *apiServer) handleV1Lookup(w http.ResponseWriter, r *http.Request) {
 		v1Error(w, http.StatusBadRequest, "invalid_sha256", "sha256 must be 64 hexadecimal characters.")
 		return
 	}
-	var canon, base, version string
+	var canon string
 	if raw != "" {
 		// `pkg:` is optional here as it is on scan's /v1/lookup and beamline's:
 		// one surface, one spelling, so a caller who copies a PURL out of a
@@ -62,14 +67,22 @@ func (s *apiServer) handleV1Lookup(w http.ResponseWriter, r *http.Request) {
 			v1Error(w, http.StatusBadRequest, "invalid_purl", "purl is not a package URL.")
 			return
 		}
-		base = pkgparse.VersionlessPURL(canon)
-		version = pkgparse.PURLVersion(canon)
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), v1LookupTimeout)
 	defer cancel()
 
-	record, err := s.lookup(ctx, strings.ToLower(sha), base, version)
+	if query.Get("artifact") == "1" {
+		s.handleLookupArtifact(ctx, w, sha, canon, query.Get("file_name"))
+		return
+	}
+	var record *hopper.LookupRecord
+	var err error
+	if sha == "" {
+		record, err = s.lookupRelease(ctx, canon, query.Get("files") != "0")
+	} else {
+		record, err = s.lookup(ctx, sha, pkgparse.VersionlessPURL(canon), pkgparse.PURLVersion(canon))
+	}
 	if err != nil {
 		if errors.Is(err, hopper.ErrNotFound) {
 			v1Error(w, http.StatusNotFound, "unknown_artifact", "Nothing stored for that artifact.")
@@ -87,7 +100,7 @@ func (s *apiServer) handleV1Lookup(w http.ResponseWriter, r *http.Request) {
 	if canon != "" {
 		record = withPURL(record, canon)
 	}
-	if !s.readOnly && record.SHA256 != nil && r.URL.Query().Get("discovery") == "1" {
+	if !s.readOnly && record.SHA256 != nil && query.Get("discovery") == "1" {
 		if d, err := discoveryPolicy().Assess(ctx, s.results, []string{*record.SHA256}); err == nil {
 			if value, ok := d[*record.SHA256]; ok {
 				record.Discovery = &value
@@ -96,6 +109,105 @@ func (s *apiServer) handleV1Lookup(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 	}
 	v1WriteJSON(w, http.StatusOK, record)
+}
+
+// releaseArtifactSelectors reads the artifact qualifiers Beamline emits.
+func releaseArtifactSelectors(purl string) (filename, digest string) {
+	_, qualifiers, _ := strings.Cut(purl, "?")
+	query, err := url.ParseQuery(qualifiers)
+	if err != nil {
+		return "", ""
+	}
+	digest = strings.TrimPrefix(strings.ToLower(query.Get("checksum")), "sha256:")
+	return query.Get("file_name"), digest
+}
+
+func (s *apiServer) releaseFiles(ctx context.Context, purl, filename string) ([]store.LookupArtifact, bool, error) {
+	qualified, digest := releaseArtifactSelectors(purl)
+	if filename == "" {
+		filename = qualified
+	}
+	exact := filename != "" || digest != ""
+	base, version := pkgparse.VersionlessPURL(purl), pkgparse.PURLVersion(purl)
+	if version == "" {
+		return nil, exact, nil
+	}
+	files, err := s.results.ReleaseArtifacts(ctx, base, version, filename)
+	if digest != "" {
+		files = slices.DeleteFunc(files, func(file store.LookupArtifact) bool { return file.SHA256 != digest })
+	}
+	return files, exact, err
+}
+
+func (s *apiServer) lookupRelease(ctx context.Context, purl string, list bool) (*hopper.LookupRecord, error) {
+	filename, digest := releaseArtifactSelectors(purl)
+	var files []store.LookupArtifact
+	if list || filename != "" || digest != "" {
+		var exact bool
+		var err error
+		files, exact, err = s.releaseFiles(ctx, purl, "")
+		if err != nil {
+			return nil, err
+		}
+		if exact {
+			if len(files) != 1 {
+				return nil, hopper.ErrNotFound
+			}
+			record, err := s.lookup(ctx, files[0].SHA256, "", "")
+			if err == nil {
+				record = withPURL(record, purl)
+				record.Files = files
+			}
+			return record, err
+		}
+	}
+	record, err := s.lookup(ctx, "", pkgparse.VersionlessPURL(purl), pkgparse.PURLVersion(purl))
+	if errors.Is(err, hopper.ErrNotFound) && len(files) > 0 {
+		record, err = &hopper.LookupRecord{
+			State: hopper.StatePending, Findings: []hopper.LookupFinding{},
+		}, nil
+	}
+	if err == nil && len(files) > 0 {
+		record = withPURL(record, purl)
+		record.Files = files
+	}
+	return record, err
+}
+
+// The worker needs storage and analysis metadata, without evaluating the ledger
+// or rebuilding evidence for a report it does not display.
+func (s *apiServer) handleLookupArtifact(ctx context.Context, w http.ResponseWriter, sha, purl, filename string) {
+	w.Header().Set("Cache-Control", "no-store")
+	var file store.LookupArtifact
+	var err error
+	if sha != "" {
+		digest, _ := hex.DecodeString(sha) //nolint:errcheck // validated by handleV1Lookup
+		file, err = s.results.ArtifactByDigest(ctx, digest)
+	} else {
+		var files []store.LookupArtifact
+		var exact bool
+		files, exact, err = s.releaseFiles(ctx, purl, filename)
+		if !exact {
+			v1Error(w, http.StatusBadRequest, "missing_artifact", "Supply a digest or an exact file PURL.")
+			return
+		}
+		if err == nil {
+			if len(files) == 1 {
+				file = files[0]
+			} else {
+				err = store.ErrNotFound
+			}
+		}
+	}
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		v1Error(w, http.StatusNotFound, "unknown_artifact", "Nothing stored for that artifact.")
+	case err != nil:
+		slog.ErrorContext(ctx, "artifact lookup failed", "sha256", sha, "purl", purl, "error", err)
+		v1Error(w, http.StatusInternalServerError, "internal", "Lookup failed.")
+	default:
+		v1WriteJSON(w, http.StatusOK, &file)
+	}
 }
 
 // v1LookupBatchMax is the most PURLs one request may name. It is scan's batch
@@ -143,7 +255,7 @@ func (s *apiServer) handleV1LookupBatch(w http.ResponseWriter, r *http.Request, 
 			invalid++
 			continue
 		}
-		record, err := s.lookup(ctx, "", pkgparse.VersionlessPURL(canon), pkgparse.PURLVersion(canon))
+		record, err := s.lookupRelease(ctx, canon, r.URL.Query().Get("files") != "0")
 		switch {
 		case errors.Is(err, hopper.ErrNotFound):
 			unknown++

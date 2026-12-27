@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/atomdrift-project/hopper"
@@ -124,3 +125,74 @@ func TestLookupFromStore(t *testing.T) {
 		t.Errorf("unknown = %d, want 404", code)
 	}
 }
+
+func TestLookupReleaseFiles(t *testing.T) {
+	api, _, pool := verdictAPI(t)
+	ctx := t.Context()
+	name := "pkg:pypi/example"
+	wheel, source := hexSum([]byte("wheel")), hexSum([]byte("source"))
+	confirmed := "2026-11-12T16:00:00Z"
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO names (name) VALUES ($1)`, name)
+	for _, file := range []struct {
+		sha, filename, class string
+		level                int
+	}{
+		{wheel, "example-1.0-py3-none-any.whl", "benign", -1},
+		{source, "example-1.0.tar.gz", "hostile", 3},
+	} {
+		exec(`INSERT INTO samples (sha256, name_id, version, provenance)
+			SELECT decode($1, 'hex'), id, '1.0', jsonb_build_object('artifact', jsonb_build_object('filename', $2::text))
+			FROM names WHERE name = $3`, file.sha, file.filename, name)
+		exec(`INSERT INTO verdicts (sample_id, formed_at, scanner_id, outcome, class, fires_at, ruleset)
+			SELECT id, '2026-11-12T15:00:00Z', 1, 'ok', $2, $3, 'r1'
+			FROM samples WHERE sha256 = decode($1, 'hex')`, file.sha, file.class, file.level)
+		exec(`INSERT INTO scans (sample_id, scanned_at, ruleset, confirmed_at)
+			SELECT id, '2026-11-12T17:00:00Z', 'r1', $2::text::timestamptz
+			FROM samples WHERE sha256 = decode($1, 'hex')`, file.sha, confirmed)
+	}
+	get := func(query string) map[string]any {
+		t.Helper()
+		w := httptest.NewRecorder()
+		api.handleV1Lookup(w, httptest.NewRequest(http.MethodGet, "/v1/lookup?"+query, http.NoBody))
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("lookup %s = %d %s (%v)", query, w.Code, w.Body.String(), err)
+		}
+		return body
+	}
+	release := queryPURL(name + "@1.0")
+	body := get(release)
+	files, ok := body["files"].([]any)
+	if !ok || len(files) != 2 || body["sha256"] != source || body["analyzed_at"] != confirmed {
+		t.Fatalf("release response: %+v", body)
+	}
+	wheelFile, ok := files[0].(map[string]any)
+	if !ok || wheelFile["file_name"] != "example-1.0-py3-none-any.whl" || wheelFile["sha256"] != wheel {
+		t.Fatalf("wheel entry: %+v", files[0])
+	}
+	wheelPURL, ok := wheelFile["purl"].(string)
+	if !ok {
+		t.Fatalf("wheel entry has no PURL string: %+v", wheelFile)
+	}
+	qualified := queryPURL(wheelPURL)
+	if exact := get(qualified); exact["sha256"] != wheel {
+		t.Fatalf("qualified file lookup: %+v", exact)
+	}
+	if artifact := get(qualified + "&artifact=1"); artifact["sha256"] != wheel || artifact["analyzed_at"] != confirmed {
+		t.Fatalf("artifact metadata: %+v", artifact)
+	}
+	if digest := get("sha256=" + wheel); digest["files"] != nil || digest["analyzed_at"] != confirmed {
+		t.Fatalf("digest lookup: %+v", digest)
+	}
+	if brief := get(release + "&files=0"); brief["files"] != nil || brief["sha256"] != source {
+		t.Fatalf("release verdict without files: %+v", brief)
+	}
+}
+
+func queryPURL(purl string) string { return "purl=" + url.QueryEscape(purl) }

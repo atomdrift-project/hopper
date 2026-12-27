@@ -36,6 +36,9 @@ func (st *Store) Upgrade(ctx context.Context) error {
 	if err := st.admissions(ctx); err != nil {
 		return fmt.Errorf("store: upgrade: %w", err)
 	}
+	if err := st.scanConfirmation(ctx); err != nil {
+		return fmt.Errorf("store: upgrade: %w", err)
+	}
 	if err := st.describedIdentity(ctx); err != nil {
 		return fmt.Errorf("store: upgrade: %w", err)
 	}
@@ -275,6 +278,20 @@ func (st *Store) respace(ctx context.Context) error {
 	if remapped > 0 {
 		slog.InfoContext(ctx, "store: upgrade: queue priorities respaced", "rows", remapped,
 			"compromised", raised, "took", time.Since(start).Round(time.Millisecond))
+	}
+	return nil
+}
+
+// scanConfirmation adds the timestamp without rewriting existing scan rows.
+func (st *Store) scanConfirmation(ctx context.Context) error {
+	var missing bool
+	err := st.pool.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM pg_attribute
+		WHERE attrelid = to_regclass('scans') AND attname = 'confirmed_at' AND NOT attisdropped)`).Scan(&missing)
+	if err == nil && missing {
+		_, err = st.pool.Exec(ctx, `ALTER TABLE scans ADD COLUMN IF NOT EXISTS confirmed_at timestamptz`)
+	}
+	if err != nil {
+		return fmt.Errorf("scans.confirmed_at: %w", err)
 	}
 	return nil
 }

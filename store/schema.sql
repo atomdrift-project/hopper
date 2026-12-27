@@ -292,7 +292,8 @@ CREATE TABLE scans (
 	ruleset       text NOT NULL,
 	engine        text NOT NULL DEFAULT '',
 	flagged       boolean NOT NULL DEFAULT false,
-	llm_admission text CHECK (llm_admission IN ('none', 'optional', 'required'))
+	llm_admission text CHECK (llm_admission IN ('none', 'optional', 'required')),
+	confirmed_at  timestamptz
 ) WITH (autovacuum_vacuum_scale_factor = 0.02);
 CREATE INDEX scans_age ON scans (scanned_at, sample_id);
 

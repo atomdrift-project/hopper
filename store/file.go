@@ -34,12 +34,12 @@ type File struct {
 // of type filed (LatestReport), in one statement.
 func (st *Store) File(ctx context.Context, sha256 []byte, filed string) (*File, error) {
 	var (
-		committed                *time.Time
+		committed, analyzed      *time.Time
 		feed                     string
 		packed, ledger, reported []byte
 		holds, refers            bool
 	)
-	s, err := st.sample(ctx, `, rs.committed_at, coalesce(rs.feed, ''),
+	s, err := st.sample(ctx, `, `+successfulAnalysisAt+`, rs.committed_at, coalesce(rs.feed, ''),
 			(SELECT a.detail FROM verdicts a WHERE a.sample_id = s.id AND a.scanner_id = $2),
 			(SELECT json_agg(x) FROM (`+sightingColumns+` FROM sightings g
 				WHERE g.subject = ANY (ARRAY[encode(s.sha256, 'hex'), n.name])
@@ -51,12 +51,12 @@ func (st *Store) File(ctx context.Context, sha256 []byte, filed string) (*File, 
 			EXISTS (SELECT 1 FROM refs f WHERE f.sample_id = s.id)`,
 		`LEFT JOIN verdicts v ON v.sample_id = s.id AND v.scanner_id = $2
 		`+rulesetJoin,
-		[]any{sha256, atomscan, ledgerRows, filed}, &committed, &feed, &packed, &ledger, &reported, &holds, &refers)
+		[]any{sha256, atomscan, ledgerRows, filed}, &analyzed, &committed, &feed, &packed, &ledger, &reported, &holds, &refers)
 	if err != nil {
 		return nil, err
 	}
 	f := &File{Sample: s, Holds: holds, Refers: refers}
-	if f.Record, err = s.record(committed, feed); err != nil {
+	if f.Record, err = s.record(analyzed, committed, feed); err != nil {
 		return nil, err
 	}
 	if len(packed) > 0 {
@@ -80,7 +80,7 @@ func (st *Store) File(ctx context.Context, sha256 []byte, filed string) (*File, 
 }
 
 // record is s as BySHA256 returns it. committed and feed are its ruleset's.
-func (s *Sample) record(committed *time.Time, feed string) (*Record, error) {
+func (s *Sample) record(analyzed, committed *time.Time, feed string) (*Record, error) {
 	r := &Record{
 		ID: s.ID, SHA256: s.SHA256, Name: s.Name, Version: s.Version, Feed: feed, Label: s.Label, LabelSource: s.LabelSource,
 		IngestedAt: s.CreatedAt, Identity: s.Identity,
@@ -88,21 +88,14 @@ func (s *Sample) record(committed *time.Time, feed string) (*Record, error) {
 	if s.DescribedBy == DescribedByRuling {
 		r.Description = s.Description
 	}
-	atom, judged := s.Opinions[scannerNames[atomscan]]
+	atom := s.Opinions[scannerNames[atomscan]]
 	r.Class, r.FiresAt = atom.Class, atom.FiresAt
-	var scanned *time.Time
 	var engine string
 	if s.Scan != nil {
 		r.Ruleset, engine = s.Scan.Ruleset, s.Scan.Engine
 	}
 	r.Ruleset = cmp.Or(r.Ruleset, atom.Ruleset)
-	if judged {
-		scanned = &atom.FormedAt
-		if s.Scan != nil {
-			scanned = &s.Scan.At
-		}
-	}
-	if err := r.analyzed(scanned, committed, engine, atom.Summary); err != nil {
+	if err := r.analyzed(analyzed, committed, engine, atom.Summary); err != nil {
 		return nil, err
 	}
 	return r, nil

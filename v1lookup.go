@@ -61,7 +61,8 @@ type LookupRecord struct {
 	// dates a ruleset by its rules (the open-source roll-up by the commit it
 	// promotes). Null when no upload said, which a reader must not take for
 	// newer.
-	TraitsAt   *string `json:"traits_at"`
+	TraitsAt *string `json:"traits_at"`
+	// AnalyzedAt is the last successful analysis, in UTC.
 	AnalyzedAt *string `json:"analyzed_at"`
 	// IngestedAt is when hopper first received the bytes, RFC 3339: how long
 	// the corpus has known them. A client sizes how long it keeps an answer
@@ -77,6 +78,8 @@ type LookupRecord struct {
 	// Reviewed is the review that settled these bytes, absent when none did.
 	Reviewed *LookupReview   `json:"reviewed,omitempty"`
 	Findings []LookupFinding `json:"findings"`
+	// Files lists the artifacts stored for a versioned PURL.
+	Files []store.LookupArtifact `json:"files,omitempty"`
 	// State is StateAnalyzed, or StatePending when the corpus holds the bytes
 	// but nothing has looked at them yet: an answer is coming for this key.
 	State string `json:"state"`

@@ -304,8 +304,8 @@ func TestQueueSweepStale(t *testing.T) {
 		if err != nil || rec.Class != "hostile" {
 			t.Errorf("record %+v, %v: the failed rescan replaced the verdict", rec, err)
 		}
-		if !rec.ScannedAt.Equal(at(19)) || rec.Ruleset != "r1" {
-			t.Errorf("record scanned %v under %q, want 19:00 under r1: tried since, confirmed under the ruleset that worked", rec.ScannedAt, rec.Ruleset)
+		if !rec.ScannedAt.Equal(at(17)) || rec.Ruleset != "r1" {
+			t.Errorf("record scanned %v under %q, want the last successful analysis at 17:00 under r1", rec.ScannedAt, rec.Ruleset)
 		}
 	})
 
@@ -314,8 +314,8 @@ func TestQueueSweepStale(t *testing.T) {
 		if got := r.write(ctx, t, st); got.Stamped != 0 {
 			t.Errorf("stats %+v, want the scans row left alone", got)
 		}
-		if rec, err := st.BySHA256(ctx, pkg); err != nil || !rec.ScannedAt.Equal(at(19)) {
-			t.Errorf("record %+v, %v: want last scanned 19:00", rec, err)
+		if rec, err := st.BySHA256(ctx, pkg); err != nil || !rec.ScannedAt.Equal(at(17)) {
+			t.Errorf("record %+v, %v: want last successful analysis at 17:00", rec, err)
 		}
 	})
 }

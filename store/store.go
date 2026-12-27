@@ -66,7 +66,7 @@ type Finding = scanresult.Finding
 
 // Record is atomscan's current verdict on one file, as a lookup serves it.
 type Record struct {
-	// ScannedAt is when the verdict was last confirmed; zero if never scanned.
+	// ScannedAt is the verdict’s last successful confirmation; zero if unknown.
 	ScannedAt time.Time
 	// IngestedAt is when hopper first received the bytes (samples.created_at):
 	// how long the corpus has known them, whatever has happened to them since.
@@ -102,7 +102,7 @@ type Record struct {
 	Findings    []Finding
 	SHA256      []byte
 	ID          int64
-	// Analyzed is false when the bytes are known but nothing has scanned them.
+	// Analyzed is false until a scan succeeds.
 	Analyzed bool
 }
 
@@ -209,11 +209,13 @@ func (st *Store) Report(ctx context.Context, sha256 []byte) ([]byte, error) {
 	return report, nil
 }
 
-// A scanned artifact's last confirmation is its scans row; a member has none,
-// and its verdict's own stamp is when it was formed.
+// Successful analysis time for a standalone artifact or a member. The
+// verdict timestamp also serves rows written before scans.confirmed_at existed.
+const successfulAnalysisAt = `CASE WHEN v.outcome = 'ok' THEN coalesce(sc.confirmed_at, v.formed_at) END`
+
 const recordColumns = `s.id, s.sha256, coalesce(n.name, ''), coalesce(s.version, ''),
 	coalesce(v.class::text, ''), coalesce(sc.ruleset, v.ruleset, ''),
-	CASE WHEN v.sample_id IS NOT NULL THEN coalesce(sc.scanned_at, v.formed_at) END,
+	` + successfulAnalysisAt + `,
 	coalesce(sc.engine, ''), v.fires_at, v.summary, rs.committed_at, coalesce(rs.feed, ''),
 	s.label::text, coalesce(s.label_source, ''), s.created_at, coalesce(d.description, ''), coalesce(d.identity, '')`
 
@@ -266,7 +268,7 @@ func (st *Store) ByRelease(ctx context.Context, name, version string) (*Record, 
 	r, err := st.record(ctx, columns+release+rest+`
 		ORDER BY (CASE WHEN v.fires_at > -1 THEN 0 WHEN v.fires_at = -1 THEN 1 ELSE 2 END),
 		         (CASE WHEN v.fires_at > -1 THEN v.fires_at ELSE 0 END),
-		         coalesce(sc.scanned_at, v.formed_at) DESC, s.sha256 LIMIT 1`, name, atomscan, version)
+		         `+successfulAnalysisAt+` DESC NULLS LAST, s.sha256 LIMIT 1`, name, atomscan, version)
 	if err != nil {
 		return nil, err
 	}

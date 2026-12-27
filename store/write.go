@@ -576,17 +576,18 @@ func (w *writer) stamp(ctx context.Context) error {
 				"artifact", hex.EncodeToString(w.files[0].SHA256), "llm_admission", v.LLMAdmission)
 		}
 	}
-	tag, err := w.tx.Exec(ctx, `INSERT INTO scans (sample_id, scanned_at, ruleset, engine, flagged, llm_admission)
+	tag, err := w.tx.Exec(ctx, `INSERT INTO scans (sample_id, scanned_at, ruleset, engine, flagged, llm_admission, confirmed_at)
 		SELECT $1, $2, coalesce(v.ruleset, $3), coalesce(v.summary->>'eng', $4),
 		       EXISTS (SELECT 1 FROM verdicts f WHERE f.sample_id = $1 AND f.scanner_id = ANY($7) AND f.class <> 'benign')
 		       OR EXISTS (SELECT 1 FROM samples s WHERE s.id = $1 AND s.label = 'bad'),
-		       $8::text
+		       $8::text, CASE WHEN $5 THEN $2::timestamptz END
 		FROM (VALUES (1)) AS one
 		LEFT JOIN verdicts v ON NOT $5 AND v.sample_id = $1 AND v.scanner_id = $6 AND v.outcome = 'ok'
 		ON CONFLICT (sample_id) DO UPDATE SET scanned_at = EXCLUDED.scanned_at, flagged = EXCLUDED.flagged,
 			ruleset = CASE WHEN $5 THEN EXCLUDED.ruleset ELSE scans.ruleset END,
 			engine  = CASE WHEN $5 THEN EXCLUDED.engine ELSE scans.engine END,
-			llm_admission = CASE WHEN $5 THEN EXCLUDED.llm_admission ELSE scans.llm_admission END
+			llm_admission = CASE WHEN $5 THEN EXCLUDED.llm_admission ELSE scans.llm_admission END,
+			confirmed_at = coalesce(EXCLUDED.confirmed_at, scans.confirmed_at)
 		WHERE scans.scanned_at < EXCLUDED.scanned_at
 		   OR (scans.scanned_at = EXCLUDED.scanned_at AND $5
 		       AND (scans.ruleset, scans.engine) IS DISTINCT FROM (EXCLUDED.ruleset, EXCLUDED.engine))`,
