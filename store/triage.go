@@ -56,7 +56,7 @@ const (
 	fpTraitWindowTime = day
 	popularWindow     = day
 	popularTailWindow = 21 * day
-	highestWindow     = 3 * day
+	highestWindow     = 7 * day // 3 until 2026-12-23: 4 unreviewed files at 3 days, 204 at 7; 14 reaches past a model release
 	lowestWindow      = 30 * day
 	createdWindow     = 7 * day // version-drift: files created this recently
 	falloutWindow     = 3 * day // fallout: files created this recently
