@@ -595,30 +595,36 @@ func TestWriteRetainsUnlistedMembers(t *testing.T) {
 	}
 }
 
+type scannerRow struct {
+	outcome, class, ruleset, engine, signature string
+	hasDB                                      bool
+}
+
+func scannerRowOf(ctx context.Context, t *testing.T, st *Store, pkg []byte, scanner string) (got scannerRow, held bool) {
+	t.Helper()
+	err := st.pool.QueryRow(ctx, `SELECT v.outcome::text, coalesce(v.class::text, ''), v.ruleset,
+			coalesce(v.summary->>'eng', ''), coalesce(v.summary->>'signature', ''), v.summary ?| ARRAY['db', 'ruleset', 'engine']
+		FROM verdicts v JOIN samples s ON s.id = v.sample_id JOIN scanners n ON n.id = v.scanner_id
+		WHERE s.sha256 = $1 AND n.name = $2`, pkg, scanner).
+		Scan(&got.outcome, &got.class, &got.ruleset, &got.engine, &got.signature, &got.hasDB)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return scannerRow{}, false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got, true
+}
+
 // Other scanners' opinions arrive on the artifact's line and are stored as
 // rows of their own, as are isomer's two jurors.
 func TestWriteScanners(t *testing.T) {
 	st := open(t)
 	ctx := t.Context()
 	pkg := digestOf("package bytes")
-	type row struct {
-		outcome, class, ruleset, engine, signature string
-		hasDB                                      bool
-	}
-	rowOf := func(scanner string) (got row, held bool) {
+	rowOf := func(scanner string) (scannerRow, bool) {
 		t.Helper()
-		err := st.pool.QueryRow(ctx, `SELECT v.outcome::text, coalesce(v.class::text, ''), v.ruleset,
-				coalesce(v.summary->>'eng', ''), coalesce(v.summary->>'signature', ''), v.summary ?| ARRAY['db', 'ruleset', 'engine']
-			FROM verdicts v JOIN samples s ON s.id = v.sample_id JOIN scanners n ON n.id = v.scanner_id
-			WHERE s.sha256 = $1 AND n.name = $2`, pkg, scanner).
-			Scan(&got.outcome, &got.class, &got.ruleset, &got.engine, &got.signature, &got.hasDB)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return row{}, false
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		return got, true
+		return scannerRowOf(ctx, t, st, pkg, scanner)
 	}
 	clamav := func(db, signature string) map[string]any {
 		return map[string]any{"clamav": map[string]any{
@@ -629,12 +635,17 @@ func TestWriteScanners(t *testing.T) {
 	r := archive()
 	base := r.write(ctx, t, st)
 	r.files[0]["scanners"] = clamav("27450", "Js.Trojan.Agent-1")
-	r.files[0]["drift_heuristic"] = map[string]any{"class": "suspicious", "fires_at": 400, "base": sum("the release before")}
-	r.files[0]["drift_llm"] = map[string]any{"class": "hostile", "conf": 0.8, "base": sum("the release before")}
+	r.files[0]["drift_heuristic"] = map[string]any{
+		"class": "suspicious", "fires_at": 400, "base": sum("the release before"), "patch": sum("release changes"),
+	}
+	r.files[0]["drift_llm"] = map[string]any{
+		"class": "hostile", "conf": 0.8, "base": sum("the release before"), "patch": sum("release changes"),
+		"reason": "A new install hook appeared.",
+	}
 	if got := r.write(ctx, t, st); got.Verdicts != 3 {
 		t.Fatalf("stats %+v (first write %+v), want clamav’s row and the two drift opinions", got, base)
 	}
-	if got, _ := rowOf("clamav"); got != (row{"ok", "hostile", "27450", "1.4.1", "Js.Trojan.Agent-1", false}) {
+	if got, _ := rowOf("clamav"); got != (scannerRow{"ok", "hostile", "27450", "1.4.1", "Js.Trojan.Agent-1", false}) {
 		t.Errorf("clamav row %+v: want its database as the ruleset and its stamp out of the summary", got)
 	}
 	for _, juror := range []string{"drift_heuristic", "drift_llm"} {
@@ -686,7 +697,24 @@ func TestWriteScanners(t *testing.T) {
 		}
 	})
 
+	testDriftComparisons(ctx, t, st, pkg, r)
+}
+
+func testDriftComparisons(ctx context.Context, t *testing.T, st *Store, pkg []byte, r *result) {
+	t.Helper()
+	rowOf := func(scanner string) (scannerRow, bool) {
+		t.Helper()
+		return scannerRowOf(ctx, t, st, pkg, scanner)
+	}
+
 	t.Run("a scan without a comparison keeps the original drift opinions", func(t *testing.T) {
+		// A predecessor refresh can update the ordinary judgments without
+		// looking up another release. Both earlier Drift opinions still apply.
+		before, err := st.Result(ctx, pkg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.files[0]["ml"] = map[string]any{"class": "suspicious", "fires_at": 400, "prob": 0.6}
 		delete(r.files[0], "scanners")
 		delete(r.files[0], "drift_heuristic")
 		delete(r.files[0], "drift_llm")
@@ -699,7 +727,10 @@ func TestWriteScanners(t *testing.T) {
 				t.Errorf("%s row %+v, want its original ruleset", name, got)
 			}
 		}
-		checkRebuiltDriftComparison(ctx, t, st, pkg)
+		if got, held := rowOf("ml"); !held || got.class != "suspicious" || got.ruleset != "r2" {
+			t.Errorf("ML row %+v, want the updated r2 judgment", got)
+		}
+		checkRebuiltDriftComparison(ctx, t, st, pkg, &before[0])
 		for _, name := range []string{"clamav", "malcontent"} {
 			if _, held := rowOf(name); !held {
 				t.Errorf("%s's row was removed by a result that did not name it", name)
@@ -733,21 +764,30 @@ func TestWriteScanners(t *testing.T) {
 	})
 }
 
-func checkRebuiltDriftComparison(ctx context.Context, t *testing.T, st *Store, pkg []byte) {
+func checkRebuiltDriftComparison(ctx context.Context, t *testing.T, st *Store, pkg []byte, before *scanresult.File) {
 	t.Helper()
 	rebuilt, err := st.Result(ctx, pkg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var drift struct {
-		Ruleset string `json:"ruleset"`
-		Base    string `json:"base"`
+	if got := rebuilt[0].Scan.Ruleset; got != "r2" {
+		t.Fatalf("rebuilt scan ruleset %q, want r2", got)
 	}
-	if err := json.Unmarshal(rebuilt[0].Jurors["drift_heuristic"], &drift); err != nil {
-		t.Fatal(err)
-	}
-	if rebuilt[0].Scan.Ruleset != "r2" || drift.Ruleset != "r1" || drift.Base != sum("the release before") {
-		t.Errorf("rebuilt scan ruleset %q, comparison %+v, want r2 with the original r1 comparison", rebuilt[0].Scan.Ruleset, drift)
+	for _, name := range []string{"drift_heuristic", "drift_llm"} {
+		want, got := before.Jurors[name], rebuilt[0].Jurors[name]
+		if len(want) == 0 || !bytes.Equal(got, want) {
+			t.Errorf("rebuilt %s changed from %s to %s", name, want, got)
+		}
+		var drift struct {
+			Ruleset string `json:"ruleset"`
+			Base    string `json:"base"`
+		}
+		if err := json.Unmarshal(got, &drift); err != nil {
+			t.Fatal(err)
+		}
+		if drift.Ruleset != "r1" || drift.Base != sum("the release before") {
+			t.Errorf("rebuilt %s %+v, want the original r1 comparison", name, drift)
+		}
 	}
 }
 
