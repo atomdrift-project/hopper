@@ -50,3 +50,25 @@ func TestLookupTracksSuccessfulConfirmations(t *testing.T) {
 		t.Fatalf("verdict lookup disagrees with artifact lookup: %+v, %v", record, err)
 	}
 }
+
+func TestCompareReleaseVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"1.3.1", "1.3.2", -1},
+		{"1.9.0", "1.10.0", -1},
+		{"v1.2.0", "v1.3.0", -1},
+		{"1.3.2-rc1", "1.3.2", -1},
+		{"1.3.2-alpha.1", "1.3.2-alpha.2", -1},
+		{"1.3.2", "1.3.1", 1},
+		{"1.2", "1.2.1", -1},
+		{"1.2.0", "1.2.0", 0},
+	}
+	for _, tc := range cases {
+		got := compareReleaseVersions(tc.a, tc.b)
+		if (got < 0 && tc.want >= 0) || (got > 0 && tc.want <= 0) || (got == 0 && tc.want != 0) {
+			t.Errorf("compareReleaseVersions(%q, %q) = %d, want sign %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}

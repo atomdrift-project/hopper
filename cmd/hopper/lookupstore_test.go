@@ -193,6 +193,34 @@ func TestLookupReleaseFiles(t *testing.T) {
 	if brief := get(release + "&files=0"); brief["files"] != nil || brief["sha256"] != source {
 		t.Fatalf("release verdict without files: %+v", brief)
 	}
+
+	// Single-artifact release resolves ?artifact=1 without an explicit file_name,
+	// and ?predecessor=1 returns the latest prior release (and matches wheel shape).
+	nuget := "pkg:nuget/ScoutWall"
+	v131, v132 := hexSum([]byte("scoutwall 1.3.1")), hexSum([]byte("scoutwall 1.3.2"))
+	exec(`INSERT INTO names (name) VALUES ($1)`, nuget)
+	for _, rel := range []struct{ sha, ver, fn string }{
+		{v131, "1.3.1", "ScoutWall.1.3.1.nupkg"},
+		{v132, "1.3.2", "ScoutWall.1.3.2.nupkg"},
+	} {
+		exec(`INSERT INTO samples (sha256, name_id, version, provenance)
+			SELECT decode($1, 'hex'), id, $2, jsonb_build_object('artifact', jsonb_build_object('filename', $3::text))
+			FROM names WHERE name = $4`, rel.sha, rel.ver, rel.fn, nuget)
+	}
+	if art := get(queryPURL(nuget+"@1.3.1") + "&artifact=1"); art["sha256"] != v131 || art["file_name"] != "ScoutWall.1.3.1.nupkg" {
+		t.Fatalf("single-file artifact lookup: %+v", art)
+	}
+	if pred := get(queryPURL(nuget+"@1.3.2") + "&predecessor=1&file_name=ScoutWall.1.3.2.nupkg"); pred["sha256"] != v131 || pred["file_name"] != "ScoutWall.1.3.1.nupkg" {
+		t.Fatalf("predecessor lookup: %+v", pred)
+	}
+	// Multi-artifact release (PyPI) picks the matching wheel variant from prior release.
+	wheel2 := hexSum([]byte("wheel 2.0"))
+	exec(`INSERT INTO samples (sha256, name_id, version, provenance)
+		SELECT decode($1, 'hex'), id, '2.0', jsonb_build_object('artifact', jsonb_build_object('filename', 'example-2.0-py3-none-any.whl'))
+		FROM names WHERE name = $2`, wheel2, name)
+	if pred := get(queryPURL(name+"@2.0") + "&predecessor=1&file_name=example-2.0-py3-none-any.whl"); pred["sha256"] != wheel {
+		t.Fatalf("pypi wheel predecessor lookup: %+v", pred)
+	}
 }
 
 func queryPURL(purl string) string { return "purl=" + url.QueryEscape(purl) }

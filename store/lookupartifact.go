@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -69,6 +70,211 @@ func (st *Store) ReleaseArtifacts(ctx context.Context, name, version, filename s
 		files[i].PURL = coordinate + "?" + strings.ReplaceAll(qualifiers.Encode(), "+", "%20")
 	}
 	return files, nil
+}
+
+// PredecessorArtifact finds the artifact from the latest prior version of name
+// stored in Hopper strictly before currentVersion. When filename is supplied
+// and embeds currentVersion, it matches the counterpart artifact whose
+// filename substitutes the predecessor version; otherwise it requires a single
+// unambiguous artifact for that prior version.
+func (st *Store) PredecessorArtifact(ctx context.Context, name, currentVersion, filename string) (LookupArtifact, error) {
+	if name == "" || currentVersion == "" {
+		return LookupArtifact{}, ErrNotFound
+	}
+	rows, err := st.pool.Query(ctx, `SELECT DISTINCT v.version
+		FROM names n
+		CROSS JOIN LATERAL (
+			SELECT version FROM samples WHERE name_id = n.id AND version <> '' AND file_type IS DISTINCT FROM 'registry'
+			UNION
+			SELECT sr.version FROM sample_releases sr
+			JOIN samples s ON s.id = sr.sample_id
+			WHERE sr.name_id = n.id AND sr.version <> '' AND s.file_type IS DISTINCT FROM 'registry'
+		) v
+		WHERE n.name = $1 AND v.version <> $2`, name, currentVersion)
+	if err != nil {
+		return LookupArtifact{}, fmt.Errorf("store: list release versions: %w", err)
+	}
+	var prior []string
+	var ver string
+	if _, err := pgx.ForEachRow(rows, []any{&ver}, func() error {
+		if compareReleaseVersions(ver, currentVersion) < 0 {
+			prior = append(prior, ver)
+		}
+		return nil
+	}); err != nil {
+		return LookupArtifact{}, fmt.Errorf("store: scan release versions: %w", err)
+	}
+	if len(prior) == 0 {
+		return LookupArtifact{}, ErrNotFound
+	}
+	// Walk candidates newest-first so a prior release that lacks a matching
+	// counterpart (e.g. a different platform wheel) falls back to the next
+	// earlier release that has one.
+	for i := 1; i < len(prior); i++ {
+		for j := i; j > 0 && compareReleaseVersions(prior[j-1], prior[j]) < 0; j-- {
+			prior[j-1], prior[j] = prior[j], prior[j-1]
+		}
+	}
+	prefix, suffix, hasShape := splitVersionShape(filename, currentVersion)
+	for _, candidateVersion := range prior {
+		wantFile := ""
+		if hasShape {
+			wantFile = prefix + candidateVersion + suffix
+		}
+		files, err := st.ReleaseArtifacts(ctx, name, candidateVersion, wantFile)
+		if err != nil {
+			return LookupArtifact{}, err
+		}
+		if len(files) == 1 {
+			if files[0].PURL == "" {
+				files[0].PURL = pkgparse.PURLWithVersion(name, candidateVersion)
+			}
+			return files[0], nil
+		}
+	}
+	return LookupArtifact{}, ErrNotFound
+}
+
+func splitVersionShape(filename, version string) (prefix, suffix string, ok bool) {
+	if filename == "" || version == "" {
+		return "", "", false
+	}
+	idx := strings.LastIndex(filename, version)
+	if idx < 0 {
+		return "", "", false
+	}
+	return filename[:idx], filename[idx+len(version):], true
+}
+
+// compareReleaseVersions orders common package versions (semver, Go v-prefixed,
+// PEP 440 / NuGet dotted numeric, and pre-release tags). Release versions sort
+// above pre-releases of the same numeric core (1.2.0-rc1 < 1.2.0).
+func compareReleaseVersions(a, b string) int {
+	if a == b {
+		return 0
+	}
+	aCore, aPre := splitVersionParts(a)
+	bCore, bPre := splitVersionParts(b)
+	n := max(len(aCore), len(bCore))
+	for i := range n {
+		av := versionSeg{numeric: true}
+		if i < len(aCore) {
+			av = aCore[i]
+		}
+		bv := versionSeg{numeric: true}
+		if i < len(bCore) {
+			bv = bCore[i]
+		}
+		if c := compareVersionSeg(av, bv); c != 0 {
+			return c
+		}
+	}
+	switch {
+	case aPre == "" && bPre == "":
+		return strings.Compare(a, b)
+	case aPre == "":
+		return 1
+	case bPre == "":
+		return -1
+	default:
+		return comparePreRelease(aPre, bPre)
+	}
+}
+
+type versionSeg struct {
+	text    string
+	num     uint64
+	numeric bool
+}
+
+func splitVersionParts(v string) (core []versionSeg, pre string) {
+	v = strings.TrimSpace(v)
+	if len(v) > 1 && (v[0] == 'v' || v[0] == 'V') && v[1] >= '0' && v[1] <= '9' {
+		v = v[1:]
+	}
+	if plus := strings.IndexByte(v, '+'); plus >= 0 {
+		v = v[:plus]
+	}
+	if dash := strings.IndexByte(v, '-'); dash >= 0 {
+		pre = v[dash+1:]
+		v = v[:dash]
+	}
+	for part := range strings.SplitSeq(v, ".") {
+		if n, err := strconv.ParseUint(part, 10, 64); err == nil {
+			core = append(core, versionSeg{num: n, numeric: true})
+		} else {
+			// Split leading numeric run if present (e.g. PEP 440 "1rc1", "0a2").
+			i := 0
+			for i < len(part) && part[i] >= '0' && part[i] <= '9' {
+				i++
+			}
+			if i > 0 {
+				if n, err := strconv.ParseUint(part[:i], 10, 64); err == nil {
+					core = append(core, versionSeg{num: n, numeric: true})
+					if pre == "" {
+						pre = part[i:]
+					} else {
+						pre = part[i:] + "." + pre
+					}
+					continue
+				}
+			}
+			core = append(core, versionSeg{text: part})
+		}
+	}
+	return core, pre
+}
+
+func compareVersionSeg(a, b versionSeg) int {
+	switch {
+	case a.numeric && b.numeric:
+		if a.num < b.num {
+			return -1
+		}
+		if a.num > b.num {
+			return 1
+		}
+		return 0
+	case a.numeric:
+		return 1
+	case b.numeric:
+		return -1
+	default:
+		return strings.Compare(a.text, b.text)
+	}
+}
+
+func comparePreRelease(a, b string) int {
+	as := strings.FieldsFunc(a, func(r rune) bool { return r == '.' || r == '-' })
+	bs := strings.FieldsFunc(b, func(r rune) bool { return r == '.' || r == '-' })
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		an, aErr := strconv.ParseUint(as[i], 10, 64)
+		bn, bErr := strconv.ParseUint(bs[i], 10, 64)
+		switch {
+		case aErr == nil && bErr == nil:
+			if an < bn {
+				return -1
+			}
+			if an > bn {
+				return 1
+			}
+		case aErr == nil:
+			return -1
+		case bErr == nil:
+			return 1
+		default:
+			if c := strings.Compare(as[i], bs[i]); c != 0 {
+				return c
+			}
+		}
+	}
+	if len(as) < len(bs) {
+		return -1
+	}
+	if len(as) > len(bs) {
+		return 1
+	}
+	return 0
 }
 
 func (st *Store) lookupArtifacts(ctx context.Context, locate string, args ...any) ([]LookupArtifact, error) {

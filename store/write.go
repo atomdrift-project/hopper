@@ -197,21 +197,23 @@ type writer struct {
 	// one that came from an archive's line and would have been held back had
 	// the two arrived in order (heldBack): its rows are written as formed at
 	// that newer time, so the line, seen again, is settled.
-	reclaim time.Time
-	tx      pgx.Tx
-	enc     *zstd.Encoder
-	rose    map[int64]string // sample id to the class it rose to
-	files   []scanresult.File
-	ids     []int64      // sample id of files[i]
-	fresh   []int64      // ids of the files this write first recorded
-	own     []bool       // files[i] holds an opinion only a scan of the file itself gives
-	stored  [][]int16    // the jurors files[i] has rows for, as samples read them
-	scanned []bool       // files[i] has been scanned on its own: it has a scans row
-	settled []bool       // member files[i] holds an opinion formed by this scan's time or later
-	thinner []bool       // member files[i]'s line would replace a richer opinion with a looser one
-	same    []bool       // files[i]'s line is the stored opinion, and would write nothing (sameAs)
-	stale   []int        // files whose type or size the scan sets, as first read; lock sets them
-	outcome []conclusion // what this scan concluded about files[i]
+	reclaim    time.Time
+	tx         pgx.Tx
+	enc        *zstd.Encoder
+	rose       map[int64]string // sample id to the class it rose to
+	files      []scanresult.File
+	ids        []int64         // sample id of files[i]
+	fresh      []int64         // ids of the files this write first recorded
+	own        []bool          // files[i] holds an opinion only a scan of the file itself gives
+	stored     [][]int16       // the jurors files[i] has rows for, as samples read them
+	scanned    []bool          // files[i] has been scanned on its own: it has a scans row
+	settled    []bool          // member files[i] holds an opinion formed by this scan's time or later
+	thinner    []bool          // member files[i]'s line would replace a richer opinion with a looser one
+	refresh    []bool          // member files[i] keeps its standalone verdict while refreshing static jurors and report
+	storedAtom []storedOpinion // stored atomscan opinion for members with refresh[i] set
+	same       []bool          // files[i]'s line is the stored opinion, and would write nothing (sameAs)
+	stale      []int           // files whose type or size the scan sets, as first read; lock sets them
+	outcome    []conclusion    // what this scan concluded about files[i]
 	// reclassed are the files whose served severity (servedClassSQL) this
 	// write changed, the artifact's or a member's: a lookup of any of them
 	// now answers otherwise.
@@ -279,6 +281,7 @@ func (w *writer) samples(ctx context.Context) error {
 	n := len(w.files)
 	w.ids, w.own, w.stored, w.scanned = make([]int64, n), make([]bool, n), make([][]int16, n), make([]bool, n)
 	w.settled, w.thinner, w.same = make([]bool, n), make([]bool, n), make([]bool, n)
+	w.refresh, w.storedAtom = make([]bool, n), make([]storedOpinion, n)
 	all := make([]int, n)
 	for i := range all {
 		all[i] = i
@@ -309,7 +312,7 @@ func (w *writer) read(ctx context.Context, idx []int) (stale []int, err error) {
 			coalesce(a.formed_at >= $6, false),
 			(u.type <> '' AND s.file_type IS DISTINCT FROM u.type) OR (s.size_bytes IS NULL AND u.size > 0),
 			a.class::text, a.fires_at, coalesce(a.summary->>'reason', '') <> '', coalesce(a.summary ? 'top', false),
-			a.formed_at, a.outcome::text, a.ruleset, a.digest, a.summary - 'eng', coalesce(a.summary->>'by', '')
+			a.formed_at, a.outcome::text, a.ruleset, a.digest, a.summary, coalesce(a.summary->>'by', '')
 		FROM unnest($1::bytea[], $3::text[], $4::bigint[]) WITH ORDINALITY AS u(sha, type, size, ord)
 		JOIN samples s ON s.sha256 = u.sha
 		LEFT JOIN verdicts a ON a.sample_id = s.id AND a.scanner_id = $5`,
@@ -334,6 +337,7 @@ func (w *writer) read(ctx context.Context, idx []int) (stale []int, err error) {
 		})
 		w.ids[i], w.own[i], w.stored[i] = id, own, held
 		w.scanned[i], w.settled[i], w.thinner[i] = scanned, settled && i > 0, false
+		w.refresh[i], w.storedAtom[i] = false, storedOpinion{}
 		w.same[i] = len(held) == 0 && w.sameAs(i, &stored)
 		if i == 0 {
 			w.reclaim, w.kept = time.Time{}, false
@@ -344,6 +348,21 @@ func (w *writer) read(ctx context.Context, idx []int) (stale []int, err error) {
 		case !hasOld || !hasLine:
 		case i > 0:
 			w.thinner[i] = heldBack(old, line)
+			if !w.settled[i] && (w.own[i] || w.thinner[i]) && w.canStaticRefresh(i, &stored) {
+				w.refresh[i] = true
+				w.storedAtom[i] = storedOpinion{
+					class:    stored.class,
+					formedAt: stored.formedAt,
+					firesAt:  stored.firesAt,
+					outcome:  stored.outcome,
+					ruleset:  stored.ruleset,
+					by:       stored.by,
+					digest:   bytes.Clone(stored.digest),
+					summary:  bytes.Clone(stored.summary),
+					reason:   stored.reason,
+					top:      stored.top,
+				}
+			}
 		case stored.by == "llm" && classRank[line.class] < classRank[old.class] && !w.askedLLM():
 			w.kept = true
 		case stored.formedAt.After(w.files[0].Scan.At) && heldBack(line, old):
@@ -456,6 +475,7 @@ func (w *writer) sameAs(i int, s *storedOpinion) bool {
 	if s.summary != nil && json.Unmarshal(s.summary, &stored) != nil {
 		return false
 	}
+	delete(stored, "eng")
 	if len(line) == 0 && len(stored) == 0 {
 		return true
 	}
@@ -746,7 +766,7 @@ func (w *writer) rows(only map[int64]bool) (*verdictRows, error) {
 		if f.Verdict == nil {
 			continue
 		}
-		if i > 0 && (w.own[i] || w.settled[i] || w.thinner[i]) {
+		if i > 0 && (w.own[i] || w.settled[i] || w.thinner[i]) && !w.refresh[i] {
 			// The LLM or isomer has judged this file in a scan of its own,
 			// which read everything a member's line can say and more; or
 			// another archive's scan, as recent as this one or more, formed
@@ -757,7 +777,7 @@ func (w *writer) rows(only map[int64]bool) (*verdictRows, error) {
 			r.deferred++
 			continue
 		}
-		if i == 0 && w.kept {
+		if i == 0 && w.kept || i > 0 && w.refresh[i] {
 			r.deferred++
 		} else {
 			r.judged++
@@ -803,6 +823,9 @@ func (w *writer) rows(only map[int64]bool) (*verdictRows, error) {
 func (w *writer) fileRows(i int, r *verdictRows) error {
 	if i == 0 && w.kept {
 		return w.scannerRows(i, &r.lead)
+	}
+	if i > 0 && w.refresh[i] {
+		return w.refreshMemberRows(i, r)
 	}
 	f := &w.files[i]
 	if w.outcome[i].outcome == "ok" {
@@ -858,6 +881,100 @@ func (w *writer) fileRows(i int, r *verdictRows) error {
 		}
 	}
 	return nil
+}
+
+// canStaticRefresh reports whether member i carries static analysis from a
+// different ruleset worth applying while preserving its stored standalone
+// verdict (writer.refresh).
+func (w *writer) canStaticRefresh(i int, stored *storedOpinion) bool {
+	f := &w.files[i]
+	if f.Scan.Ruleset == "" || stored.ruleset == nil || *stored.ruleset == f.Scan.Ruleset {
+		return false
+	}
+	return f.ReportLine != nil || f.Jurors["floor"] != nil || f.Jurors["ml"] != nil
+}
+
+// refreshMemberRows updates static jurors (floor, ml) and the cleave report
+// (detail, digest, top, mol, shape) on a member whose standalone verdict is
+// preserved (writer.refresh). Standalone verdict fields (outcome, class,
+// fires_at, reason, by, llm_admission) and llm/drift juror rows stay intact.
+func (w *writer) refreshMemberRows(i int, r *verdictRows) error {
+	f := &w.files[i]
+	for _, name := range []string{"floor", "ml"} {
+		scanner := jurors[name]
+		if w.speaks(i, name) {
+			r.held.add(w.ids[i], scanner, string(f.Jurors[name]), f.Scan.Ruleset, "{}", w.formed(i), nil, nil)
+		} else if slices.Contains(w.stored[i], scanner) {
+			r.gone.ids, r.gone.scanners = append(r.gone.ids, w.ids[i]), append(r.gone.scanners, scanner)
+			r.gone.times = append(r.gone.times, w.formed(i))
+		}
+	}
+	if err := w.scannerRows(i, &r.lead); err != nil {
+		return err
+	}
+	merged, err := w.mergedRefreshOpinion(i)
+	if err != nil {
+		return err
+	}
+	r.lead.add(w.ids[i], atomscan, merged.opinion, f.Scan.Ruleset, "{}", w.formed(i), merged.digest, merged.detail)
+	return nil
+}
+
+type refreshOpinion struct {
+	opinion string
+	digest  []byte
+	detail  []byte
+}
+
+// mergedRefreshOpinion builds an atomscan opinion for member i that preserves
+// its stored standalone verdict and LLM metadata while refreshing report-derived
+// fields (top findings, molecule, report digest/detail) from the newer ruleset.
+func (w *writer) mergedRefreshOpinion(i int) (refreshOpinion, error) {
+	f := &w.files[i]
+	s := &w.storedAtom[i]
+	merged := map[string]any{}
+	if len(s.summary) > 0 {
+		raw := map[string]json.RawMessage{}
+		if err := json.Unmarshal(s.summary, &raw); err != nil {
+			return refreshOpinion{}, fmt.Errorf("file %d: stored summary: %w", i, err)
+		}
+		for k, v := range raw {
+			merged[k] = v
+		}
+	}
+	merged["outcome"] = *s.outcome
+	merged["class"] = *s.class
+	if s.firesAt != nil {
+		merged["fires_at"] = *s.firesAt
+	}
+	result := refreshOpinion{digest: s.digest}
+	if f.ReportLine != nil {
+		var incoming struct {
+			Top json.RawMessage `json:"top"`
+		}
+		if err := json.Unmarshal(f.Verdict, &incoming); err != nil {
+			return refreshOpinion{}, fmt.Errorf("file %d: verdict: %w", i, err)
+		}
+		if len(incoming.Top) > 0 && string(incoming.Top) != "null" && string(incoming.Top) != "[]" {
+			merged["top"] = incoming.Top
+		} else {
+			delete(merged, "top")
+		}
+		if formula, shape := moleculeOf(f.ReportLine); shape != "" {
+			merged["mol"], merged["shape"] = formula, shape
+		} else {
+			delete(merged, "mol")
+			delete(merged, "shape")
+		}
+		result.digest = f.Report
+		result.detail = w.enc.EncodeAll(f.ReportLine, nil)
+	}
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return refreshOpinion{}, err
+	}
+	result.opinion = string(raw)
+	return result, nil
 }
 
 // changing returns the files whose rows r would write: every judged file

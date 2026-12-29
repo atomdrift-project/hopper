@@ -72,6 +72,10 @@ func (s *apiServer) handleV1Lookup(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), v1LookupTimeout)
 	defer cancel()
 
+	if query.Get("predecessor") == "1" {
+		s.handleLookupPredecessor(ctx, w, canon, query.Get("file_name"))
+		return
+	}
 	if query.Get("artifact") == "1" {
 		s.handleLookupArtifact(ctx, w, sha, canon, query.Get("file_name"))
 		return
@@ -174,6 +178,35 @@ func (s *apiServer) lookupRelease(ctx context.Context, purl string, list bool) (
 	return record, err
 }
 
+// handleLookupPredecessor answers GET /v1/lookup?purl=<current>&predecessor=1
+// with the artifact metadata for the latest prior release Hopper knows about.
+func (s *apiServer) handleLookupPredecessor(ctx context.Context, w http.ResponseWriter, purl, filename string) {
+	w.Header().Set("Cache-Control", "no-store")
+	if purl == "" {
+		v1Error(w, http.StatusBadRequest, "missing_package", "Name a versioned PURL with ?purl=.")
+		return
+	}
+	qualified, _ := releaseArtifactSelectors(purl)
+	if filename == "" {
+		filename = qualified
+	}
+	base, version := pkgparse.VersionlessPURL(purl), pkgparse.PURLVersion(purl)
+	if version == "" {
+		v1Error(w, http.StatusBadRequest, "missing_version", "Predecessor lookup requires a versioned PURL.")
+		return
+	}
+	file, err := s.results.PredecessorArtifact(ctx, base, version, filename)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		v1Error(w, http.StatusNotFound, "unknown_artifact", "No predecessor stored for that release.")
+	case err != nil:
+		slog.ErrorContext(ctx, "predecessor lookup failed", "purl", purl, "file_name", filename, "error", err)
+		v1Error(w, http.StatusInternalServerError, "internal", "Lookup failed.")
+	default:
+		v1WriteJSON(w, http.StatusOK, &file)
+	}
+}
+
 // The worker needs storage and analysis metadata, without evaluating the ledger
 // or rebuilding evidence for a report it does not display.
 func (s *apiServer) handleLookupArtifact(ctx context.Context, w http.ResponseWriter, sha, purl, filename string) {
@@ -187,14 +220,16 @@ func (s *apiServer) handleLookupArtifact(ctx context.Context, w http.ResponseWri
 		var files []store.LookupArtifact
 		var exact bool
 		files, exact, err = s.releaseFiles(ctx, purl, filename)
-		if !exact {
-			v1Error(w, http.StatusBadRequest, "missing_artifact", "Supply a digest or an exact file PURL.")
-			return
-		}
 		if err == nil {
-			if len(files) == 1 {
+			switch {
+			case len(files) == 1:
 				file = files[0]
-			} else {
+			case len(files) == 0:
+				err = store.ErrNotFound
+			case !exact:
+				v1Error(w, http.StatusBadRequest, "missing_artifact", "Supply a digest or an exact file PURL.")
+				return
+			default:
 				err = store.ErrNotFound
 			}
 		}

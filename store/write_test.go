@@ -761,3 +761,138 @@ func TestWriteKeepsLLMVerdict(t *testing.T) {
 		}
 	})
 }
+
+// When a member was previously judged standalone with the LLM under an older
+// ruleset and an archive containing it is later scanned under a newer ruleset,
+// static jurors (floor, ml) and the cleave report (detail, top, mol) refresh
+// while the standalone LLM verdict, reason, llm juror, and scans row remain
+// intact.
+func TestWriteMemberStaticRefreshOnNewerRuleset(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	memberBytes := "macho dylib bytes"
+	memberSHA := sum(memberBytes)
+	memberDigest := digestOf(memberBytes)
+	oldReport := `{"mol":"H1","traits":[{"id":"micro::popen","crit":3}]}`
+	newReport := `{"mol":"O3","traits":[{"id":"objectives/c2::backdoor","crit":5}]}`
+	newTop := []map[string]any{{"id": "objectives/c2::backdoor", "crit": 5, "desc": "Backdoor"}}
+
+	standalone := &result{
+		header:  `{"v":8,"scan":{"engine":"3.4.2","ruleset":"r1","level":25,"worker":"w1","at":"2026-12-29T15:00:00Z","ms":40},"files":1}`,
+		reports: []string{oldReport},
+		files: []map[string]any{{
+			"sha256": memberSHA, "size": 86000, "type": "macho", "report": sum(oldReport),
+			"verdict": map[string]any{
+				"outcome": "ok", "class": "hostile", "fires_at": 50, "by": "llm",
+				"reason": "keychain dumper via popen",
+			},
+			"floor": map[string]any{"class": "benign", "fires_at": -1, "hostile": 0},
+			"ml":    map[string]any{"class": "benign", "fires_at": -1, "prob": 0.1},
+			"llm":   map[string]any{"class": "hostile", "conf": 0.94, "reason": "keychain dumper via popen"},
+		}},
+	}
+	standalone.write(ctx, t, st)
+
+	// Archive scanned later under a newer ruleset: member gains hostile traits,
+	// floor, and ml, without running the LLM on the member itself.
+	archiveScan := &result{
+		header:  `{"v":8,"scan":{"engine":"3.4.2","ruleset":"r2","level":25,"worker":"w1","at":"2026-12-29T16:00:00Z","ms":40},"files":2}`,
+		reports: []string{`{"traits":[]}`, newReport},
+		files: []map[string]any{
+			{
+				"sha256": sum("wrapper zip"), "size": 5800, "type": "zip", "report": sum(`{"traits":[]}`),
+				"verdict":  map[string]any{"outcome": "ok", "class": "hostile", "fires_at": 27, "by": "llm", "reason": "C2 backdoor"},
+				"contents": map[string]any{"children": []int{1}, "paths": []string{"nb_daemon.macho"}},
+			},
+			{
+				"sha256": memberSHA, "size": 86000, "type": "macho", "report": sum(newReport),
+				"verdict": map[string]any{"outcome": "ok", "class": "hostile", "fires_at": 100, "by": "ml", "top": newTop},
+				"floor":   map[string]any{"class": "hostile", "fires_at": 207, "hostile": 4},
+				"ml":      map[string]any{"class": "hostile", "fires_at": 100, "prob": 0.9999},
+			},
+		},
+	}
+	got := archiveScan.write(ctx, t, st)
+	if got.Deferred != 1 || got.Reports < 1 {
+		t.Fatalf("archive refresh stats %+v: want member deferred with refreshed report", got)
+	}
+
+	// Standalone verdict fields (class, fires_at, reason) stay intact while
+	// report and top findings reflect r2.
+	rec, err := st.BySHA256(ctx, memberDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Class != "hostile" || rec.FiresAt == nil || *rec.FiresAt != 50 || rec.Reason != "keychain dumper via popen" {
+		t.Errorf("record %+v: standalone LLM verdict was overwritten", rec)
+	}
+	if rec.Ruleset != "r1" {
+		t.Errorf("record ruleset %q: want scans.ruleset r1 kept until standalone rescan", rec.Ruleset)
+	}
+	if len(rec.Findings) != 1 || rec.Findings[0].ID != "objectives/c2::backdoor" {
+		t.Errorf("record findings %+v: want refreshed r2 top findings", rec.Findings)
+	}
+	report, err := st.Report(ctx, memberDigest)
+	if err != nil || string(report) != newReport {
+		t.Errorf("report %q, %v; want %q", report, err, newReport)
+	}
+
+	// Static jurors refreshed to r2; standalone llm juror stays intact at r1.
+	sample, err := st.Sample(ctx, memberDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sample.Opinions["floor"].Class != "hostile" || sample.Opinions["floor"].Ruleset != "r2" {
+		t.Errorf("floor opinion %+v: want hostile under r2", sample.Opinions["floor"])
+	}
+	if sample.Opinions["ml"].Class != "hostile" || sample.Opinions["ml"].Ruleset != "r2" {
+		t.Errorf("ml opinion %+v: want hostile under r2", sample.Opinions["ml"])
+	}
+	if sample.Opinions["llm"].Class != "hostile" || sample.Opinions["llm"].Ruleset != "r1" {
+		t.Errorf("llm opinion %+v: want preserved hostile under r1", sample.Opinions["llm"])
+	}
+	if sample.Opinions["atomscan"].Ruleset != "r2" {
+		t.Errorf("atomscan ruleset %q: want r2", sample.Opinions["atomscan"].Ruleset)
+	}
+
+	// Another archive scan under the same ruleset r2 is a no-op for the member.
+	secondArchive := &result{
+		header:  `{"v":8,"scan":{"engine":"3.4.2","ruleset":"r2","level":25,"worker":"w2","at":"2026-12-29T17:00:00Z","ms":40},"files":2}`,
+		reports: []string{`{"traits":[]}`, newReport},
+		files: []map[string]any{
+			{
+				"sha256": sum("wrapper zip 2"), "size": 5800, "type": "zip", "report": sum(`{"traits":[]}`),
+				"verdict":  map[string]any{"outcome": "ok", "class": "hostile", "fires_at": 27, "by": "llm"},
+				"contents": map[string]any{"children": []int{1}, "paths": []string{"nb_daemon.macho"}},
+			},
+			archiveScan.files[1],
+		},
+	}
+	if got := secondArchive.write(ctx, t, st); got.Verdicts != 1 || got.Deferred != 1 {
+		t.Errorf("second r2 archive stats %+v: want only archive verdict written (member untouched)", got)
+	}
+
+	// A later standalone scan under r2 cleanly replaces everything including llm and scans.
+	standaloneR2 := &result{
+		header:  `{"v":8,"scan":{"engine":"3.4.2","ruleset":"r2","level":25,"worker":"w1","at":"2026-12-29T18:00:00Z","ms":40},"files":1}`,
+		reports: []string{newReport},
+		files: []map[string]any{{
+			"sha256": memberSHA, "size": 86000, "type": "macho", "report": sum(newReport),
+			"verdict": map[string]any{
+				"outcome": "ok", "class": "hostile", "fires_at": 40, "by": "llm",
+				"reason": "C2 backdoor with keychain theft", "top": newTop,
+			},
+			"floor": map[string]any{"class": "hostile", "fires_at": 207, "hostile": 4},
+			"ml":    map[string]any{"class": "hostile", "fires_at": 100, "prob": 0.9999},
+			"llm":   map[string]any{"class": "hostile", "conf": 0.99, "reason": "C2 backdoor with keychain theft"},
+		}},
+	}
+	standaloneR2.write(ctx, t, st)
+	rec, err = st.BySHA256(ctx, memberDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Ruleset != "r2" || rec.FiresAt == nil || *rec.FiresAt != 40 || rec.Reason != "C2 backdoor with keychain theft" {
+		t.Errorf("after standalone r2: record %+v: want r2 standalone verdict", rec)
+	}
+}
