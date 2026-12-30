@@ -1,4 +1,4 @@
-.PHONY: build test clean deploy deploy-linux deploy-freebsd rollout-replica-bastille replica rebuild-replica diagnose-replica replica-watch promote-replica install-precommit help test-pg-stop
+.PHONY: build test triage clean deploy deploy-linux deploy-freebsd rollout-replica-bastille replica rebuild-replica diagnose-replica replica-watch promote-replica install-precommit help test-pg-stop
 
 DATA_DIR  ?= /data/samples
 DB        ?= postgres://hopper@hopper-db/hopper?sslmode=disable
@@ -10,6 +10,7 @@ SOURCE    ?= harvest
 # DASH_ADDR=127.0.0.1:8082 to restrict it to an SSH forward.
 API_ADDR  ?= 0.0.0.0:8081
 DASH_ADDR ?= 0.0.0.0:8082
+HOPPER_API ?= http://hopper-api:8081
 # Linux postdoc worker slots and RSS cap in GB, forwarded to the systemd
 # deploy script as --workers and --max-memory-gb.
 #
@@ -47,6 +48,8 @@ help:
 	@echo "Available targets:"
 	@echo "  make build                  Build the hopper binary"
 	@echo "  make test                   Run tests"
+	@echo "  make triage                 Refresh local triage samples from $(HOPPER_API)"
+	@echo "                              (HOPPER_API=... or TRIAGE_ARGS='--help' for flags)"
 	@echo "  make lint                   Run linters"
 	@echo "  make clean                  Clean build artifacts"
 	@echo "  make install-precommit      Install the git pre-commit hook (test + lint + go.mod)"
@@ -77,6 +80,9 @@ help:
 
 build:
 	CGO_ENABLED=1 go build -o hopper -ldflags="-s -w" ./cmd/hopper
+
+triage: build
+	./hopper triage --url "$(HOPPER_API)" $(TRIAGE_ARGS)
 
 install-precommit:
 	cp scripts/pre-commit $(shell git rev-parse --git-path hooks)/pre-commit

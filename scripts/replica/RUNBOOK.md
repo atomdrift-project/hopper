@@ -136,12 +136,16 @@ table; they apply to any large published table.
 
 ## Auto-heal: `replica-heal.sh`
 
-The healer (systemd timer / cron, runs as `postgres`) reconciles two **bounded,
-lossless** cases against the publisher's live catalog and re-enables the
-subscription:
-- a published column missing locally → `ADD COLUMN`;
-- a column the publisher publishes plain but that is **STORED-generated locally**
-  → `ALTER COLUMN … DROP EXPRESSION`.
+The healer (systemd timer / cron, runs as `postgres`) applies bounded changes
+from the publisher's live catalog before re-enabling the subscription.
+
+- A missing published column is added with `ADD COLUMN`.
+- A column the publisher publishes plain but that is **STORED-generated locally**
+  is changed with `ALTER COLUMN … DROP EXPRESSION`.
+- A missing published table is created and picked up by a publication refresh.
+- A wider `verdicts.scanner_id` range replaces a narrower local scanner range
+  check. The new check applies to incoming rows immediately and `NOT VALID`
+  avoids a full-table scan during recovery.
 
 It never guesses at drops/renames/true type changes (alerts + leaves disabled for
 a human). So the generated→plain conversion in the procedure above **self-heals**

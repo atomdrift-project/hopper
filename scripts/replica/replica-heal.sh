@@ -4,8 +4,8 @@
 #
 # Logical replication does not replicate DDL, so the subscriber's apply worker
 # dies (and, with disable_on_error=true, disables the subscription) when the
-# local schema cannot accept what the publisher sends. Three such cases are
-# safe and unambiguous to reconcile against the publisher's live catalog:
+# local schema cannot accept what the publisher sends. The healer reconciles
+# these changes against the publisher's live catalog:
 #   1. a newly ADDed published column the local table lacks; or
 #   2. a column the publisher publishes PLAIN while it is still STORED-generated
 #      locally — you cannot write a replicated value into a generated column; or
@@ -16,7 +16,8 @@
 #      healthy). It is recreated from the publisher's live catalog — columns plus
 #      the primary key, which is the replica identity apply needs for streamed
 #      UPDATE/DELETE — then the subscription REFRESHes to add the relation and
-#      copy_data backfills it.
+#      copy_data backfills it; or
+#   4. the publisher widens the allowed scanner ID range on verdicts.
 # This script restores LIVENESS by reconciling exactly those cases, then
 # re-enables (and, for case 3, REFRESHes) the subscription.
 #
@@ -37,15 +38,13 @@
 #     with a compatible type, in a table apply can write" so the worker can run.
 #     The canonical schema (secondary indexes, CHECK/FK constraints, NOT NULL)
 #     is store/schema.sql, which setup.sh runs only on a replica without the
-#     schema: the verdict schema has no migrations, so a change to it reaches
-#     an existing replica by hand, as it reaches the publisher. This heal is
-#     what keeps apply running until then. What it adds — a column, or a bare
-#     table with its PK — is the publisher's definition minus indexes and
-#     constraints; bring those over with the rest of the change.
-#   * BOUNDED, LOSSLESS HEALS ONLY — the three cases above, and nothing else.
+#     schema. Other constraints and type changes reach existing replicas
+#     through operator-run migrations.
+#   * BOUNDED, LOSSLESS HEALS ONLY — the cases above.
 #     ADD COLUMN (nullable / non-volatile default), ALTER COLUMN ... DROP
 #     EXPRESSION, and CREATE TABLE (empty, from the publisher's catalog) are all
 #     metadata-only fast operations that never rewrite or drop existing data.
+#     A scanner range replacement uses NOT VALID to avoid scanning old rows.
 #     Real migrations — drops, renames, true type changes — are never guessed:
 #     it alerts and leaves the subscription disabled for a human + the next
 #     deploy.
@@ -499,6 +498,36 @@ SQL
     fi
 fi
 
+# --- Widen the verdict scanner ID range ------------------------------------
+# A scanner rollout can replace verdicts_scanner_id_check with
+# verdicts_scanner_id_range. Match both names and the exact range expression
+# so a renamed constraint still heals and other CHECKs stay operator-managed.
+scanner_ddl=""
+if printf '%s\n' "$published" | grep -q "^$REPLICA_SCHEMA\.verdicts|scanner_id|"; then
+    scanner_checks_sql="
+        SELECT con.conname,
+               substring(pg_get_expr(con.conbin, con.conrelid)
+                         FROM '^[(][(]scanner_id >= 1[)] AND [(]scanner_id <= ([0-9]{1,5})[)][)]$')::integer AS max_scanner_id
+          FROM pg_constraint con
+         WHERE con.conrelid = to_regclass('$REPLICA_SCHEMA.verdicts')
+           AND con.contype = 'c'
+           AND con.conname IN ('verdicts_scanner_id_check', 'verdicts_scanner_id_range')"
+    # If both constraints are present, the tighter bound is what applies.
+    publisher_scanner_max=$(remote -X -tAc "
+        SELECT min(max_scanner_id) FROM ($scanner_checks_sql) AS scanner_checks
+        HAVING bool_and(max_scanner_id IS NOT NULL)") \
+        || die "could not read the verdict scanner ID range from '$REMOTE_HOST'"
+    if [ -n "$publisher_scanner_max" ]; then
+        scanner_ddl=$(admin -d "$LOCAL_DB" -X -tAc "
+            SELECT format('ALTER TABLE %I.verdicts DROP CONSTRAINT %I, ADD CONSTRAINT %I CHECK (scanner_id BETWEEN 1 AND %s) NOT VALID;',
+                          '$REPLICA_SCHEMA', conname, conname, $publisher_scanner_max)
+              FROM ($scanner_checks_sql) AS scanner_checks
+             WHERE max_scanner_id < $publisher_scanner_max
+             ORDER BY conname") \
+            || die "could not compare the verdict scanner ID range on '$LOCAL_DB'"
+    fi
+fi
+
 # --- Decide & act ----------------------------------------------------------
 # For each table we're creating, resolve its primary-key DDL (reproduced from
 # the publisher above). It runs AFTER the table's columns exist and gives the
@@ -523,13 +552,14 @@ for qt in $created_tables; do
 done
 
 # Order matters: CREATE TABLE -> ADD COLUMN -> ADD PRIMARY KEY -> CREATE INDEX
-# -> DROP EXPRESSION -> ownership of the created tables.
-heal_ddl="${create_ddl}${missing_ddl}${pk_ddl}${idx_ddl}${generated_ddl}"
+# -> DROP EXPRESSION -> CHECK widening -> ownership of the created tables.
+heal_ddl="${create_ddl}${missing_ddl}${pk_ddl}${idx_ddl}${generated_ddl}${scanner_ddl}"
 heal_ddl=$(printf '%s' "$heal_ddl" | sed '/^[[:space:]]*$/d')
 [ -n "$created_tables" ] && heal_ddl="${heal_ddl}
 ${own_do}"
 heal_names="${missing_names}${generated_names}"
 [ -n "$created_tables" ] && heal_names="$heal_names (created tables:$created_tables)"
+[ -n "$scanner_ddl" ] && heal_names="$heal_names (widened $REPLICA_SCHEMA.verdicts scanner IDs through $publisher_scanner_max)"
 
 # --- Published but not subscribed ------------------------------------------
 # A published table this subscription has not taken up streams nothing until a
@@ -573,7 +603,6 @@ refresh() {
 }
 
 if [ -z "$heal_ddl" ]; then
-    # No healable drift (no missing column, no generated-vs-published mismatch).
     if [ -n "$HEAL_MODE" ]; then
         log "ok: schema '$REPLICA_SCHEMA' in parity with publication '$PUBLICATION'"
         exit 0
@@ -641,6 +670,7 @@ fi
 [ -n "$created_tables" ]  && log "new published table(s) on '${SUBSCRIPTION:-$LOCAL_DB}': creating locally from publisher catalog:$created_tables"
 [ -n "$missing_names" ]   && log "additive drift on '${SUBSCRIPTION:-$LOCAL_DB}': adding missing column(s):$missing_names"
 [ -n "$generated_names" ] && log "generated/plain drift on '${SUBSCRIPTION:-$LOCAL_DB}': converting to plain (DROP EXPRESSION):$generated_names"
+[ -n "$scanner_ddl" ]     && log "widening $REPLICA_SCHEMA.verdicts scanner IDs through $publisher_scanner_max"
 [ -n "$pk_missing" ]      && alert warn "created table(s) have NO primary key on the publisher:$pk_missing — apply of UPDATE/DELETE will fail until a REPLICA IDENTITY is set by hand."
 
 # Disable during DDL so the apply worker's locks don't fight it. (If it was
@@ -651,10 +681,9 @@ if [ "$enabled" = "t" ]; then
 fi
 
 # Apply the heal DDL atomically with a bounded lock wait. CREATE TABLE, ADD
-# COLUMN (nullable / non-volatile default), ADD PRIMARY KEY, and ALTER COLUMN
-# ... DROP EXPRESSION are all metadata-only fast, transactional ops — wrapping
-# them in one transaction means a mid-sequence failure rolls back cleanly rather
-# than leaving, say, a new table with columns but no PK for the next run to miss.
+# COLUMN, ADD PRIMARY KEY on new tables, DROP EXPRESSION, and widening the CHECK
+# with NOT VALID are transactional and avoid scanning rows of existing tables.
+# A failure rolls the whole change back before the next run retries it.
 printf "BEGIN;\nSET LOCAL lock_timeout = '%s';\n%s\nCOMMIT;\n" "$HEAL_LOCK_TIMEOUT" "$heal_ddl" \
     | admin -d "$LOCAL_DB" -v ON_ERROR_STOP=1 \
     || { alert warn "failed to apply heal DDL on '$LOCAL_DB' (lock contention or bad type?); subscription left DISABLED. DDL targeted:$heal_names"; exit 1; }

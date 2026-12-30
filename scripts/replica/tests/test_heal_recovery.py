@@ -14,6 +14,7 @@ args = sys.argv[1:]
 sql = args[args.index('-tAc') + 1] if '-tAc' in args else (
     args[args.index('-c') + 1] if '-c' in args else sys.stdin.read())
 new = os.environ.get('NEW_TABLE')
+scanner_max = os.environ.get('SCANNER_MAX')
 def record(name):
     with open(os.environ[name], 'a') as f: f.write(sql + '\n')
 if '-h' in args:
@@ -22,12 +23,14 @@ if '-h' in args:
         record('PUBS')
         sys.exit(1 if os.environ.get('PUB_FAIL') else 0)
     if 'confirmed_flush_lsn' in sql: print('100')
+    elif 'min(max_scanner_id)' in sql: print(scanner_max)
     elif 'pg_get_indexdef' in sql:
         if new: print('verdict.rulesets|CREATE INDEX rulesets_feed ON verdict.rulesets USING btree (feed)')
     elif 'pg_constraint' in sql:
         if new: print('verdict.rulesets|ALTER TABLE verdict.rulesets ADD CONSTRAINT rulesets_pkey PRIMARY KEY (ruleset)')
     else:
         print('public.samples|id|ALTER TABLE public.samples ADD COLUMN id integer|')
+        if scanner_max: print('verdict.verdicts|scanner_id|ALTER TABLE verdict.verdicts ADD COLUMN scanner_id smallint|')
         if new: print('verdict.rulesets|ruleset|ALTER TABLE verdict.rulesets ADD COLUMN ruleset text|notnull_unenforced')
 elif 'ALTER SUBSCRIPTION' in sql:
     record('CALLS')
@@ -39,15 +42,23 @@ elif 'subenabled' in sql: print(os.environ.get('ENABLED', 'f'))
 elif 'pg_replication_origin_status' in sql: print(os.environ.get('POSITION', '42:1/100'))
 elif 'pg_subscription_rel' in sql:
     print('public.samples')
+    if scanner_max: print('verdict.verdicts')
     if os.environ.get('SUBSCRIBED'): print('verdict.rulesets')
 elif 'SELECT EXISTS' in sql: print(os.environ.get('HAS_ROWS', 'f'))
+elif 'WHERE max_scanner_id <' in sql:
+    if int(os.environ.get('LOCAL_SCANNER_MAX', '9')) < int(scanner_max):
+        print('ALTER TABLE verdict.verdicts DROP CONSTRAINT verdicts_scanner_id_check, '
+              'ADD CONSTRAINT verdicts_scanner_id_check CHECK (scanner_id BETWEEN 1 AND '
+              f'{scanner_max}) NOT VALID;')
 elif 'pg_class' in sql:
     if "a.attgenerated = 's'" in sql: pass
     elif 'a.attgenerated' in sql:
         print('public.samples|id|')
+        if scanner_max: print('verdict.verdicts|scanner_id|')
         if Path(os.environ['DDL']).exists(): print('verdict.rulesets|ruleset|')
     else:
         print('public.samples|id')
+        if scanner_max: print('verdict.verdicts|scanner_id')
         if os.environ.get('LOCAL_TABLE'): print('verdict.rulesets|ruleset')
 elif 'SELECT 1' in sql: print('1')
 else: raise SystemExit('Unexpected SQL: ' + sql)
@@ -175,6 +186,21 @@ class RecoveryTest(unittest.TestCase):
         result = self.run_healer(HEAL_MODE='setup', NEW_TABLE='1', SUBSCRIPTION='')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('CREATE TABLE IF NOT EXISTS verdict.rulesets', self.ddl.read_text())
+        self.assertEqual(self.attempts(), 0)
+
+    def test_scanner_range_drift_heals_before_resuming_subscription(self):
+        result = self.run_healer(SCANNER_MAX='10')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('CHECK (scanner_id BETWEEN 1 AND 10) NOT VALID', self.ddl.read_text())
+        self.assertLess(result.stdout.index('widening verdict.verdicts scanner IDs'),
+                        result.stdout.index('re-enabling subscription'))
+        self.assertIn('ENABLE', self.calls.read_text())
+        self.assertNotIn('REFRESH', self.calls.read_text())
+
+    def test_scanner_range_drift_heals_in_setup_mode(self):
+        result = self.run_healer(HEAL_MODE='setup', SCANNER_MAX='10')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('CHECK (scanner_id BETWEEN 1 AND 10) NOT VALID', self.ddl.read_text())
         self.assertEqual(self.attempts(), 0)
 
 
