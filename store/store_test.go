@@ -64,6 +64,25 @@ func open(t *testing.T) *Store {
 	return st
 }
 
+func TestRegisterDriftMLOnOlderSchema(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	if _, err := st.pool.Exec(ctx, `DELETE FROM scanners WHERE name = 'drift_ml';
+		ALTER TABLE verdicts DROP CONSTRAINT verdicts_scanner_id_range,
+			ADD CONSTRAINT verdicts_scanner_id_check CHECK (scanner_id BETWEEN 1 AND 9)`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := st.Upgrade(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var id int
+	if err := st.pool.QueryRow(ctx, "SELECT id FROM scanners WHERE name = 'drift_ml'").Scan(&id); err != nil || id != 10 {
+		t.Fatalf("drift_ml id = %d, %v", id, err)
+	}
+}
+
 // result is a small archive result: a package that holds one script.
 type result struct {
 	header  string
@@ -642,13 +661,16 @@ func TestWriteScanners(t *testing.T) {
 		"class": "hostile", "conf": 0.8, "base": sum("the release before"), "patch": sum("release changes"),
 		"reason": "A new install hook appeared.",
 	}
-	if got := r.write(ctx, t, st); got.Verdicts != 3 {
-		t.Fatalf("stats %+v (first write %+v), want clamav’s row and the two drift opinions", got, base)
+	r.files[0]["drift_ml"] = map[string]any{
+		"class": "benign", "prob": 0.02, "base": sum("the release before"), "patch": sum("release changes"),
+	}
+	if got := r.write(ctx, t, st); got.Verdicts != 4 {
+		t.Fatalf("stats %+v (first write %+v), want clamav’s row and the three drift opinions", got, base)
 	}
 	if got, _ := rowOf("clamav"); got != (scannerRow{"ok", "hostile", "27450", "1.4.1", "Js.Trojan.Agent-1", false}) {
 		t.Errorf("clamav row %+v: want its database as the ruleset and its stamp out of the summary", got)
 	}
-	for _, juror := range []string{"drift_heuristic", "drift_llm"} {
+	for _, juror := range []string{"drift_heuristic", "drift_llm", "drift_ml"} {
 		if _, held := rowOf(juror); !held {
 			t.Errorf("no %s row", juror)
 		}
@@ -709,7 +731,7 @@ func testDriftComparisons(ctx context.Context, t *testing.T, st *Store, pkg []by
 
 	t.Run("a scan without a comparison keeps the original drift opinions", func(t *testing.T) {
 		// A predecessor refresh can update the ordinary judgments without
-		// looking up another release. Both earlier Drift opinions still apply.
+		// looking up another release. The earlier drift opinions still apply.
 		before, err := st.Result(ctx, pkg)
 		if err != nil {
 			t.Fatal(err)
@@ -718,11 +740,12 @@ func testDriftComparisons(ctx context.Context, t *testing.T, st *Store, pkg []by
 		delete(r.files[0], "scanners")
 		delete(r.files[0], "drift_heuristic")
 		delete(r.files[0], "drift_llm")
+		delete(r.files[0], "drift_ml")
 		r.header = strings.NewReplacer("r1", "r2", "15:00:00", "16:00:00").Replace(r.header)
 		if got := r.write(ctx, t, st); got.JurorsRemoved != 0 || got.Stamped != 1 {
-			t.Errorf("stats %+v, want the scan stamped and both drift opinions kept", got)
+			t.Errorf("stats %+v, want the scan stamped and the drift opinions kept", got)
 		}
-		for _, name := range []string{"drift_heuristic", "drift_llm"} {
+		for _, name := range []string{"drift_heuristic", "drift_llm", "drift_ml"} {
 			if got, held := rowOf(name); !held || got.ruleset != "r1" {
 				t.Errorf("%s row %+v, want its original ruleset", name, got)
 			}
@@ -742,24 +765,26 @@ func testDriftComparisons(ctx context.Context, t *testing.T, st *Store, pkg []by
 		r.header = strings.Replace(r.header, "16:00:00", "17:00:00", 1)
 		r.files[0]["drift_heuristic"] = map[string]any{"outcome": "error"}
 		if got := r.write(ctx, t, st); got.JurorsRemoved != 0 {
-			t.Errorf("stats %+v, want both drift opinions kept", got)
+			t.Errorf("stats %+v, want the drift opinions kept", got)
 		}
 		if got, held := rowOf("drift_heuristic"); !held || got.outcome != "ok" || got.ruleset != "r1" {
 			t.Errorf("heuristic row %+v, want the successful r1 comparison", got)
 		}
 	})
 
-	t.Run("a new comparison replaces the old pair", func(t *testing.T) {
+	t.Run("a new comparison replaces the old drift opinions", func(t *testing.T) {
 		r.header = strings.Replace(r.header, "17:00:00", "18:00:00", 1)
 		r.files[0]["drift_heuristic"] = map[string]any{"class": "benign", "base": sum("a different release")}
-		if got := r.write(ctx, t, st); got.JurorsRemoved != 1 {
-			t.Errorf("stats %+v, want the old drift LLM opinion removed", got)
+		if got := r.write(ctx, t, st); got.JurorsRemoved != 2 {
+			t.Errorf("stats %+v, want the old drift LLM and ML opinions removed", got)
 		}
 		if got, held := rowOf("drift_heuristic"); !held || got.class != "benign" || got.ruleset != "r2" {
 			t.Errorf("heuristic row %+v, want the new r2 comparison", got)
 		}
-		if _, held := rowOf("drift_llm"); held {
-			t.Error("the previous comparison's LLM opinion is still present")
+		for _, name := range []string{"drift_llm", "drift_ml"} {
+			if _, held := rowOf(name); held {
+				t.Errorf("the previous comparison's %s opinion is still present", name)
+			}
 		}
 	})
 }
@@ -773,7 +798,7 @@ func checkRebuiltDriftComparison(ctx context.Context, t *testing.T, st *Store, p
 	if got := rebuilt[0].Scan.Ruleset; got != "r2" {
 		t.Fatalf("rebuilt scan ruleset %q, want r2", got)
 	}
-	for _, name := range []string{"drift_heuristic", "drift_llm"} {
+	for _, name := range []string{"drift_heuristic", "drift_llm", "drift_ml"} {
 		want, got := before.Jurors[name], rebuilt[0].Jurors[name]
 		if len(want) == 0 || !bytes.Equal(got, want) {
 			t.Errorf("rebuilt %s changed from %s to %s", name, want, got)

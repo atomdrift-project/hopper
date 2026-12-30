@@ -333,7 +333,7 @@ func (w *writer) read(ctx context.Context, idx []int) (stale []int, err error) {
 	}, func() error {
 		i := idx[ord-1]
 		own := slices.ContainsFunc(held, func(s int16) bool {
-			return s == jurors["llm"] || s == jurors["drift_heuristic"] || s == jurors["drift_llm"]
+			return s == jurors["llm"] || s == jurors["drift_heuristic"] || s == jurors["drift_llm"] || s == jurors["drift_ml"]
 		})
 		w.ids[i], w.own[i], w.stored[i] = id, own, held
 		w.scanned[i], w.settled[i], w.thinner[i] = scanned, settled && i > 0, false
@@ -816,7 +816,7 @@ func (w *writer) rows(only map[int64]bool) (*verdictRows, error) {
 //
 // Drift opinions describe a release pair. A scan that did not compare a
 // pair leaves them and their original ruleset in place. A new comparison
-// replaces the pair together, including removing an omitted juror.
+// replaces the drift jurors together, including removing an omitted juror.
 //
 // An artifact whose stored verdict is kept (writer.kept) keeps its jurors with
 // it; only the outside scanners, which speak for themselves, are added.
@@ -834,7 +834,7 @@ func (w *writer) fileRows(i int, r *verdictRows) error {
 		// no row has nothing to remove: most members have none, and listing
 		// every one cost a probe each.
 		flagged := w.outcome[i].class == "hostile" || w.outcome[i].class == "suspicious"
-		compared := i == 0 && (w.speaks(i, "drift_heuristic") || w.speaks(i, "drift_llm"))
+		compared := i == 0 && (w.speaks(i, "drift_heuristic") || w.speaks(i, "drift_llm") || w.speaks(i, "drift_ml"))
 		for name, scanner := range jurors {
 			if name == "llm" && flagged || isDriftJuror(name) && !compared {
 				continue

@@ -30,6 +30,9 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		slog.InfoContext(ctx, "store: upgrade skipped: the session is read-only")
 		return nil
 	}
+	if err := st.registerDriftML(ctx); err != nil {
+		return fmt.Errorf("store: register drift ML: %w", err)
+	}
 	if err := st.respace(ctx); err != nil {
 		return fmt.Errorf("store: upgrade: %w", err)
 	}
@@ -294,4 +297,29 @@ func (st *Store) scanConfirmation(ctx context.Context) error {
 		return fmt.Errorf("scans.confirmed_at: %w", err)
 	}
 	return nil
+}
+
+// The old check already guarantees that every existing row satisfies the wider
+// range. Skip validation to avoid a full verdict-table scan at startup.
+func (st *Store) registerDriftML(ctx context.Context) error {
+	_, err := st.pool.Exec(ctx, `DO $$
+	BEGIN
+		IF NOT EXISTS (SELECT FROM pg_constraint
+			WHERE conrelid = 'verdicts'::regclass AND conname = 'verdicts_scanner_id_range') THEN
+			LOCK TABLE verdicts IN ACCESS EXCLUSIVE MODE;
+			IF NOT EXISTS (SELECT FROM pg_constraint
+				WHERE conrelid = 'verdicts'::regclass AND conname = 'verdicts_scanner_id_range') THEN
+				ALTER TABLE verdicts DROP CONSTRAINT verdicts_scanner_id_check,
+					ADD CONSTRAINT verdicts_scanner_id_range CHECK (scanner_id BETWEEN 1 AND 10) NOT VALID;
+			END IF;
+		END IF;
+		IF NOT EXISTS (SELECT FROM scanners WHERE id = 10 AND name = 'drift_ml') THEN
+			INSERT INTO scanners (id, name, part_of) VALUES (10, 'drift_ml', 1)
+				ON CONFLICT (id) DO NOTHING;
+			IF NOT EXISTS (SELECT FROM scanners WHERE id = 10 AND name = 'drift_ml') THEN
+				RAISE EXCEPTION 'scanner id 10 is already in use';
+			END IF;
+		END IF;
+	END $$`)
+	return err
 }

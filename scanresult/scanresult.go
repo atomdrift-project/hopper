@@ -128,7 +128,7 @@ type File struct {
 // Jurors names the components of atomdrift's verdict that can state an
 // opinion on a file line. The drift jurors are isomer's: they judge a release
 // against an earlier one.
-var Jurors = []string{"floor", "ml", "llm", "drift_heuristic", "drift_llm"}
+var Jurors = []string{"floor", "ml", "llm", "drift_heuristic", "drift_llm", "drift_ml"}
 
 // Scanners names the third-party scanners a body may carry. Any other name is
 // rejected: a scanner is added to hopper's schema, and here, before it is sent.
@@ -167,6 +167,7 @@ type fileLine struct {
 	LLM            json.RawMessage            `json:"llm"`
 	DriftHeuristic json.RawMessage            `json:"drift_heuristic"`
 	DriftLLM       json.RawMessage            `json:"drift_llm"`
+	DriftML        json.RawMessage            `json:"drift_ml"`
 	Scanners       map[string]json.RawMessage `json:"scanners"`
 	Ident          json.RawMessage            `json:"ident"`
 	Size           int64                      `json:"size"`
@@ -270,7 +271,7 @@ func (l *fileLine) file() (File, error) {
 		}
 	}
 	for name, obj := range map[string]json.RawMessage{
-		"floor": l.Floor, "ml": l.ML, "llm": l.LLM, "drift_heuristic": l.DriftHeuristic, "drift_llm": l.DriftLLM,
+		"floor": l.Floor, "ml": l.ML, "llm": l.LLM, "drift_heuristic": l.DriftHeuristic, "drift_llm": l.DriftLLM, "drift_ml": l.DriftML,
 	} {
 		if obj == nil {
 			continue
@@ -354,7 +355,7 @@ func (f *File) check(self, n int) error {
 			return fmt.Errorf("report hashes to %x, the file line says %x", sum, f.Report)
 		}
 	}
-	if self > 0 && (f.Jurors["llm"] != nil || f.Jurors["drift_heuristic"] != nil || f.Jurors["drift_llm"] != nil ||
+	if self > 0 && (f.Jurors["llm"] != nil || f.Jurors["drift_heuristic"] != nil || f.Jurors["drift_llm"] != nil || f.Jurors["drift_ml"] != nil ||
 		f.Refs != nil || f.Scanners != nil) {
 		// Only the scanned artifact's line speaks for these, so a member's
 		// line can neither set them nor, by leaving them out, remove them.

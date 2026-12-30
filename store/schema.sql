@@ -116,7 +116,8 @@ INSERT INTO scanners (id, name, part_of, operator) VALUES
 	(6, 'clamav', NULL, 'talos'),
 	(7, 'malcontent', NULL, 'malcontent'),
 	(8, 'drift_llm', 1, NULL),
-	(9, 'guarddog', NULL, 'guarddog');
+	(9, 'guarddog', NULL, 'guarddog'),
+	(10, 'drift_ml', 1, NULL);
 
 -- One scanner's current opinion of one sample. class is the coordinate every
 -- scanner shares, and fires_at the level every reader compares: the tightest
@@ -155,7 +156,7 @@ CREATE TABLE verdicts (
 	outcome    outcome     NOT NULL,
 	class      class,
 	-- scanners.id: a CHECK, not a key (see above). A new scanner widens it.
-	scanner_id smallint    NOT NULL CHECK (scanner_id BETWEEN 1 AND 9),
+	scanner_id smallint    NOT NULL CONSTRAINT verdicts_scanner_id_range CHECK (scanner_id BETWEEN 1 AND 10),
 	fires_at   smallint    CHECK (fires_at >= -1),
 	ruleset    text        NOT NULL,
 	digest     bytea       CHECK (octet_length(digest) = 32),

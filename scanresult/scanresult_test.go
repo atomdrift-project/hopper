@@ -190,6 +190,7 @@ func TestDecodeRejects(t *testing.T) {
 		"refs on a member":      {func(r *result) { r.files[1]["refs"] = []map[string]any{} }, "member's line"},
 		"llm on a member":       {func(r *result) { r.files[1]["llm"] = map[string]any{"class": "benign"} }, "member's line"},
 		"drift_llm on a member": {func(r *result) { r.files[1]["drift_llm"] = map[string]any{"class": "benign"} }, "member's line"},
+		"drift_ml on a member":  {func(r *result) { r.files[1]["drift_ml"] = map[string]any{"class": "benign"} }, "member's line"},
 		"scanners on a member":  {func(r *result) { r.files[1]["scanners"] = map[string]any{} }, "member's line"},
 		"the old drift juror":   {func(r *result) { r.files[0]["drift"] = map[string]any{"class": "benign"} }, "unknown field"},
 		"unknown scanner": {func(r *result) {

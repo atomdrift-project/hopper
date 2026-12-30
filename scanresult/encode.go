@@ -43,6 +43,7 @@ type (
 		LLM            json.RawMessage            `json:"llm,omitempty"`
 		DriftHeuristic json.RawMessage            `json:"drift_heuristic,omitempty"`
 		DriftLLM       json.RawMessage            `json:"drift_llm,omitempty"`
+		DriftML        json.RawMessage            `json:"drift_ml,omitempty"`
 		Ident          json.RawMessage            `json:"ident,omitempty"`
 		Size           int64                      `json:"size"`
 	}
@@ -74,7 +75,7 @@ func Encode(files []File) ([]byte, error) {
 			SHA256: hex.EncodeToString(f.SHA256), Size: f.Size, Type: f.Type,
 			Report: hex.EncodeToString(f.Report), Verdict: f.Verdict, Scanners: f.Scanners,
 			ML: f.Jurors["ml"], Floor: f.Jurors["floor"], LLM: f.Jurors["llm"],
-			DriftHeuristic: f.Jurors["drift_heuristic"], DriftLLM: f.Jurors["drift_llm"],
+			DriftHeuristic: f.Jurors["drift_heuristic"], DriftLLM: f.Jurors["drift_llm"], DriftML: f.Jurors["drift_ml"],
 		}
 		// Decode reads an absent block on a judged file as null.
 		if string(f.Ident) != "null" {
