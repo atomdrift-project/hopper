@@ -54,14 +54,19 @@ var runtimeMap = map[string]string{
 	"luarocks":           "lua",
 	"wordpress":          "wordpress",
 	// Application hosts.
-	"vscode":    "vscode",
-	"openvsx":   "vscode",
-	"cursor":    "vscode",
-	"jetbrains": "jetbrains",
-	"chrome":    "chrome",
-	"edge":      "edge",
-	"mozilla":   "firefox",
-	"terraform": "terraform",
+	"vscode":            "vscode",
+	"openvsx":           "vscode",
+	"cursor":            "vscode",
+	"jetbrains":         "jetbrains",
+	"chrome":            "chrome",
+	"edge":              "edge",
+	"mozilla":           "firefox",
+	"terraform":         "terraform",
+	"terraform_modules": "terraform",
+	"opentofu":          "opentofu",
+	"pulumi":            "pulumi",
+	"ansible_galaxy":    "ansible",
+	"ansible":           "ansible",
 	// ML model hubs and the plugin registries of the apps built on them.
 	"huggingface": "huggingface",
 	// Ollama's GGUF models run on the same llama.cpp-family runtimes.
@@ -267,6 +272,7 @@ var purlTypeAliases = map[string]string{
 	"agent-skill": "skills_sh",
 	// Stores whose type is the spec's name for them, not ours.
 	"brew": "homebrew", "ebuild": "gentoo", "nix": "nixpkgs", "powershell": "powershell_gallery",
+	"terraform-module": "terraform_modules", "ansible": "ansible_galaxy",
 }
 
 // PURLEcosystem returns the runtime ecosystem of a package URL type ("npm",

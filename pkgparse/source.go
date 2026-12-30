@@ -65,6 +65,10 @@ func purlSource(purl string) string {
 		return "nixpkgs"
 	case "powershell":
 		return "powershellgallery"
+	case "terraform-module":
+		return "terraform_modules"
+	case "ansible":
+		return "ansible_galaxy"
 	default:
 		return sourceKey(typ)
 	}

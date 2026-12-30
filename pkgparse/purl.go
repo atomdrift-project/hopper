@@ -125,7 +125,8 @@ func ecosystemType(eco string) (string, bool) {
 		"hex", "cran", "cpan", "pub", "clojars",
 		"arch", "aur", "debian", "ubuntu", "fedora", "opensuse", "rpmfusion",
 		"alpine", "wolfi", "netbsd", "freebsd", "openbsd", "clawhub", "skills_sh",
-		"terraform", "comfyui", "dify", "ollama", "hackage", "luarocks", "appflare",
+		"terraform", "terraform_modules", "opentofu", "pulumi", "ansible_galaxy",
+		"comfyui", "dify", "ollama", "hackage", "luarocks", "appflare",
 		"homebrew", "homebrew_cask", "macports", "mozilla", "nixpkgs", "aqua", "asdf", "macupdate",
 		"edge", "winget", "scoop", "chocolatey", "portableapps", "powershell_gallery":
 		return eco, true
@@ -227,6 +228,12 @@ func domainType(dom string) (string, bool) {
 		return "skills_sh", true
 	case "terraform.io":
 		return "terraform", true
+	case "opentofu.org":
+		return "opentofu", true
+	case "pulumi.com":
+		return "pulumi", true
+	case "ansible.com":
+		return "ansible_galaxy", true
 	case "comfy.org":
 		return "comfyui", true
 	case "dify.ai":
@@ -306,16 +313,12 @@ func renderTyped(key, name, version, arch string) (string, bool) {
 			return "", false
 		}
 		return renderPURL(key, ns, model, version, ""), true
-	case "github":
-		// The repository is the identity: exactly owner/repo, lowercased (the
-		// purl-spec github type marks both case-insensitive). A bare name or
-		// extra path segments has no certain repo identity — emit nothing
-		// rather than a coordinate fletch would fetch as the wrong repo.
-		owner, repo, found := strings.Cut(name, "/")
-		if !found || owner == "" || repo == "" || strings.Contains(repo, "/") {
-			return "", false
-		}
-		return renderPURL(key, asciiLower(owner), asciiLower(repo), version, ""), true
+	case "github", "terraform":
+		// Exactly two slash-separated segments (owner/repo or namespace/type),
+		// both case-insensitive. A bare name or extra path segments has no
+		// certain identity — emit nothing rather than a coordinate fletch
+		// would fetch as the wrong package.
+		return renderLowerSegments(key, name, version, 2, 2)
 
 	case "git":
 		return buildGitPURL(name, version)
@@ -323,21 +326,26 @@ func renderTyped(key, name, version, arch string) (string, bool) {
 	case "skills_sh":
 		return buildSkillsSHPURL(name, version)
 
-	case "terraform":
-		// A Terraform provider is namespace/type, exactly, and the registry
-		// resolves both case-insensitively (kreuzwerker/docker and
-		// Kreuzwerker/Docker are one provider), so both are lowercased.
-		ns, typ, found := strings.Cut(name, "/")
-		if !found || ns == "" || typ == "" || strings.Contains(typ, "/") {
+	case "terraform_modules":
+		return renderLowerSegments("terraform-module", name, version, 3, 3)
+
+	case "opentofu":
+		return renderLowerSegments("opentofu", name, version, 2, 3)
+
+	case "pulumi", "clawhub":
+		// Optional owner/name (or bare name when no publisher is known),
+		// both case-insensitive.
+		return renderLowerSegments(key, name, version, 1, 2)
+
+	case "ansible_galaxy":
+		ns, col, found := strings.Cut(name, "/")
+		if !found {
+			ns, col, found = strings.Cut(name, ".")
+		}
+		if !found || ns == "" || col == "" || strings.ContainsAny(col, "/.") {
 			return "", false
 		}
-		return renderPURL(key, asciiLower(ns), asciiLower(typ), version, ""), true
-
-	case "clawhub":
-		// ClawHub skill: owner/slug when the publisher is known (slugs are not
-		// unique across publishers), bare slug otherwise. Lowercased — the
-		// registry treats both as case-insensitive handles.
-		return buildClawhubPURL(name, version)
+		return renderPURL("ansible", asciiLower(ns), asciiLower(col), version, ""), true
 
 	case "dify":
 		// A Dify plugin is org/name, both halves required: the marketplace
@@ -381,19 +389,9 @@ func renderTyped(key, name, version, arch string) (string, bool) {
 		// Distros → the spec deb/rpm/apk/alpm types with the distro as
 		// namespace (the AUR is its own alpm namespace, pkg:alpm/aur/<name>,
 		// which fletch routes to the AUR RPC), carrying the artifact's
-		// architecture as the spec's `arch` qualifier when known. `arch` sorts
-		// before any other qualifier key we emit, keeping the spec's canonical
-		// key order.
+		// architecture as the spec's `arch` qualifier when known.
 		if d, ok := distroSpec(key); ok {
-			q := d.qualifier
-			if arch != "" {
-				if q != "" {
-					q = "arch=" + arch + "&" + q
-				} else {
-					q = "arch=" + arch
-				}
-			}
-			return renderPURL(d.typ, d.namespace, d.name(name), version, q), true
+			return d.render(name, version, arch), true
 		}
 		if st, ok := storeTypes[key]; ok {
 			return st.render(name, version)
@@ -405,6 +403,19 @@ func renderTyped(key, name, version, arch string) (string, bool) {
 		// group and a BSD port's category tell it from others of its name.
 		return renderNamed(key, "", name, version)
 	}
+}
+
+// renderLowerSegments splits name into between minParts and maxParts non-empty
+// "/"-separated segments, lowercases every segment, and renders the last as the
+// package name and any preceding segments as the namespace.
+func renderLowerSegments(typ, name, version string, minParts, maxParts int) (string, bool) {
+	parts := strings.Split(name, "/")
+	if len(parts) < minParts || len(parts) > maxParts || slices.Contains(parts, "") {
+		return "", false
+	}
+	last := len(parts) - 1
+	ns := asciiLower(strings.Join(parts[:last], "/"))
+	return renderPURL(typ, ns, asciiLower(parts[last]), version, ""), true
 }
 
 // buildSkillsSHPURL names a skills.sh skill, owner/repo[/skill], by the GitHub
@@ -426,16 +437,6 @@ func buildSkillsSHPURL(name, version string) (string, bool) {
 		return "", false
 	}
 	return renderPURL("agent-skill", asciiLower(parts[1]), parts[2], version, ""), true
-}
-
-func buildClawhubPURL(name, version string) (string, bool) {
-	if owner, slug, found := strings.Cut(name, "/"); found {
-		if owner == "" || slug == "" || strings.Contains(slug, "/") {
-			return "", false
-		}
-		return renderPURL("clawhub", asciiLower(owner), asciiLower(slug), version, ""), true
-	}
-	return renderPURL("clawhub", "", asciiLower(name), version, ""), true
 }
 
 func buildOCIPURL(name, version string) (string, bool) {
@@ -480,7 +481,7 @@ var storeTypes = map[string]storeType{
 	// A cask may share a formula's name; its tap tells the two apart.
 	"homebrew_cask":      {typ: "brew", namespace: "homebrew/cask"},
 	"mozilla":            {typ: "firefox"},
-	"nixpkgs":            {typ: "nix"},
+	"nixpkgs":            {typ: "nix", namespace: "nixpkgs"},
 	"powershell_gallery": {typ: "powershell"},
 }
 
@@ -556,6 +557,20 @@ func (d distroPURL) name(raw string) string {
 		return purlLower(name)
 	}
 	return name
+}
+
+// render renders a distro package PURL, placing `arch` before any other
+// qualifier key to preserve the spec's canonical key order.
+func (d distroPURL) render(name, version, arch string) string {
+	q := d.qualifier
+	if arch != "" {
+		if q != "" {
+			q = "arch=" + arch + "&" + q
+		} else {
+			q = "arch=" + arch
+		}
+	}
+	return renderPURL(d.typ, d.namespace, d.name(name), version, q)
 }
 
 // CanonicalizePURL rewrites a PURL onto the spec/common-practice form we generate,
@@ -768,8 +783,9 @@ const (
 // the whole module path.
 func purlNamespaceRequirement(typ string) int {
 	switch typ {
-	case "agent-skill", "alpm", "apk", "aqua", "bitbucket", "composer", "deb", "ebuild", "git", "github",
-		"huggingface", "maven", "ollama", "qpkg", "rpm", "spack", "swift", "terraform", "vscode-extension":
+	case "agent-skill", "alpm", "ansible", "apk", "aqua", "bitbucket", "composer", "deb", "ebuild", "git", "github",
+		"huggingface", "maven", "nix", "ollama", "opentofu", "qpkg", "rpm", "spack", "swift",
+		"terraform", "terraform-module", "virtual", "vscode-extension":
 		return purlNamespaceRequired
 	case "bazel", "bitnami", "cargo", "chrome-extension", "cocoapods", "conda", "cran",
 		"edge-extension", "gem", "hackage", "julia", "mlflow", "nuget", "oci", "opam", "otp", "pub",
@@ -976,9 +992,10 @@ func samePart(a, b string) bool {
 
 // typeAlias is what another name for a type folds onto.
 type typeAlias struct {
-	typ       string
-	namespace string // replaces the coordinate's own, when set
-	qualifier string // added when the coordinate has none of its key
+	typ              string
+	namespace        string // replaces the coordinate's own, when set
+	defaultNamespace string // prepended only when the coordinate has no namespace
+	qualifier        string // added when the coordinate has none of its key
 }
 
 // typeAliases maps the names a store goes by onto the type its packages are
@@ -988,24 +1005,29 @@ type typeAlias struct {
 // be one spelling. fletch's fold_legacy is its twin; the crosscheck tests hold
 // the two together.
 var typeAliases = map[string]typeAlias{
+	"ansible-galaxy":    {typ: "ansible"},
 	"cask":              {typ: "brew", namespace: "homebrew/cask"},
 	"choco":             {typ: "chocolatey"},
 	"crates":            {typ: "cargo"},
 	"cursor":            {typ: "vscode-extension", qualifier: cursorQualifier},
 	"edge":              {typ: "edge-extension"},
 	"firefox-addon":     {typ: "firefox"},
+	"galaxy":            {typ: "ansible"},
 	"gentoo":            {typ: "ebuild"},
 	"go":                {typ: "golang"},
 	"homebrew":          {typ: "brew"},
 	"homebrew-cask":     {typ: "brew", namespace: "homebrew/cask"},
 	"mozilla":           {typ: "firefox"},
-	"nixpkgs":           {typ: "nix"},
+	"nixpkgs":           {typ: "nix", defaultNamespace: "nixpkgs"},
+	"open-tofu":         {typ: "opentofu"},
 	"packagist":         {typ: "composer"},
 	"pip":               {typ: "pypi"},
 	"portage":           {typ: "ebuild"},
 	"powershellgallery": {typ: "powershell"},
 	"psgallery":         {typ: "powershell"},
 	"rubygems":          {typ: "gem"},
+	"terraform-modules": {typ: "terraform-module"},
+	"tofu":              {typ: "opentofu"},
 	"wordpress-plugin":  {typ: "wordpress"},
 }
 
@@ -1044,6 +1066,8 @@ func canonicalizePURL(purl string) string {
 		typ = alias.typ
 		if alias.namespace != "" {
 			path = alias.namespace + "/" + lastSegment(path)
+		} else if alias.defaultNamespace != "" && !strings.Contains(path, "/") {
+			path = alias.defaultNamespace + "/" + path
 		}
 		tail = addQualifier(tail, alias.qualifier)
 	}
@@ -1085,8 +1109,26 @@ func canonicalizePURL(purl string) string {
 	// 2026-12-12. The version is a tag or commit and keeps its case. Like fletch,
 	// the fold is Unicode-aware (purlLower), though these names are ASCII in
 	// practice.
-	case "bitbucket", "brew", "composer", "edge-extension", "github", "hex", "luarocks", "terraform":
+	case "ansible", "bitbucket", "brew", "composer", "edge-extension", "github", "hex",
+		"luarocks", "opentofu", "pulumi", "terraform", "terraform-module":
 		return "pkg:" + typ + "/" + purlLower(path) + tail
+	case "agent-skill", "nix", "qpkg", "yocto":
+		if i := strings.LastIndexByte(path, '/'); i >= 0 {
+			path = purlLower(path[:i]) + path[i:]
+		}
+		return "pkg:" + typ + "/" + path + tail
+	case "virtual":
+		if i := strings.LastIndexByte(path, '/'); i >= 0 {
+			path = path[:i+1] + purlLower(path[i+1:])
+		}
+		if strings.HasPrefix(tail, "@") {
+			ver, quals, hasQ := strings.Cut(tail[1:], "?")
+			tail = "@" + purlLower(ver)
+			if hasQ {
+				tail += "?" + quals
+			}
+		}
+		return "pkg:" + typ + "/" + path + tail
 	case "deb", "rpm", "apk":
 		if out := "pkg:" + typ + "/" + distroPath(typ, path, tail) + tail; out != purl {
 			return out

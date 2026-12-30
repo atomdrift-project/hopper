@@ -259,14 +259,16 @@ func TestDifferentialCanonicalization(t *testing.T) {
 		"chrome", "vscode", "openvsx", "chrome-extension", "vscode-extension",
 		// fletch's LOWER_PATH forges and registries: namespace and name fold.
 		"github", "GitHub", "bitbucket", "brew", "hex", "luarocks", "terraform",
+		"terraform-module", "opentofu", "pulumi", "ansible", "virtual", "agent-skill",
 		// The stores the spec has no definition for, and the other names of
 		// every store that has some (typeAliases).
 		"appflare", "aqua", "asdf", "chocolatey", "ebuild", "edge-extension",
 		"macports", "macupdate", "nix", "ollama", "portableapps", "powershell",
 		"scoop", "spack", "winget",
-		"cask", "choco", "crates", "Cursor", "edge", "firefox-addon", "gentoo",
-		"go", "homebrew", "Homebrew-Cask", "mozilla", "nixpkgs", "packagist", "pip",
-		"clojars", "freebsd", "openbsd", "portage", "PowerShellGallery", "psgallery", "rubygems", "wordpress-plugin",
+		"ansible-galaxy", "cask", "choco", "crates", "Cursor", "edge", "firefox-addon", "galaxy", "gentoo",
+		"go", "homebrew", "Homebrew-Cask", "mozilla", "nixpkgs", "open-tofu", "packagist", "pip",
+		"clojars", "freebsd", "openbsd", "portage", "PowerShellGallery", "psgallery", "rubygems",
+		"terraform-modules", "tofu", "wordpress-plugin",
 	}
 	paths := []string{
 		"lodash", "Left-Pad", "%40scope/pkg", "@scope/pkg",
