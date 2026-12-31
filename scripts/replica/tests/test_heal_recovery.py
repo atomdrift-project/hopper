@@ -22,7 +22,7 @@ if '-h' in args:
     if 'ALTER PUBLICATION' in sql:
         record('PUBS')
         sys.exit(1 if os.environ.get('PUB_FAIL') else 0)
-    if 'confirmed_flush_lsn' in sql: print('100')
+    if 'confirmed_flush_lsn' in sql: print(os.environ.get('LAG_GB', '100'))
     elif 'min(max_scanner_id)' in sql: print(scanner_max)
     elif 'pg_get_indexdef' in sql:
         if new: print('verdict.rulesets|CREATE INDEX rulesets_feed ON verdict.rulesets USING btree (feed)')
@@ -127,6 +127,14 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('behind the publisher', result.stderr)
         self.assertEqual(self.attempts(), 0)
+
+    def test_lag_alert_floor_is_the_threshold(self):
+        for lag, floor in [('50', '50'), ('78', '50'), ('100', '100'), ('278', '200')]:
+            with self.subTest(lag=lag):
+                result = self.run_healer(ENABLED='t', LAG_GB=lag)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f'~{floor}+ GB behind', result.stderr)
+                self.assertIn(f'lag {lag} GB', result.stdout)
 
     def test_failed_enable_also_backs_off(self):
         self.assertEqual(self.run_healer(ENABLE_FAIL='1').returncode, 1)
