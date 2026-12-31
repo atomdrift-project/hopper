@@ -128,7 +128,7 @@ type File struct {
 // Jurors names the components of atomdrift's verdict that can state an
 // opinion on a file line. The drift jurors are isomer's: they judge a release
 // against an earlier one.
-var Jurors = []string{"floor", "ml", "llm", "drift_heuristic", "drift_llm", "drift_ml"}
+var Jurors = []string{"floor", "ml", "llm", "drift_traits", "drift_heuristic", "drift_llm", "drift_ml"}
 
 // Scanners names the third-party scanners a body may carry. Any other name is
 // rejected: a scanner is added to hopper's schema, and here, before it is sent.
@@ -165,6 +165,7 @@ type fileLine struct {
 	ML             json.RawMessage            `json:"ml"`
 	Floor          json.RawMessage            `json:"floor"`
 	LLM            json.RawMessage            `json:"llm"`
+	DriftTraits    json.RawMessage            `json:"drift_traits"`
 	DriftHeuristic json.RawMessage            `json:"drift_heuristic"`
 	DriftLLM       json.RawMessage            `json:"drift_llm"`
 	DriftML        json.RawMessage            `json:"drift_ml"`
@@ -271,7 +272,8 @@ func (l *fileLine) file() (File, error) {
 		}
 	}
 	for name, obj := range map[string]json.RawMessage{
-		"floor": l.Floor, "ml": l.ML, "llm": l.LLM, "drift_heuristic": l.DriftHeuristic, "drift_llm": l.DriftLLM, "drift_ml": l.DriftML,
+		"floor": l.Floor, "ml": l.ML, "llm": l.LLM,
+		"drift_traits": l.DriftTraits, "drift_heuristic": l.DriftHeuristic, "drift_llm": l.DriftLLM, "drift_ml": l.DriftML,
 	} {
 		if obj == nil {
 			continue
@@ -355,11 +357,13 @@ func (f *File) check(self, n int) error {
 			return fmt.Errorf("report hashes to %x, the file line says %x", sum, f.Report)
 		}
 	}
-	if self > 0 && (f.Jurors["llm"] != nil || f.Jurors["drift_heuristic"] != nil || f.Jurors["drift_llm"] != nil || f.Jurors["drift_ml"] != nil ||
-		f.Refs != nil || f.Scanners != nil) {
+	artifactOnly := slices.ContainsFunc(Jurors, func(name string) bool {
+		return name != "floor" && name != "ml" && f.Jurors[name] != nil
+	})
+	if self > 0 && (artifactOnly || f.Refs != nil || f.Scanners != nil) {
 		// Only the scanned artifact's line speaks for these, so a member's
 		// line can neither set them nor, by leaving them out, remove them.
-		return errors.New("llm, drift_heuristic, drift_llm, scanners or refs on a member's line")
+		return errors.New("llm, a drift juror, scanners or refs on a member's line")
 	}
 	if f.Verdict == nil && (f.Jurors != nil || f.Report != nil || f.Scanners != nil) {
 		return errors.New("jurors, scanners or a report without a verdict")

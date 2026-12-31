@@ -2,7 +2,14 @@ package store
 
 import "strings"
 
-// assignsClass is mirrored in the indexed default-class SQL below.
+// decidedByJuror selects the atomscan verdicts, aliased v, that one of
+// atomdrift's own jurors decided: every name in scanresult.Jurors. A verdict an
+// outside scanner decided is that scanner's discovery, not ours.
+const decidedByJuror = `v.summary->>'by' IN ('floor', 'ml', 'llm', 'drift_traits', 'drift_heuristic', 'drift_llm', 'drift_ml')`
+
+// assignsClass is mirrored in the indexed default-class SQL below. drift_ml
+// and drift_traits are left out: their verdicts always carry a level that
+// grades to the class they name, so the index need not be rebuilt for them.
 func assignsClass(juror string) bool {
 	switch juror {
 	case "floor", "llm", "drift_heuristic", "drift_llm", "package_context", "uplink":

@@ -224,7 +224,7 @@ func (st *Store) DiscoveryEvidence(ctx context.Context, hashes [][]byte, sources
 				AND s.provenance->'fetch'->>'category' = 'new' AND s.provenance->'feed' IS NULL
 				AND coalesce(s.provenance->'fetch'->>'original_url', '') = ''
 				AND v.outcome = 'ok' AND `+defaultClassSQL("v", "")+` = 'hostile'
-				AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic', 'llm', 'drift_llm')
+				AND `+decidedByJuror+`
 				AND s.label NOT IN ('good', 'dual-use', 'inconclusive', 'purgatory')
 				THEN v.formed_at END),
 			encode(s.sha256, 'hex'), coalesce(n.name, ''), s.version,
@@ -232,7 +232,7 @@ func (st *Store) DiscoveryEvidence(ctx context.Context, hashes [][]byte, sources
 				OR (s.acquired_independently IS NULL
 					AND s.provenance->'fetch'->>'category' = 'new' AND s.provenance->'feed' IS NULL
 					AND coalesce(s.provenance->'fetch'->>'original_url', '') = ''
-					AND v.summary->>'by' IN ('floor', 'ml', 'drift_heuristic', 'llm', 'drift_llm')))
+					AND `+decidedByJuror+`))
 				AND v.outcome = 'ok' AND `+defaultClassSQL("v", "")+` = 'hostile'
 				AND s.label NOT IN ('good', 'dual-use', 'inconclusive', 'purgatory')
 				AND s.discovery_identity_ambiguous IS DISTINCT FROM true, false),

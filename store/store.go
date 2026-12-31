@@ -41,12 +41,12 @@ const atomscan = 1
 // and outside does the same for the scanners that are not atomdrift's. Both
 // name every scanner package scanresult lets a result carry.
 var (
-	jurors  = map[string]int16{"floor": 2, "ml": 3, "llm": 4, "drift_heuristic": 5, "drift_llm": 8, "drift_ml": 10}
+	jurors  = map[string]int16{"floor": 2, "ml": 3, "llm": 4, "drift_heuristic": 5, "drift_llm": 8, "drift_ml": 10, "drift_traits": 11}
 	outside = map[string]int16{"clamav": 6, "malcontent": 7, "guarddog": 9}
 )
 
 func isDriftJuror(name string) bool {
-	return name == "drift_heuristic" || name == "drift_llm" || name == "drift_ml"
+	return strings.HasPrefix(name, "drift_")
 }
 
 // NameOf spells a package name as every table that holds one does: canonical,

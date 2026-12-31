@@ -64,22 +64,63 @@ func open(t *testing.T) *Store {
 	return st
 }
 
-func TestRegisterDriftMLOnOlderSchema(t *testing.T) {
-	st := open(t)
-	ctx := t.Context()
-	if _, err := st.pool.Exec(ctx, `DELETE FROM scanners WHERE name = 'drift_ml';
-		ALTER TABLE verdicts DROP CONSTRAINT verdicts_scanner_id_range,
-			ADD CONSTRAINT verdicts_scanner_id_check CHECK (scanner_id BETWEEN 1 AND 9)`); err != nil {
-		t.Fatal(err)
+func TestRegisterDriftJurorsOnOlderSchemas(t *testing.T) {
+	for _, tc := range []struct{ name, older string }{
+		{"before drift_ml", `DELETE FROM scanners WHERE id >= 10;
+			ALTER TABLE verdicts DROP CONSTRAINT verdicts_scanner_id_range,
+				ADD CONSTRAINT verdicts_scanner_id_check CHECK (scanner_id BETWEEN 1 AND 9)`},
+		{"before drift_traits", `DELETE FROM scanners WHERE id >= 11;
+			ALTER TABLE verdicts DROP CONSTRAINT verdicts_scanner_id_range,
+				ADD CONSTRAINT verdicts_scanner_id_range CHECK (scanner_id BETWEEN 1 AND 10) NOT VALID`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := open(t)
+			ctx := t.Context()
+			if _, err := st.pool.Exec(ctx, tc.older); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := st.Upgrade(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, want := range map[string]int{"drift_ml": 10, "drift_traits": 11} {
+				var id int
+				if err := st.pool.QueryRow(ctx, "SELECT id FROM scanners WHERE name = $1", name).Scan(&id); err != nil || id != want {
+					t.Errorf("%s id = %d, %v, want %d", name, id, err, want)
+				}
+			}
+			r := archive()
+			r.files[0]["drift_traits"] = map[string]any{"class": "hostile", "base": sum("the release before")}
+			r.write(ctx, t, st)
+			if _, held := scannerRowOf(ctx, t, st, digestOf("package bytes"), "drift_traits"); !held {
+				t.Error("no drift_traits row after the upgrade")
+			}
+		})
 	}
-	for range 2 {
-		if err := st.Upgrade(ctx); err != nil {
-			t.Fatal(err)
+}
+
+// Every juror a result may carry needs a scanner row, a name to be read back
+// under, and a place in the attribution filter.
+func TestEveryJurorIsRegistered(t *testing.T) {
+	st := open(t)
+	for _, name := range scanresult.Jurors {
+		id, ok := jurors[name]
+		if !ok || scannerNames[id] != name {
+			t.Errorf("%s: id %d, %t, reads back as %q", name, id, ok, scannerNames[id])
+		}
+		var stored string
+		if err := st.pool.QueryRow(t.Context(), "SELECT name FROM scanners WHERE id = $1", id).Scan(&stored); err != nil || stored != name {
+			t.Errorf("%s: the schema names scanner %d %q, %v", name, id, stored, err)
+		}
+		var decided bool
+		if err := st.pool.QueryRow(t.Context(), "SELECT "+decidedByJuror+" FROM (SELECT jsonb_build_object('by', $1::text) AS summary) v",
+			name).Scan(&decided); err != nil || !decided {
+			t.Errorf("%s: verdicts it decides are not counted as ours: %v", name, err)
 		}
 	}
-	var id int
-	if err := st.pool.QueryRow(ctx, "SELECT id FROM scanners WHERE name = 'drift_ml'").Scan(&id); err != nil || id != 10 {
-		t.Fatalf("drift_ml id = %d, %v", id, err)
+	if len(jurors) != len(scanresult.Jurors) {
+		t.Errorf("%d jurors stored, %d accepted", len(jurors), len(scanresult.Jurors))
 	}
 }
 
@@ -654,6 +695,10 @@ func TestWriteScanners(t *testing.T) {
 	r := archive()
 	base := r.write(ctx, t, st)
 	r.files[0]["scanners"] = clamav("27450", "Js.Trojan.Agent-1")
+	r.files[0]["drift_traits"] = map[string]any{
+		"class": "hostile", "fires_at": 42, "base": sum("the release before"), "patch": sum("release changes"),
+		"trait_id": "a::gains-hook",
+	}
 	r.files[0]["drift_heuristic"] = map[string]any{
 		"class": "suspicious", "fires_at": 400, "base": sum("the release before"), "patch": sum("release changes"),
 	}
@@ -664,13 +709,13 @@ func TestWriteScanners(t *testing.T) {
 	r.files[0]["drift_ml"] = map[string]any{
 		"class": "benign", "prob": 0.02, "base": sum("the release before"), "patch": sum("release changes"),
 	}
-	if got := r.write(ctx, t, st); got.Verdicts != 4 {
-		t.Fatalf("stats %+v (first write %+v), want clamav’s row and the three drift opinions", got, base)
+	if got := r.write(ctx, t, st); got.Verdicts != 5 {
+		t.Fatalf("stats %+v (first write %+v), want clamav’s row and the four drift opinions", got, base)
 	}
 	if got, _ := rowOf("clamav"); got != (scannerRow{"ok", "hostile", "27450", "1.4.1", "Js.Trojan.Agent-1", false}) {
 		t.Errorf("clamav row %+v: want its database as the ruleset and its stamp out of the summary", got)
 	}
-	for _, juror := range []string{"drift_heuristic", "drift_llm", "drift_ml"} {
+	for _, juror := range []string{"drift_traits", "drift_heuristic", "drift_llm", "drift_ml"} {
 		if _, held := rowOf(juror); !held {
 			t.Errorf("no %s row", juror)
 		}
@@ -738,6 +783,7 @@ func testDriftComparisons(ctx context.Context, t *testing.T, st *Store, pkg []by
 		}
 		r.files[0]["ml"] = map[string]any{"class": "suspicious", "fires_at": 400, "prob": 0.6}
 		delete(r.files[0], "scanners")
+		delete(r.files[0], "drift_traits")
 		delete(r.files[0], "drift_heuristic")
 		delete(r.files[0], "drift_llm")
 		delete(r.files[0], "drift_ml")
@@ -745,7 +791,7 @@ func testDriftComparisons(ctx context.Context, t *testing.T, st *Store, pkg []by
 		if got := r.write(ctx, t, st); got.JurorsRemoved != 0 || got.Stamped != 1 {
 			t.Errorf("stats %+v, want the scan stamped and the drift opinions kept", got)
 		}
-		for _, name := range []string{"drift_heuristic", "drift_llm", "drift_ml"} {
+		for _, name := range []string{"drift_traits", "drift_heuristic", "drift_llm", "drift_ml"} {
 			if got, held := rowOf(name); !held || got.ruleset != "r1" {
 				t.Errorf("%s row %+v, want its original ruleset", name, got)
 			}
@@ -775,13 +821,13 @@ func testDriftComparisons(ctx context.Context, t *testing.T, st *Store, pkg []by
 	t.Run("a new comparison replaces the old drift opinions", func(t *testing.T) {
 		r.header = strings.Replace(r.header, "17:00:00", "18:00:00", 1)
 		r.files[0]["drift_heuristic"] = map[string]any{"class": "benign", "base": sum("a different release")}
-		if got := r.write(ctx, t, st); got.JurorsRemoved != 2 {
-			t.Errorf("stats %+v, want the old drift LLM and ML opinions removed", got)
+		if got := r.write(ctx, t, st); got.JurorsRemoved != 3 {
+			t.Errorf("stats %+v, want the old drift traits, LLM and ML opinions removed", got)
 		}
 		if got, held := rowOf("drift_heuristic"); !held || got.class != "benign" || got.ruleset != "r2" {
 			t.Errorf("heuristic row %+v, want the new r2 comparison", got)
 		}
-		for _, name := range []string{"drift_llm", "drift_ml"} {
+		for _, name := range []string{"drift_traits", "drift_llm", "drift_ml"} {
 			if _, held := rowOf(name); held {
 				t.Errorf("the previous comparison's %s opinion is still present", name)
 			}
@@ -798,7 +844,7 @@ func checkRebuiltDriftComparison(ctx context.Context, t *testing.T, st *Store, p
 	if got := rebuilt[0].Scan.Ruleset; got != "r2" {
 		t.Fatalf("rebuilt scan ruleset %q, want r2", got)
 	}
-	for _, name := range []string{"drift_heuristic", "drift_llm", "drift_ml"} {
+	for _, name := range []string{"drift_traits", "drift_heuristic", "drift_llm", "drift_ml"} {
 		want, got := before.Jurors[name], rebuilt[0].Jurors[name]
 		if len(want) == 0 || !bytes.Equal(got, want) {
 			t.Errorf("rebuilt %s changed from %s to %s", name, want, got)
