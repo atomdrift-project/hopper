@@ -185,27 +185,27 @@ func TestLookupReferencePrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := lookup(http.StatusOK, sha); r.Severity != "benign" || len(r.Evidence) != 2 ||
-		len(r.Evidence[0].Reference.Identities) != 1 || r.Evidence[0].Reference.IdentityEvidencedOn != "2026-12-01" ||
-		len(r.Evidence[1].Reference.Identities) != 0 {
-		t.Fatalf("both catalogs = %+v", r)
+	if r := lookup(http.StatusOK, sha); r.Severity != "benign" || r.VerdictSource != "nsrl" || len(r.Evidence) != 1 ||
+		r.Evidence[0].Source != "nsrl" || r.Evidence[0].Reference == nil ||
+		len(r.Evidence[0].Reference.Identities) != 1 || r.Evidence[0].Reference.IdentityEvidencedOn != "2026-12-01" {
+		t.Fatalf("oldest catalog sighting = %+v", r)
 	}
 
 	exec(`INSERT INTO sightings (subject, source, claim) VALUES ($1, 'advisory', 'vulnerable')`, sha)
-	if r := lookup(http.StatusOK, sha); r.State != hopper.StateReference || r.Severity != "" || r.VerdictSource != "" || len(r.Evidence) != 3 {
+	if r := lookup(http.StatusOK, sha); r.State != hopper.StateReference || r.Severity != "" || r.VerdictSource != "" || len(r.Evidence) != 2 {
 		t.Fatalf("NSRL and informational sighting = %+v", r)
 	}
 	exec(`UPDATE sightings SET claim = 'suspicious' WHERE subject = $1`, sha)
-	if r := lookup(http.StatusOK, sha); !r.UncorroboratedSighting || r.VerdictSource != "" || len(r.Evidence) != 3 {
+	if r := lookup(http.StatusOK, sha); !r.UncorroboratedSighting || r.VerdictSource != "" || len(r.Evidence) != 2 {
 		t.Fatalf("NSRL and suspicious sighting = %+v", r)
 	}
 	exec(`UPDATE sightings SET claim = 'malicious', basis = 'reviewed' WHERE subject = $1`, sha)
-	if r := lookup(http.StatusOK, sha); r.FiresAt == nil || *r.FiresAt != hopper.CriticalLevel || r.VerdictSource != "" || len(r.Evidence) != 3 {
+	if r := lookup(http.StatusOK, sha); r.FiresAt == nil || *r.FiresAt != hopper.CriticalLevel || r.VerdictSource != "" || len(r.Evidence) != 2 {
 		t.Fatalf("NSRL and reviewed sighting = %+v", r)
 	}
 	exec(`DELETE FROM sightings WHERE subject = $1`, sha)
 	exec(`INSERT INTO samples (sha256) VALUES (decode($1, 'hex'))`, sha)
-	if r := lookup(http.StatusOK, sha); r.State != hopper.StatePending || r.VerdictSource != "" || len(r.Evidence) != 2 {
+	if r := lookup(http.StatusOK, sha); r.State != hopper.StatePending || r.VerdictSource != "" || len(r.Evidence) != 1 {
 		t.Fatalf("NSRL and pending local record = %+v", r)
 	}
 	exec(`DELETE FROM samples WHERE sha256 = decode($1, 'hex')`, sha)

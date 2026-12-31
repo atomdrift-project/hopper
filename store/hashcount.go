@@ -32,10 +32,12 @@ func (st *Store) CountHashes(ctx context.Context, references []io.Reader) (HashC
 	var count HashCount
 	err := pgx.BeginTxFunc(ctx, st.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var at time.Time
-		var haveCatalogs, haveActivity bool
-		if err := tx.QueryRow(ctx, `SELECT transaction_timestamp(), to_regclass('known_hashes') IS NOT NULL,
+		var haveCatalogs, haveActivity, haveCompact bool
+		const availability = `SELECT transaction_timestamp(), to_regclass('known_hashes') IS NOT NULL,
 			EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('known_hashes')
-				AND attname='active' AND NOT attisdropped)`).Scan(&at, &haveCatalogs, &haveActivity); err != nil {
+				AND attname='active' AND NOT attisdropped),
+			to_regclass('known_hash_sightings') IS NOT NULL AND ` + compactKnownHashesReady
+		if err := tx.QueryRow(ctx, availability).Scan(&at, &haveCatalogs, &haveActivity, &haveCompact); err != nil {
 			return err
 		}
 		count.AsOf = at.UnixMilli()
@@ -43,11 +45,16 @@ func (st *Store) CountHashes(ctx context.Context, references []io.Reader) (HashC
 		if err != nil {
 			return err
 		}
-		query := `SELECT sha256 FROM samples ORDER BY sha256`
-		if haveActivity {
+		var query string
+		switch {
+		case haveCompact:
+			query = `SELECT sha256 FROM samples UNION ALL SELECT sha256 FROM known_hash_sightings WHERE active ORDER BY sha256`
+		case haveActivity:
 			query = `SELECT sha256 FROM samples UNION ALL SELECT sha256 FROM known_hashes WHERE active ORDER BY sha256`
-		} else if haveCatalogs {
+		case haveCatalogs:
 			query = `SELECT sha256 FROM samples UNION ALL SELECT sha256 FROM known_hashes ORDER BY sha256`
+		default:
+			query = `SELECT sha256 FROM samples ORDER BY sha256`
 		}
 		rows, err := tx.Query(ctx, query)
 		if err != nil {

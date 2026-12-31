@@ -49,7 +49,7 @@ func TestKnownHashReplacementIsAtomicAndCountsDistinctDigests(t *testing.T) {
 	if unchanged, err := st.ReplaceKnownHashes(ctx, catalog, input(b)); err != nil || unchanged {
 		t.Fatalf("updated import = %v, %v", unchanged, err)
 	}
-	check(a, 0)
+	check(a, 1) // The withdrawn sighting remains visible as historical evidence.
 	check(b, 1)
 
 	catalog.Source, catalog.Dataset, catalog.Release = "nsrl", "modern", "2026.12.1"
@@ -60,7 +60,7 @@ func TestKnownHashReplacementIsAtomicAndCountsDistinctDigests(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(a, 1)
-	check(b, 2)
+	check(b, 1)
 	if count, err := st.CountHashes(ctx, nil); err != nil || count.Total != 2 {
 		t.Fatalf("coverage = %+v, %v; want 2 distinct hashes", count, err)
 	}
@@ -87,20 +87,18 @@ func TestKnownHashKeepsOneOldestIdentity(t *testing.T) {
 	check := func(active bool) {
 		t.Helper()
 		matches, _, err := st.KnownHashMatches(ctx, key[:], true)
-		if err != nil || len(matches) != 2 {
+		if err != nil || len(matches) != 1 {
 			t.Fatalf("matches = %+v, %v", matches, err)
 		}
 		winner := matches[0]
 		if winner.Source != "nsrl" || winner.Active != active || winner.IdentityRelease != "historic" ||
 			len(winner.Identities) != 1 || winner.Identities[0].FileName != "original" ||
 			winner.FirstEvidencedOn == nil || !winner.FirstEvidencedOn.Equal(oldest) ||
-			winner.IdentityEvidencedOn == nil || !winner.IdentityEvidencedOn.Equal(oldest) ||
-			len(matches[1].Identities) != 0 || matches[1].FirstEvidencedOn == nil || !matches[1].FirstEvidencedOn.Equal(newer) {
+			winner.IdentityEvidencedOn == nil || !winner.IdentityEvidencedOn.Equal(oldest) {
 			t.Fatalf("matches = %+v", matches)
 		}
 		var payloads int
-		if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM known_hashes
-			WHERE sha256=$1 AND identities NOT IN ('[]'::bytea, 'null'::bytea)`, key[:]).Scan(&payloads); err != nil || payloads != 1 {
+		if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM known_hash_sightings WHERE sha256=$1`, key[:]).Scan(&payloads); err != nil || payloads != 1 {
 			t.Fatalf("stored payloads = %d, %v", payloads, err)
 		}
 	}
@@ -112,14 +110,14 @@ func TestKnownHashKeepsOneOldestIdentity(t *testing.T) {
 	publish("nsrl", "withdrawn", "different binary", replacement, &newer)
 	check(false)
 	publish("openbsd", "withdrawn", "different binary", replacement, &newer)
-	if matches, _, err := st.KnownHashMatches(ctx, key[:], true); err != nil || len(matches) != 0 {
-		t.Fatalf("withdrawn matches = %+v, %v", matches, err)
-	}
+	check(false)
 	if count, err := st.CountHashes(ctx, nil); err != nil || count.Total != 1 {
 		t.Fatalf("coverage = %+v, %v; want one active digest", count, err)
 	}
 	publish("openbsd", "restored", "restored binary", key, &newer)
 	check(false)
+	publish("nsrl", "restored", "restored original", key, &newer)
+	check(true)
 }
 
 func TestKnownHashDateUpgradePreservesExistingMembers(t *testing.T) {
@@ -130,23 +128,31 @@ func TestKnownHashDateUpgradePreservesExistingMembers(t *testing.T) {
 		Source: "nsrl", Dataset: "modern", Release: "original",
 		Snapshot: sha256.Sum256([]byte("original")), Provenance: json.RawMessage(`[]`), N: 1,
 	}
-	row := KnownHash{SHA256: key, Identities: []ReferenceIdentity{{FileName: "legacy"}}}
-	if _, err := st.ReplaceKnownHashes(ctx, catalog, seqKnownHashes([]KnownHash{row}, io.EOF)); err != nil {
+	if _, err := st.pool.Exec(ctx, `INSERT INTO known_hash_catalogs VALUES (1,$1,$2,$3,$4,$5,$6)`,
+		catalog.Source, catalog.Dataset, catalog.Release, catalog.Snapshot[:], catalog.Provenance, catalog.N); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO known_hashes (sha256,catalog_id,identities,truncated)
+		VALUES ($1,1,$2,false)`, key[:], []byte(`[{"file_name":"legacy","architecture":"x86_64"}]`)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.pool.Exec(ctx, `ALTER TABLE known_hashes DROP COLUMN first_evidenced_on,
 		DROP COLUMN identity_evidenced_on, DROP COLUMN identity_rank, DROP COLUMN identity_release, DROP COLUMN active`); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 3 {
-		matches, _, err := st.KnownHashMatches(ctx, key[:], true)
-		if err != nil || len(matches) != 1 || !matches[0].Active || matches[0].FirstEvidencedOn != nil ||
-			len(matches[0].Identities) != 1 || matches[0].Identities[0].FileName != "legacy" {
-			t.Fatalf("attempt %d: legacy match = %+v, %v", i, matches, err)
+	if matches, _, err := st.KnownHashMatches(ctx, key[:], true); err != nil || len(matches) != 1 {
+		t.Fatalf("legacy match = %+v, %v", matches, err)
+	}
+	for _, wantN := range []int64{1, 0} {
+		if n, err := st.CompactKnownHashes(ctx); err != nil || n != wantN {
+			t.Fatalf("copied %d, %v; want %d", n, err, wantN)
 		}
-		if err := st.Upgrade(ctx); err != nil {
-			t.Fatal(err)
-		}
+	}
+	matches, _, err := st.KnownHashMatches(ctx, key[:], true)
+	if err != nil || len(matches) != 1 || !matches[0].Active || matches[0].FirstEvidencedOn != nil ||
+		len(matches[0].Identities) != 1 || matches[0].Identities[0].FileName != "legacy" ||
+		matches[0].Identities[0].Architecture != "amd64" {
+		t.Fatalf("migrated match = %+v, %v", matches, err)
 	}
 }
 
@@ -158,5 +164,156 @@ func seqKnownHashes(rows []KnownHash, terminal error) func() (KnownHash, error) 
 		row := rows[0]
 		rows = rows[1:]
 		return row, nil
+	}
+}
+
+func TestKnownHashKeepsOldestWinbindexSighting(t *testing.T) {
+	for _, first := range []string{"nsrl", "winbindex"} {
+		t.Run(first+" first", func(t *testing.T) {
+			st := open(t)
+			digest := sha256.Sum256([]byte("shared Windows file"))
+			released := time.Date(2021, time.May, 11, 0, 0, 0, 0, time.UTC)
+			nsrlDate := released.AddDate(2, 0, 0)
+			second := "nsrl"
+			if first == second {
+				second = "winbindex"
+			}
+			for _, source := range []string{first, second} {
+				id := ReferenceIdentity{FileName: "nsrl.dll"}
+				date := &nsrlDate
+				if source == "winbindex" {
+					id = ReferenceIdentity{FileName: "indexed.dll", Update: "KB123"}
+					date = &released
+				}
+				catalog := KnownHashCatalog{
+					Source: source, Dataset: "test", Release: "test",
+					Snapshot: sha256.Sum256([]byte(source)), Provenance: json.RawMessage(`[]`), N: 1,
+				}
+				row := KnownHash{SHA256: digest, Identities: []ReferenceIdentity{id}, EvidencedOn: date}
+				if _, err := st.ReplaceKnownHashes(t.Context(), catalog, seqKnownHashes([]KnownHash{row}, io.EOF)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			matches, _, err := st.KnownHashMatches(t.Context(), digest[:], false)
+			if err != nil || len(matches) != 1 {
+				t.Fatalf("matches = %+v, %v", matches, err)
+			}
+			if matches[0].Source != "winbindex" || len(matches[0].Identities) != 1 || matches[0].Identities[0].FileName != "indexed.dll" ||
+				matches[0].FirstEvidencedOn == nil || !matches[0].FirstEvidencedOn.Equal(released) {
+				t.Fatalf("matches = %+v", matches)
+			}
+		})
+	}
+}
+
+func TestCompactKnownHashesKeepsOldestEvidenceAndReplayRestoresIdentity(t *testing.T) {
+	st := open(t)
+	ctx := t.Context()
+	digest := sha256.Sum256([]byte("shared executable"))
+	snapshot := sha256.Sum256([]byte("current"))
+	if _, err := st.pool.Exec(ctx, `INSERT INTO known_hash_catalogs VALUES
+		(1,'nsrl','modern','current',$1,'[]',1),(2,'winbindex','current','current',$1,'[]',1)`, snapshot[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO known_hashes
+		(sha256,catalog_id,identities,truncated,first_evidenced_on,identity_evidenced_on)
+		VALUES ($1,1,$2,false,'2023-01-01','2023-01-01'),($1,2,'[]',false,'2020-01-01',NULL)`,
+		digest[:], []byte(`[{"file_name":"newer.dll"}]`)); err != nil {
+		t.Fatal(err)
+	}
+	date := time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)
+	catalog := KnownHashCatalog{
+		Source: "winbindex", Dataset: "current", Release: "current",
+		Snapshot: snapshot, Provenance: json.RawMessage(`[]`), N: 1,
+	}
+	row := KnownHash{SHA256: digest, EvidencedOn: &date, Identities: []ReferenceIdentity{
+		{FileName: "original.dll", Architecture: "x64", Publisher: "Microsoft"},
+	}}
+	if _, err := st.ReplaceKnownHashes(ctx, catalog, seqKnownHashes([]KnownHash{row}, io.EOF)); err == nil {
+		t.Fatal("legacy import did not require migration")
+	}
+	if n, err := st.CompactKnownHashes(ctx); err != nil || n != 1 {
+		t.Fatalf("copied %d, %v", n, err)
+	}
+	check := func(wantName string) {
+		t.Helper()
+		matches, _, err := st.KnownHashMatches(ctx, digest[:], false)
+		if err != nil || len(matches) != 1 || matches[0].Source != "winbindex" ||
+			matches[0].FirstEvidencedOn == nil || !matches[0].FirstEvidencedOn.Equal(date) {
+			t.Fatalf("matches = %+v, %v", matches, err)
+		}
+		got := matches[0].Identities
+		if wantName == "" {
+			if len(got) != 0 {
+				t.Fatalf("unexpected legacy winner identity: %+v", got)
+			}
+			return
+		}
+		if len(got) != 1 || got[0].FileName != wantName || got[0].Architecture != "amd64" || got[0].Publisher != "Microsoft" {
+			t.Fatalf("replayed identity = %+v", got)
+		}
+	}
+	check("")
+	if unchanged, err := st.ReplayKnownHashes(ctx, catalog, seqKnownHashes([]KnownHash{row}, io.EOF)); err != nil || unchanged {
+		t.Fatalf("replay = %v, %v", unchanged, err)
+	}
+	check("original.dll")
+}
+
+func TestKnownHashArchitectureNames(t *testing.T) {
+	for _, tc := range []struct{ source, input, want string }{
+		{"winbindex", " X64 ", "amd64"},
+		{"winbindex", "arm64ec", "arm64-ec"},
+		{"rpm", "x86_64_v3", "amd64-v3"},
+		{"debian", "armhf", "arm-v7-hardfloat"},
+		{"debian", "armel", "arm-eabi-softfloat"},
+		{"debian", "ppc64el", "ppc64le"},
+		{"debian", "all", "noarch"},
+		{"debian", "any", ""},
+		{"openbsd", "luna88k", "m88k"},
+		{"openbsd", "octeon", "mips64"},
+		{"scoop", "64bit", "amd64"},
+		{"conda", "linux-64", "amd64"},
+		{"oci", "arm64 variant v8", "arm64-v8"},
+		{"fdroid", "armeabi-v7a,x86_64,armeabi-v7a", "amd64-v2-android+arm-v7a-android"},
+		{"apple", "arm64,universal2,amd64", "amd64+arm64"},
+		{"other", "arm64,mystery", ""},
+	} {
+		if got := knownHashArchitecture(tc.source, tc.input); got != tc.want {
+			t.Errorf("%s %q => %q, want %q", tc.source, tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestCompactReferenceIdentityPURL(t *testing.T) {
+	got := ReferenceIdentity{Product: "pypi:Example_Name", ProductVersion: "1.2.3"}
+	compactReferenceIdentity("deps-dev", &got)
+	if got.PURL != "pkg:pypi/example-name@1.2.3" || got.Product != "" || got.ProductVersion != "" {
+		t.Fatalf("compact package identity = %+v", got)
+	}
+	got = ReferenceIdentity{Product: "Windows", ProductVersion: "11"}
+	compactReferenceIdentity("nsrl", &got)
+	if got.PURL != "" || got.Product != "Windows" || got.ProductVersion != "11" {
+		t.Fatalf("compact non-package identity = %+v", got)
+	}
+}
+
+func TestLegacyKnownHashSightingSelection(t *testing.T) {
+	early := time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)
+	late := early.AddDate(2, 0, 0)
+	nsrl := &legacyHashCatalog{source: "nsrl", dataset: "modern"}
+	winbindex := &legacyHashCatalog{source: "winbindex", dataset: "current"}
+	older := legacyHashSighting{catalog: winbindex, date: &early}
+	newer := legacyHashSighting{catalog: nsrl, date: &late}
+	if !older.earlierThan(newer) || newer.earlierThan(older) {
+		t.Fatal("the older evidence should win regardless of catalog")
+	}
+	newer.date = nil
+	if !older.earlierThan(newer) || newer.earlierThan(older) {
+		t.Fatal("dated evidence should win over an undated sighting")
+	}
+	newer.date = &early
+	if !newer.earlierThan(older) || older.earlierThan(newer) {
+		t.Fatal("equal dates should use the stable catalog order")
 	}
 }

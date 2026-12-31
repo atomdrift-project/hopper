@@ -76,7 +76,6 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		// 2026-12-19: the other releases a file is in (store/releases.go).
 		// The daily full walk reads every sidecar, so it fills this.
 		{"sample_releases", sampleReleasesDDL},
-		{"known_hashes", knownHashesDDL},
 	} {
 		var missing bool
 		if err := st.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NULL`, step.name).Scan(&missing); err != nil {
@@ -91,22 +90,8 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		}
 		slog.InfoContext(ctx, "store: upgrade: created", "relation", step.name, "took", time.Since(start).Round(time.Millisecond))
 	}
-	var missingKnownHashColumns bool
-	const missingColumns = `SELECT count(*) <> 5 FROM pg_attribute
-		WHERE attrelid = 'known_hashes'::regclass AND NOT attisdropped
-		AND attname IN ('first_evidenced_on', 'identity_evidenced_on', 'identity_release', 'identity_rank', 'active')`
-	if err := st.pool.QueryRow(ctx, missingColumns).Scan(&missingKnownHashColumns); err != nil {
-		return fmt.Errorf("store: check known hash dates: %w", err)
-	}
-	if missingKnownHashColumns {
-		if _, err := st.pool.Exec(ctx, `ALTER TABLE known_hashes
-			ADD COLUMN IF NOT EXISTS first_evidenced_on date,
-			ADD COLUMN IF NOT EXISTS identity_evidenced_on date,
-			ADD COLUMN IF NOT EXISTS identity_release text,
-			ADD COLUMN IF NOT EXISTS identity_rank smallint NOT NULL DEFAULT 0,
-			ADD COLUMN IF NOT EXISTS active boolean NOT NULL DEFAULT true`); err != nil {
-			return fmt.Errorf("store: add known hash dates: %w", err)
-		}
+	if err := st.upgradeLegacyKnownHashes(ctx); err != nil {
+		return fmt.Errorf("store: upgrade: %w", err)
 	}
 
 	// 2026-11-28: samples by label (prism's label feeds) and the labeled corpus
@@ -137,6 +122,37 @@ func (st *Store) Upgrade(ctx context.Context) error {
 	for _, t := range vacuumTuning {
 		if err := st.storageParams(ctx, t.table, t.params); err != nil {
 			return fmt.Errorf("store: upgrade: %s: %w", t.table, err)
+		}
+	}
+	return nil
+}
+
+// upgradeLegacyKnownHashes supports nodes serving the older catalog during cutover.
+func (st *Store) upgradeLegacyKnownHashes(ctx context.Context) error {
+	var compact, legacy bool
+	if err := st.pool.QueryRow(ctx, `SELECT to_regclass('known_hash_sightings') IS NOT NULL,
+		to_regclass('known_hashes') IS NOT NULL`).Scan(&compact, &legacy); err != nil || compact {
+		return err
+	}
+	if !legacy {
+		_, err := st.pool.Exec(ctx, knownHashesDDL)
+		return err
+	}
+	var missingKnownHashColumns bool
+	const missingColumns = `SELECT count(*) <> 5 FROM pg_attribute
+		WHERE attrelid = 'known_hashes'::regclass AND NOT attisdropped
+		AND attname IN ('first_evidenced_on', 'identity_evidenced_on', 'identity_release', 'identity_rank', 'active')`
+	if err := st.pool.QueryRow(ctx, missingColumns).Scan(&missingKnownHashColumns); err != nil {
+		return fmt.Errorf("store: check known hash dates: %w", err)
+	}
+	if missingKnownHashColumns {
+		if _, err := st.pool.Exec(ctx, `ALTER TABLE known_hashes
+			ADD COLUMN IF NOT EXISTS first_evidenced_on date,
+			ADD COLUMN IF NOT EXISTS identity_evidenced_on date,
+			ADD COLUMN IF NOT EXISTS identity_release text,
+			ADD COLUMN IF NOT EXISTS identity_rank smallint NOT NULL DEFAULT 0,
+			ADD COLUMN IF NOT EXISTS active boolean NOT NULL DEFAULT true`); err != nil {
+			return fmt.Errorf("store: add known hash dates: %w", err)
 		}
 	}
 	return nil
