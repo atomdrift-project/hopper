@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/atomdrift-project/obs v0.0.0-20261128163008-9a9ede8ec81c
-	github.com/bodgit/sevenzip v1.6.8
+	github.com/bodgit/sevenzip v1.6.9
 	github.com/codeGROOVE-dev/fido v1.11.1-0.20260923181850-2fcd14cd89d4
 	github.com/codeGROOVE-dev/retry v1.3.1
 	github.com/jackc/pgx/v5 v5.14.1
