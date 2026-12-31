@@ -72,6 +72,26 @@ func TestVersionFixes(t *testing.T) {
 	}
 }
 
+func TestMissingNPMIdentity(t *testing.T) {
+	const root = "pending/forager/javascript/npmjs.org/_/"
+	row := store.VersionRow{ID: 1, Version: "1.0.2", Path: root + "cuoshuer-engine/cuoshuer-engine-1.0.2.tgz", Unidentified: true}
+	want := store.VersionFix{ID: 1, From: "1.0.2", To: "1.0.2", Name: "pkg:npm/cuoshuer-engine", MissingName: true}
+	if got := versionFixes([]store.VersionRow{row}); !slices.Equal(got, []store.VersionFix{want}) {
+		t.Fatalf("repair = %+v", got)
+	}
+	if got := foragerNPMIdentity(root+"@girs/abi-3.0/@girs-abi-3.0-4.7.0.tgz", "4.7.0"); got != "pkg:npm/%40girs/abi-3.0" {
+		t.Fatalf("scoped name = %q", got)
+	}
+	for _, p := range []string{
+		root + "foo/bar-1.0.2.tgz", root + "foo/foo-1.0.3.tgz", root + "foo/foo-1.0.2.zip",
+		"pending/foo-1.0.2.tgz", "pending/forager/javascript/other/_/foo/foo-1.0.2.tgz",
+	} {
+		if got := foragerNPMIdentity(p, "1.0.2"); got != "" {
+			t.Errorf("guessed %s from %s", got, p)
+		}
+	}
+}
+
 // Each line names the package, and an arrow marks only what changes.
 func TestDescribeFix(t *testing.T) {
 	for _, tt := range []struct {

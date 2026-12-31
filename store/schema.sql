@@ -724,3 +724,25 @@ CREATE TRIGGER discovery_review BEFORE UPDATE OF label ON samples FOR EACH ROW
 	EXECUTE FUNCTION clear_discovery_on_review();
 
 CREATE INDEX sightings_discovery_source ON sightings (source, subject, affected) WHERE discovery IS NOT NULL;
+
+-- Exact hashes from the active version of each external reference catalog.
+CREATE TABLE known_hash_catalogs (
+	id integer PRIMARY KEY,
+	source text NOT NULL,
+	dataset text NOT NULL,
+	release text NOT NULL,
+	snapshot bytea NOT NULL CHECK (octet_length(snapshot) = 32),
+	provenance jsonb NOT NULL,
+	n bigint NOT NULL CHECK (n > 0),
+	UNIQUE (source, dataset)
+);
+CREATE TABLE known_hashes (
+	sha256 bytea NOT NULL CHECK (octet_length(sha256) = 32),
+	-- The bulk import owns both tables in one transaction. A foreign key
+	-- would queue a trigger event per digest during the initial COPY.
+	catalog_id integer NOT NULL,
+	identities bytea COMPRESSION lz4 NOT NULL,
+	truncated boolean NOT NULL,
+	PRIMARY KEY (sha256, catalog_id)
+);
+CREATE INDEX known_hashes_catalog ON known_hashes USING brin (catalog_id);

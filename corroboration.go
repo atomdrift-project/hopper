@@ -551,16 +551,29 @@ func Convicts(rows []Sighting, version string) (int, bool) {
 	return lvl, ok && lvl <= CriticalLevel
 }
 
-// FromLedger builds the record of an artifact nothing has analyzed out of
-// what the ledger's rows say about it, or nil when they say nothing that
-// reaches a level.
+// FromLedger answers from threat claims or an exact digest's reference evidence.
 //
 // EngineVersion and AnalyzedAt stay nil, and that is the contract: an engine is
 // what separates a measurement from a citation, so its absence is how every
 // consumer — scan's is_verdict, beamline's cache rules, a caller's own code —
 // tells the two apart.
 func FromLedger(rows []Sighting, sha256, purl, version string) *LookupRecord {
-	return fromAssessment(AssessRelease(rows, version), sha256, purl, version)
+	a := AssessRelease(rows, version)
+	r := fromAssessment(a, sha256, purl, version)
+	if r == nil && sha256 != "" && slices.ContainsFunc(rows, func(s Sighting) bool { return s.Subject == sha256 }) {
+		r = &LookupRecord{SHA256: &sha256, State: StateReference, Findings: []LookupFinding{}}
+		if slices.ContainsFunc(rows, func(s Sighting) bool { return s.Subject == sha256 && s.Claim == ClaimSuspicious }) {
+			const reason = "Flagged as suspicious by threat intelligence."
+			r.State = StateAnalyzed
+			r.Reason = new(reason)
+			r.Findings = []LookupFinding{{ID: "intel/feed/suspicious", Crit: 4, Desc: reason}}
+			markWeakSighting(r)
+		}
+	}
+	if r != nil {
+		addLookupEvidence(r, rows)
+	}
+	return r
 }
 
 func fromAssessment(a Assessment, sha256, purl, version string) *LookupRecord {

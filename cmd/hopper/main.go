@@ -46,6 +46,9 @@ commands:
   serve              start a local postgres server with hopper schema
   init               create or upgrade the verdict tables (PostgreSQL)
   load               load sample files from directories
+  count-hashes       count distinct SHA-256 values across the corpus, sightings, and reference exports
+  import-known-hashes  load a verified Hasher catalog into PostgreSQL
+  export-reference-good  export catalog digests eligible for the separate good filter
   reopen-acquisitions  make recovery targets claimable again and re-queue their sightings; a
                      claimed target is otherwise terminal, so this is the ONLY retry path
                      (--unfinished-only; --dry-run; --store)
@@ -290,6 +293,14 @@ func closeFileBestEffort(name string, f *os.File) {
 	}
 }
 
+func removeTemporaryFile(file *os.File) {
+	path := file.Name()
+	//nolint:gosec // G703: callers pass the file returned by os.CreateTemp.
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("remove temporary file failed", "path", path, "error", err)
+	}
+}
+
 func killProcessBestEffort(reason string, proc *os.Process) {
 	if proc == nil {
 		return
@@ -389,6 +400,12 @@ func run(ctx context.Context) error {
 		return cmdInit(ctx)
 	case "load":
 		return cmdLoad(ctx)
+	case "count-hashes":
+		return cmdCountHashes(ctx)
+	case "import-known-hashes":
+		return cmdImportKnownHashes(ctx)
+	case "export-reference-good":
+		return cmdExportReferenceGood(ctx)
 	case "reopen-acquisitions":
 		return cmdReopenAcquisitions(ctx)
 	case "backfill-facets":
@@ -628,7 +645,6 @@ func cmdServeReplica(ctx context.Context) error {
 	if err := verifyReadOnlySession(ctx, pool); err != nil {
 		return err
 	}
-
 	api := &apiServer{
 		hopperStart: time.Now().UTC(),
 		results:     st,
@@ -2983,6 +2999,9 @@ func hashFile(ctx context.Context, lp labeledPath, source string, cache *hashCac
 	fillSampleProvenance(s, prov, filepath.Base(lp.path))
 	attachSidecarProvenance(s, lp.path)
 	attachDatasetMetadata(s, lp.path)
+	if prov.domain == "npmjs.org" && s.PURLBase == "" && len(s.Provenance) == 0 {
+		s.PURLBase = foragerNPMIdentity(lp.path, s.Version)
+	}
 	return hashResult{cacheKey: ck, sample: s, inserted: inserted}, nil
 }
 

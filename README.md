@@ -134,6 +134,55 @@ Run `./hopper <command> -h` for command-specific flags. Review the deployment
 scripts before using them: they encode Atomdrift's own topology, database
 roles, replication, and service assumptions.
 
+### Reference hash lookups
+
+Hopper serves both NSRL and OpenBSD from the PostgreSQL `known_hashes` table.
+Run `hopper init` on the writer to install the schema, then import verified
+Hasher manifests with the corresponding command.
+
+```sh
+hopper import-known-hashes --openbsd /data/hasher/openbsd/8.0/current.json
+hopper import-known-hashes --nsrl /data/hasher/nsrl/mirror/current.json
+```
+
+The importer checks the digest stream and publishes a complete catalog in one
+transaction. It bulk-loads the first snapshot and refreshes only changed rows
+on subsequent snapshots. Lookups use a single index on binary SHA-256 across
+catalogs. The NSRL import needs the pinned `database.db` and `hashes.bin` files
+to extract identity. Budget temporary space for the SQLite export sort,
+PostgreSQL load, and replication. The serving processes read PostgreSQL.
+
+`GET /v1/lookup?sha256=<digest>` returns identity and sighting evidence even
+for a digest that has never entered the corpus. NSRL supplies one representative
+file and product association per digest. The import considers every match and
+prefers a named file, product and publisher, followed by version and OS details.
+A fixed lexical tie-break makes selection reproducible. The `truncated` flag
+indicates additional identities in the catalog. Reimport a verified snapshot
+to apply the one-identity selection to an existing NSRL catalog. OpenBSD
+supplies the artifact name, release, architecture, and official URL for signed
+base and package checksums. Hopper uses these sources for a benign fallback
+when both local records and sightings are absent.
+Local records and sightings take precedence and still include catalog identity.
+
+Pulsar can run `hopper export-reference-good --snapshot /path/to/mirror/current.json
+--output /path/to/export` against its read replica. The command verifies the
+catalog's sorted digest file and merges it with exact corpus digests and
+sightings in one read-only snapshot. Digests with local records or sightings
+are excluded from this reference-only good filter. The new `current.json`
+points at an immutable, checksummed digest file, and Pulsar verifies both the
+count and checksum before publishing its Bloom bundle.
+
+For the Prism hash counter, run `hopper count-hashes --output /path/known-hashes.json`
+from an off-peak job on a read replica. It counts distinct hashes across
+samples, exact-hash sightings (including ClamAV), and the imported catalogs.
+Set `HOPPER_HASH_COUNT_FILE` on the serving Hopper instance to expose that
+snapshot at `GET /v1/stats/hashes`.
+
+Forager sends verified ClamAV snapshots to the primary at
+`POST /v1/sightings/clamav-snapshot`. Hopper commits the complete set together
+with any withdrawals. A ClamAV signature entry and other Talos evidence share
+the same operator. The Acquisitions queue skips these signature-only hashes.
+
 Protect the worker/file API, database, and dashboard as sensitive
 infrastructure. Hopper can accept and serve malware bytes and store
 authoritative labels. Only the API listener is designed to be published — and

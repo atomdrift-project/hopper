@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -32,13 +33,18 @@ const unaccounted = `NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.sample_id = s.
 	  AND NOT EXISTS (SELECT 1 FROM gauntlet_samples gs WHERE gs.sha256 = encode(s.sha256, 'hex'))`
 
 // fetchedPagesSQL keeps, of the samples $1, the unlabelled ones a scan
-// fetched by URL at or after $2 that no list holds and nothing else accounts
-// for. A list of their own goes with them, and so do its members that
-// fetchedMembersSQL picks.
+// fetched by URL at or after $2 (matching optional file_type $3 and URL
+// prefix $4 filters) that no list holds and nothing else accounts for. A list
+// of their own goes with them, and so do its members that fetchedMembersSQL
+// picks.
 const fetchedPagesSQL = `SELECT s.id FROM samples s
 	WHERE s.id = ANY($1) AND s.created_at >= $2
 	  AND s.label = 'unknown' AND s.url IS NOT NULL
 	  AND starts_with(s.provenance->'fetch'->>'collector', 'scan+')
+	  AND (coalesce(cardinality($3::text[]), 0) = 0 OR s.file_type = ANY($3::text[]))
+	  AND (coalesce(cardinality($4::text[]), 0) = 0 OR EXISTS (
+	      SELECT 1 FROM unnest($4::text[]) AS p WHERE starts_with(s.url, p)
+	  ))
 	  AND NOT EXISTS (SELECT 1 FROM contents c WHERE c.child_ids @> ARRAY[s.id])
 	  AND ` + unaccounted + `
 	ORDER BY s.id`
@@ -54,6 +60,17 @@ const fetchedMembersSQL = `SELECT s.id FROM samples s
 	  AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.sample_id = s.id)
 	  AND ` + unaccounted + `
 	ORDER BY s.id`
+
+// FetchedFilter narrows [Store.FetchedPages] beyond the directory prefix and
+// creation time. Empty slices match everything.
+type FetchedFilter struct {
+	// FileTypes, when non-empty, keeps only samples whose file_type is listed
+	// (e.g. ["html"]).
+	FileTypes []string
+	// URLPrefixes, when non-empty, keeps only samples whose url starts with at
+	// least one prefix (e.g. ["https://github.com/"]).
+	URLPrefixes []string
+}
 
 // FetchedBatch is one batch of [Store.FetchedPages].
 type FetchedBatch struct {
@@ -80,13 +97,29 @@ type FetchedBatch struct {
 // something came to account for since the last look is kept. Without drop
 // it only reports, and counts only the members no page outside the batch
 // lists. Batches repeat until Last comes back empty.
-func (st *Store) FetchedPages(ctx context.Context, prefix string, since time.Time, after string, limit int, drop bool) (FetchedBatch, error) {
+func (st *Store) FetchedPages(
+	ctx context.Context, prefix string, since time.Time, filter FetchedFilter, after string, limit int, drop bool,
+) (FetchedBatch, error) {
 	dir, ok := strings.CutSuffix(prefix, "/")
 	if !ok || dir == "" {
 		return FetchedBatch{}, fmt.Errorf("store: fetched pages: prefix %q is not a directory", prefix)
 	}
 	if limit < 1 {
 		return FetchedBatch{}, fmt.Errorf("store: fetched pages: limit %d", limit)
+	}
+	if slices.Contains(filter.FileTypes, "") {
+		return FetchedBatch{}, errors.New("store: fetched pages: empty file type in filter")
+	}
+	if slices.Contains(filter.URLPrefixes, "") {
+		return FetchedBatch{}, errors.New("store: fetched pages: empty URL prefix in filter")
+	}
+	fileTypes := filter.FileTypes
+	if fileTypes == nil {
+		fileTypes = []string{}
+	}
+	urlPrefixes := filter.URLPrefixes
+	if urlPrefixes == nil {
+		urlPrefixes = []string{}
 	}
 	lock := ""
 	if drop {
@@ -114,7 +147,7 @@ func (st *Store) FetchedPages(ctx context.Context, prefix string, since time.Tim
 		if err != nil || len(ids) == 0 {
 			return err
 		}
-		if rows, err = tx.Query(ctx, fetchedPagesSQL+lock, ids, since); err != nil {
+		if rows, err = tx.Query(ctx, fetchedPagesSQL+lock, ids, since, fileTypes, urlPrefixes); err != nil {
 			return fmt.Errorf("pages: %w", err)
 		}
 		if batch.Pages, err = pgx.CollectRows(rows, pgx.RowTo[int64]); err != nil {

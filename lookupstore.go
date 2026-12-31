@@ -35,6 +35,11 @@ const lookupRaisers = 32
 // services that read the store directly answer through it, so a lookup reads
 // the same wherever it is asked.
 func LookupStore(ctx context.Context, st *store.Store, sha, base, version string) (*LookupRecord, error) {
+	record, err := lookupLocalStore(ctx, st, sha, base, version)
+	return addKnownHashEvidence(ctx, st, record, err, sha, base, version)
+}
+
+func lookupLocalStore(ctx context.Context, st *store.Store, sha, base, version string) (*LookupRecord, error) {
 	var rec *store.Record
 	err := store.ErrNotFound
 	if sha != "" {
@@ -54,7 +59,12 @@ func LookupStore(ctx context.Context, st *store.Store, sha, base, version string
 		return nil, err
 	}
 
-	return answerFromStore(ctx, rec, storeLedger(ctx, st, hex.EncodeToString(rec.SHA256), rec.Name),
+	ledger, err := storeLedger(ctx, st, hex.EncodeToString(rec.SHA256), rec.Name)
+	if err != nil {
+		// A stored verdict can still speak for itself when the ledger is unavailable.
+		slog.WarnContext(ctx, "lookup: ledger read failed", "sha256", hex.EncodeToString(rec.SHA256), "error", err)
+	}
+	return answerFromStore(ctx, rec, ledger,
 		func() ([]byte, error) { return st.Report(ctx, rec.SHA256) },
 		func() (*store.Raised, error) { return st.Raise(ctx, rec.ID) })
 }
@@ -62,7 +72,11 @@ func LookupStore(ctx context.Context, st *store.Store, sha, base, version string
 // LookupLedger is LookupStore for an artifact nothing stored: what the ledger
 // alone says of it, or ErrNotFound.
 func LookupLedger(ctx context.Context, st *store.Store, sha, base, version string) (*LookupRecord, error) {
-	if r := FromLedger(storeLedger(ctx, st, sha, base), sha, base, version); r != nil {
+	rows, err := storeLedger(ctx, st, sha, base)
+	if err != nil {
+		return nil, err
+	}
+	if r := FromLedger(rows, sha, base, version); r != nil {
 		return r, nil
 	}
 	return nil, ErrNotFound
@@ -95,6 +109,7 @@ func answerFromStore(
 ) (*LookupRecord, error) {
 	out := RecordOfStore(rec)
 	Corroborate(out, ledger, rec.Version)
+	addLookupEvidence(out, ledger)
 	// Where the traits matched, for an answer a reader will be shown: one
 	// with a suspicious or hostile trait. Best-effort: a report that cannot be
 	// read leaves the findings unplaced, never the answer unanswered.
@@ -219,10 +234,8 @@ func applyReview(out *LookupRecord, label, source string) {
 	out.Reviewed = &LookupReview{Label: label, Source: source}
 }
 
-// storeLedger returns what the ledger says about a digest and a package,
-// spelled as the ledger spells them. Best-effort: an outage leaves an answer as the analysis made it, and cannot invent a
-// conviction.
-func storeLedger(ctx context.Context, st *store.Store, sha, name string) []Sighting {
+// storeLedger reports a failed read separately from a successful empty read.
+func storeLedger(ctx context.Context, st *store.Store, sha, name string) ([]Sighting, error) {
 	var subjects []string
 	if sha != "" {
 		subjects = append(subjects, sha)
@@ -232,14 +245,27 @@ func storeLedger(ctx context.Context, st *store.Store, sha, name string) []Sight
 	}
 	found, err := st.Sightings(ctx, subjects)
 	if err != nil {
-		slog.WarnContext(ctx, "lookup: ledger read failed", "subjects", len(subjects), "error", err)
-		return nil
+		return nil, err
 	}
 	var rows []store.Sighting
 	for _, subject := range subjects {
 		rows = append(rows, found[subject]...)
 	}
-	return SightingsOfStore(rows)
+	return SightingsOfStore(rows), nil
+}
+
+const lookupEvidenceLimit = 32
+
+func addLookupEvidence(record *LookupRecord, rows []Sighting) {
+	record.EvidenceTruncated = len(rows) > lookupEvidenceLimit
+	for i := range min(len(rows), lookupEvidenceLimit) {
+		s := &rows[i]
+		record.Evidence = append(record.Evidence, LookupEvidence{
+			Source: s.Source, Subject: s.Subject, Operator: s.Operator, Claim: s.Claim, Basis: s.Basis,
+			Affected: s.Affected, URL: s.URL, Note: s.Note, FileName: s.FileName,
+			FirstSeen: s.FirstSeen, PublishedAt: s.PublishedAt,
+		})
+	}
 }
 
 // SightingsFromStore reads the verdict store's ledger for each subject, asked

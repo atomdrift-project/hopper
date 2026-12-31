@@ -795,6 +795,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 	// primary when a client needs to see its own just-relayed write (a no-op
 	// wrapper when no relay is configured, including on the primary itself).
 	handle("GET /v1/lookup", s.freshOr(s.handleV1Lookup))
+	handle("GET /v1/stats/hashes", handleHashCount)
 	handle("GET /v1/files/{sha256}/provenance", s.freshOr(s.handleProvenance))
 	handle("GET /v1/files/{sha256}/result", s.freshOr(s.handleFileResult))
 	handle("GET /v1/storage/incoming", s.handleIncomingLocations)
@@ -841,6 +842,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 		for _, ep := range []string{"POST /v1/work/next", "POST /v1/work/heartbeat"} {
 			handle(ep, handleWorkerRouteRefusal)
 		}
+		handle("POST /v1/sightings/clamav-snapshot", handleReadOnlyRefusal)
 		handle("POST /v1/work/result", func(w http.ResponseWriter, r *http.Request) {
 			if s.relay != nil && renewalLane(r) {
 				s.relay.ServeHTTP(w, r)
@@ -888,6 +890,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 	handle("POST /v1/intake/leverage", s.handleLeverage)
 	handle("POST /v1/intake/oof-fp", s.handleOofFp)
 	handle("POST /v1/sightings", s.handleSightings)
+	handle("POST /v1/sightings/clamav-snapshot", s.handleClamAVSnapshot)
 	handle("POST /v1/discovery", s.handleDiscovery)
 	handle("GET /v1/discovery/disputes", s.handlePublicationReport)
 	handle("POST /v1/discovery/poll/{step}", s.handleDiscoveryPoll)

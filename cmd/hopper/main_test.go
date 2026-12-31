@@ -42,6 +42,29 @@ func useTestClassifier(t *testing.T) {
 	t.Cleanup(func() { classifyFiles = original })
 }
 
+func TestNPMWalkBeforeSidecar(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "incoming", "forager", "javascript", "npmjs.org", "_", "cuoshuer-engine")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "cuoshuer-engine-1.0.2.tgz")
+	mustWriteFile(t, p, []byte("example package bytes"))
+	walk := func() *hopper.Sample {
+		r, err := hashFile(t.Context(), labeledPath{path: p, label: "unknown"}, "fs", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.sample
+	}
+	if s := walk(); s.PURLBase != "pkg:npm/cuoshuer-engine" || s.Version != "1.0.2" || s.Provenance != nil || s.FetchedAt != nil {
+		t.Fatalf("before sidecar: %+v", s)
+	}
+	mustWriteFile(t, p+sidecarSuffix, []byte(`{"package":{"purl":"pkg:npm/actual@2.0.0"}}`))
+	if s := walk(); s.PURLBase != "pkg:npm/actual" || s.Version != "2.0.0" {
+		t.Fatalf("sidecar did not win: %+v", s)
+	}
+}
+
 func TestAttachSidecarProvenance(t *testing.T) {
 	dir := t.TempDir()
 	artifact := filepath.Join(dir, "pkg-1.0.0.tgz")

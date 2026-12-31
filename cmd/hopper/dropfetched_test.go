@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -53,4 +54,45 @@ func TestFetchedDropRemove(t *testing.T) {
 			t.Errorf("%s: %v; want it kept", stays, err)
 		}
 	}
+}
+
+func TestParseFetchedFilter(t *testing.T) {
+	t.Run("empty flags yield an unfiltered FetchedFilter", func(t *testing.T) {
+		got, err := parseFetchedFilter("", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got.FileTypes) != 0 || len(got.URLPrefixes) != 0 {
+			t.Fatalf("got %+v, want empty filter", got)
+		}
+	})
+
+	t.Run("file types are trimmed and lowercased and URL prefixes kept verbatim", func(t *testing.T) {
+		got, err := parseFetchedFilter(" HTML , Unknown ", "https://github.com/, http://github.com/")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !slices.Equal(got.FileTypes, []string{"html", "unknown"}) {
+			t.Errorf("FileTypes = %q, want [html unknown]", got.FileTypes)
+		}
+		if !slices.Equal(got.URLPrefixes, []string{"https://github.com/", "http://github.com/"}) {
+			t.Errorf("URLPrefixes = %q, want [https://github.com/ http://github.com/]", got.URLPrefixes)
+		}
+	})
+
+	t.Run("malformed filters are rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, fileTypes, urlPrefixes string
+		}{
+			{"blank file types", " , ", ""},
+			{"blank url prefixes", "", " , "},
+			{"missing scheme", "", "github.com/"},
+			{"unsupported scheme", "", "ftp://github.com/"},
+			{"missing host", "", "https://"},
+		} {
+			if _, err := parseFetchedFilter(tc.fileTypes, tc.urlPrefixes); err == nil {
+				t.Errorf("%s: expected error, got nil", tc.name)
+			}
+		}
+	})
 }

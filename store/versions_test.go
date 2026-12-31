@@ -5,6 +5,28 @@ import (
 	"testing"
 )
 
+func TestRepairUnnamedNPM(t *testing.T) {
+	st, ctx := open(t), t.Context()
+	a := Arrival{SHA256: digestOf("orphan"), Size: 100, Version: "1.0.2", Path: "pending/forager/javascript/npmjs.org/_/demo/demo-1.0.2.tgz"}
+	ingest(ctx, t, st, QueueNew, a)
+	rows, _, err := st.VersionCandidates(ctx, 0, 100)
+	if err != nil || len(rows) != 1 || !rows[0].Unidentified {
+		t.Fatalf("candidates %+v: %v", rows, err)
+	}
+	fix := VersionFix{ID: rows[0].ID, From: a.Version, To: a.Version, Name: "pkg:npm/demo", MissingName: true}
+	for _, want := range []int64{1, 0} {
+		n, err := st.SetVersions(ctx, []VersionFix{fix})
+		if err != nil || n != want {
+			t.Fatalf("changed %d, want %d: %v", n, want, err)
+		}
+		fix.Name = "pkg:npm/stale"
+	}
+	var name string
+	if err := st.pool.QueryRow(ctx, "SELECT n.name FROM samples s JOIN names n ON n.id=s.name_id WHERE s.id=$1 AND s.provenance IS NULL", fix.ID).Scan(&name); err != nil || name != "pkg:npm/demo" {
+		t.Fatalf("after repair: %q %v", name, err)
+	}
+}
+
 // A version a walker guessed wrong is found, corrected, and the claim naming
 // the real release then cites the file; a stale fix changes nothing.
 func TestRepairVersions(t *testing.T) {

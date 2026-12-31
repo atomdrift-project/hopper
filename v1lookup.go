@@ -78,10 +78,15 @@ type LookupRecord struct {
 	// Reviewed is the review that settled these bytes, absent when none did.
 	Reviewed *LookupReview   `json:"reviewed,omitempty"`
 	Findings []LookupFinding `json:"findings"`
+	// Evidence is the source material about this hash or release, including
+	// claims that do not contribute to a verdict.
+	Evidence      []LookupEvidence `json:"evidence,omitempty"`
+	VerdictSource string           `json:"verdict_source,omitempty"`
+	// Severity is set for a reference verdict with no measured level.
+	Severity string `json:"severity,omitempty"`
 	// Files lists the artifacts stored for a versioned PURL.
 	Files []store.LookupArtifact `json:"files,omitempty"`
-	// State is StateAnalyzed, or StatePending when the corpus holds the bytes
-	// but nothing has looked at them yet: an answer is coming for this key.
+	// State distinguishes a verdict, pending local analysis, and reference data.
 	State string `json:"state"`
 	// RaisedBy lists what made the level tighter than the artifact's own: a
 	// release or URL it points at, or a file it holds, that atomscan holds
@@ -89,8 +94,27 @@ type LookupRecord struct {
 	RaisedBy []LookupRaiser `json:"raised_by,omitempty"`
 	// RaisedTruncated reports that a bound stopped the search for raisers:
 	// more existed than were examined or listed.
-	RaisedTruncated        bool `json:"raised_truncated,omitempty"`
+	RaisedTruncated bool `json:"raised_truncated,omitempty"`
+	// EvidenceTruncated reports that the result omits additional source evidence.
+	EvidenceTruncated      bool `json:"evidence_truncated,omitempty"`
 	UncorroboratedSighting bool `json:"uncorroborated_sighting,omitempty"`
+}
+
+// LookupEvidence describes one source's evidence. Raw source documents and
+// acquisition handles are kept in the ledger for the acquisition workflow.
+type LookupEvidence struct {
+	FirstSeen   time.Time        `json:"first_seen,omitzero"`
+	PublishedAt time.Time        `json:"published_at,omitzero"`
+	Reference   *LookupReference `json:"reference,omitempty"`
+	Source      string           `json:"source"`
+	Subject     string           `json:"subject,omitempty"`
+	Operator    string           `json:"operator,omitempty"`
+	Claim       SightingClaim    `json:"claim,omitempty"`
+	Basis       Basis            `json:"basis,omitempty"`
+	Affected    string           `json:"affected,omitempty"`
+	URL         string           `json:"url,omitempty"`
+	Note        string           `json:"note,omitempty"`
+	FileName    string           `json:"file_name,omitempty"`
 }
 
 // LookupReview is a person's ruling on an artifact, which outranks what the
@@ -141,8 +165,9 @@ const (
 
 // The states of a [LookupRecord].
 const (
-	StateAnalyzed = "analyzed"
-	StatePending  = "pending"
+	StateAnalyzed  = "analyzed"
+	StatePending   = "pending"
+	StateReference = "reference"
 )
 
 // LookupFinding is one of the artifact's strongest traits. crit is 4

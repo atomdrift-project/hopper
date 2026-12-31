@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -38,6 +39,8 @@ func cmdDropFetched(ctx context.Context) error {
 	storeSchema := f.String("store", "verdict", "schema holding the verdict tables")
 	domain := f.String("domain", "", "the site, as its upload directory names it (e.g. dropbox.com)")
 	sinceRaw := f.String("since", "", "only pages created at or after this, RFC3339 or YYYY-MM-DD")
+	fileTypesRaw := f.String("file-type", "", "comma-separated file types to drop (e.g. html); empty drops any file type")
+	urlPrefixesRaw := f.String("url-prefix", "", "comma-separated URL prefixes to drop (e.g. https://github.com/); empty drops any URL under -domain")
 	batch := f.Int("batch", 200, "stored paths per transaction (1–10000)")
 	apply := f.Bool("apply", false, "drop the pages; default is a read-only look")
 	dataDir := f.String("data", "", "corpus root; with -apply, remove the dropped pages' files under it (empty: leave them)")
@@ -57,7 +60,11 @@ func cmdDropFetched(ctx context.Context) error {
 	if *batch < 1 || *batch > 10000 {
 		return errors.New("drop-fetched: -batch must be 1–10000")
 	}
-	d := fetchedDrop{since: since, limit: *batch, apply: *apply}
+	filter, err := parseFetchedFilter(*fileTypesRaw, *urlPrefixesRaw)
+	if err != nil {
+		return err
+	}
+	d := fetchedDrop{since: since, filter: filter, limit: *batch, apply: *apply}
 	if *apply && *dataDir != "" {
 		// A Root keeps every removal inside the corpus, whatever path the
 		// catalog holds.
@@ -104,6 +111,30 @@ func cmdDropFetched(ctx context.Context) error {
 	return err
 }
 
+// parseFetchedFilter parses and validates -file-type and -url-prefix flags.
+func parseFetchedFilter(fileTypesRaw, urlPrefixesRaw string) (store.FetchedFilter, error) {
+	var filter store.FetchedFilter
+	if fileTypesRaw != "" {
+		filter.FileTypes = splitList(strings.ToLower(fileTypesRaw))
+		if len(filter.FileTypes) == 0 {
+			return store.FetchedFilter{}, fmt.Errorf("drop-fetched: -file-type %q: want comma-separated file types such as html", fileTypesRaw)
+		}
+	}
+	if urlPrefixesRaw != "" {
+		for _, p := range splitList(urlPrefixesRaw) {
+			u, err := url.Parse(p)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return store.FetchedFilter{}, fmt.Errorf("drop-fetched: -url-prefix %q: want http:// or https:// prefix with a host", p)
+			}
+			filter.URLPrefixes = append(filter.URLPrefixes, p)
+		}
+		if len(filter.URLPrefixes) == 0 {
+			return store.FetchedFilter{}, fmt.Errorf("drop-fetched: -url-prefix %q: want comma-separated http(s):// prefixes", urlPrefixesRaw)
+		}
+	}
+	return filter, nil
+}
+
 // fetchedDrop is one run of drop-fetched: what it was asked, and what it
 // has done so far.
 type fetchedDrop struct {
@@ -111,10 +142,11 @@ type fetchedDrop struct {
 	st    *store.Store
 	// root is the corpus, when the run removes the dropped files; nil leaves
 	// them.
-	root  *os.Root
-	w     *bufio.Writer
-	limit int
-	apply bool
+	root   *os.Root
+	w      *bufio.Writer
+	filter store.FetchedFilter
+	limit  int
+	apply  bool
 
 	pages, members, kept, paths int
 	removed, missing, failed    int
@@ -126,7 +158,7 @@ type fetchedDrop struct {
 func (d *fetchedDrop) walk(ctx context.Context, prefix string) error {
 	after := ""
 	for {
-		b, err := d.st.FetchedPages(ctx, prefix, d.since, after, d.limit, d.apply)
+		b, err := d.st.FetchedPages(ctx, prefix, d.since, d.filter, after, d.limit, d.apply)
 		if err != nil {
 			return err
 		}

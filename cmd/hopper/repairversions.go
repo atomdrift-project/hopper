@@ -21,6 +21,9 @@ package main
 // (pkgparse.CorrectName): the group and the category used to be dropped, which
 // merged unrelated packages. It makes no difference whether respell has run.
 //
+// A lone Forager npm tarball can recover a missing identity when its
+// directory, filename and version agree. The capture record stays absent.
+//
 // The default is a look: it lists what it would change and changes nothing.
 // -apply writes. It is resumable: -after continues past the last id a run
 // logged.
@@ -45,6 +48,7 @@ func cmdRepairVersions(ctx context.Context) error {
 	dsn := f.String("db", "", "database connection string (default: $DATABASE_URL)")
 	storeSchema := f.String("store", "verdict", "schema holding the verdict tables")
 	after := f.Int64("after", 0, "start past this sample id (resume from a logged last_id)")
+	through := f.Int64("through", 0, "stop at this sample id, inclusive (zero for no upper bound)")
 	batch := f.Int("batch", 5000, "sample ids per page (1–50000)")
 	apply := f.Bool("apply", false, "write the corrections; default is a read-only look")
 	parseFlags(f, os.Args[2:])
@@ -60,13 +64,19 @@ func cmdRepairVersions(ctx context.Context) error {
 
 	start, last := time.Now(), *after
 	var found, changed, reversioned, renamed int64
-	for {
+	for *through == 0 || last < *through {
 		rows, next, err := st.VersionCandidates(ctx, last, *batch)
 		if err != nil {
 			return err
 		}
 		if next == last {
 			break
+		}
+		if *through != 0 && next > *through {
+			next = *through
+			for len(rows) > 0 && rows[len(rows)-1].ID > next {
+				rows = rows[:len(rows)-1]
+			}
 		}
 		fixes := versionFixes(rows)
 		filed := make(map[int64]string, len(rows))
@@ -131,6 +141,10 @@ func versionFixes(rows []store.VersionRow) []store.VersionFix {
 		}
 		if full := pkgparse.CorrectName(r.Name, r.Filed); full != r.Filed {
 			fix.Name = full
+		}
+		if r.Unidentified {
+			fix.Name = foragerNPMIdentity(r.Path, fix.To)
+			fix.MissingName = fix.Name != ""
 		}
 		if fix.To != fix.From || fix.Name != "" {
 			fixes = append(fixes, fix)
