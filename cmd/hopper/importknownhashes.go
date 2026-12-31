@@ -11,15 +11,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/atomdrift-project/hopper/store"
 )
-
-const referenceIdentityLimit = 32
 
 type knownHashInput struct {
 	next    func() (store.KnownHash, error)
@@ -102,13 +102,28 @@ func openBSDImport(path string) (knownHashInput, error) {
 		!validSHA256(manifest.SHA256) || manifest.N <= 0 || len(manifest.Manifests) == 0 {
 		return knownHashInput{}, errors.New("invalid Hasher OpenBSD manifest")
 	}
+	var sources []struct {
+		URL          string `json:"url"`
+		LastModified string `json:"last_modified"`
+	}
+	if err := json.Unmarshal(manifest.Manifests, &sources); err != nil {
+		return knownHashInput{}, err
+	}
+	dates := make(map[string]time.Time, len(sources))
+	for _, source := range sources {
+		date, err := http.ParseTime(source.LastModified)
+		if err == nil {
+			dates[source.URL] = date
+		}
+	}
+	prefix := openBSDDistribution + manifest.Release + "/"
 	input, err := os.Open(filepath.Join(filepath.Dir(resolved), manifest.SHA256+".ndjson"))
 	if err != nil {
 		return knownHashInput{}, err
 	}
 	catalog := store.KnownHashCatalog{
 		Source: "openbsd", Dataset: "release-" + manifest.Release, Release: manifest.Release,
-		Snapshot: sha256.Sum256(raw), Provenance: manifest.Manifests, N: manifest.N,
+		Snapshot: sha256.Sum256(append([]byte("openbsd-representative-identity-v2:"), raw...)), Provenance: manifest.Manifests, N: manifest.N,
 	}
 	digest := sha256.New()
 	lines := bufio.NewScanner(io.TeeReader(input, digest))
@@ -137,27 +152,38 @@ func openBSDImport(path string) (knownHashInput, error) {
 		if _, err := hex.Decode(row.SHA256[:], []byte(entry.SHA256)); err != nil {
 			return row, err
 		}
-		row.Truncated = len(entry.Paths) > referenceIdentityLimit
+		var selected string
+		var oldest time.Time
 		for i, path := range entry.Paths {
 			if !openBSDPath.MatchString(path) || i > 0 && path <= entry.Paths[i-1] {
 				return row, fmt.Errorf("invalid or repeated OpenBSD artifact path %q", path)
 			}
-			if i >= referenceIdentityLimit {
-				continue
+			dir := ""
+			if lastSlash := strings.LastIndexByte(path, '/'); lastSlash >= 0 {
+				dir = path[:lastSlash+1]
 			}
-			parts := strings.Split(path, "/")
-			identity := store.ReferenceIdentity{
-				FileName: parts[len(parts)-1], Publisher: "OpenBSD", OperatingSystem: "OpenBSD", OSVersion: manifest.Release,
-				ApplicationType: "base", DownloadURL: openBSDDistribution + manifest.Release + "/" + path,
+			date := dates[prefix+dir+"SHA256.sig"]
+			if selected == "" || !date.IsZero() && (oldest.IsZero() || date.Before(oldest)) {
+				selected, oldest = path, date
 			}
-			if len(parts) > 1 {
-				identity.Architecture = parts[len(parts)-2]
-			}
-			if len(parts) == 3 {
-				identity.ApplicationType = parts[0]
-			}
-			row.Identities = append(row.Identities, identity)
 		}
+		parts := strings.Split(selected, "/")
+		identity := store.ReferenceIdentity{
+			FileName: parts[len(parts)-1], Publisher: "OpenBSD", OperatingSystem: "OpenBSD", OSVersion: manifest.Release,
+			ApplicationType: "base", DownloadURL: prefix + selected,
+		}
+		if len(parts) > 1 {
+			identity.Architecture = parts[len(parts)-2]
+		}
+		if len(parts) == 3 {
+			identity.ApplicationType = parts[0]
+		}
+		if !oldest.IsZero() {
+			day := oldest.UTC().Truncate(24 * time.Hour)
+			row.EvidencedOn = &day
+		}
+		row.Identities = []store.ReferenceIdentity{identity}
+		row.Truncated = len(entry.Paths) > 1
 		return row, nil
 	}
 	return knownHashInput{catalog: catalog, next: next, close: input.Close}, nil

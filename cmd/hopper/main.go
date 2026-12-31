@@ -1367,6 +1367,7 @@ func cmdLoad(ctx context.Context) error { //nolint:nolintlint,revive,maintidx,go
 	// results it is receiving.
 	if api.serving {
 		go api.results.DeferCascades()(ctx)
+		go refreshHashCount(ctx, api.results, *storeSchema)
 	}
 
 	// Nested-archive extraction spools intermediate containers to disk before

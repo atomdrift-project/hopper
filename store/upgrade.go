@@ -91,6 +91,24 @@ func (st *Store) Upgrade(ctx context.Context) error {
 		}
 		slog.InfoContext(ctx, "store: upgrade: created", "relation", step.name, "took", time.Since(start).Round(time.Millisecond))
 	}
+	var missingKnownHashColumns bool
+	const missingColumns = `SELECT count(*) <> 5 FROM pg_attribute
+		WHERE attrelid = 'known_hashes'::regclass AND NOT attisdropped
+		AND attname IN ('first_evidenced_on', 'identity_evidenced_on', 'identity_release', 'identity_rank', 'active')`
+	if err := st.pool.QueryRow(ctx, missingColumns).Scan(&missingKnownHashColumns); err != nil {
+		return fmt.Errorf("store: check known hash dates: %w", err)
+	}
+	if missingKnownHashColumns {
+		if _, err := st.pool.Exec(ctx, `ALTER TABLE known_hashes
+			ADD COLUMN IF NOT EXISTS first_evidenced_on date,
+			ADD COLUMN IF NOT EXISTS identity_evidenced_on date,
+			ADD COLUMN IF NOT EXISTS identity_release text,
+			ADD COLUMN IF NOT EXISTS identity_rank smallint NOT NULL DEFAULT 0,
+			ADD COLUMN IF NOT EXISTS active boolean NOT NULL DEFAULT true`); err != nil {
+			return fmt.Errorf("store: add known hash dates: %w", err)
+		}
+	}
+
 	// 2026-11-28: samples by label (prism's label feeds) and the labeled corpus
 	// by file type (collimator's per-route pass). samples takes inserts from
 	// every collector, so these build concurrently rather than holding off

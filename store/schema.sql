@@ -743,6 +743,11 @@ CREATE TABLE known_hashes (
 	catalog_id integer NOT NULL,
 	identities bytea COMPRESSION lz4 NOT NULL,
 	truncated boolean NOT NULL,
+	first_evidenced_on date,
+	identity_evidenced_on date,
+	identity_release text,
+	identity_rank smallint NOT NULL DEFAULT 0,
+	active boolean NOT NULL DEFAULT true,
 	PRIMARY KEY (sha256, catalog_id)
 );
 CREATE INDEX known_hashes_catalog ON known_hashes USING brin (catalog_id);

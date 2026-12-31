@@ -357,6 +357,10 @@ load_rc_config \$name
 # permission healer.
 : \${hopper_remote_only:="$REMOTE_ONLY"}
 
+: \${hopper_hash_count_db:=""}
+
+export HOPPER_HASH_COUNT_DB="\${hopper_hash_count_db}"
+
 remote_arg=""
 if checkyesno hopper_remote_only; then
 	remote_arg=" --remote-only"

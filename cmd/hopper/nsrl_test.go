@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/atomdrift-project/hopper"
 	"github.com/atomdrift-project/hopper/store"
@@ -87,7 +88,8 @@ func TestNSRLCatalog(t *testing.T) {
 	sha := hexSum([]byte("catalog artifact"))
 	input := testNSRLInput(t, sha)
 	row, err := input.next()
-	if err != nil || row.Truncated || len(row.Identities) != 1 {
+	if err != nil || row.Truncated || len(row.Identities) != 1 ||
+		row.EvidencedOn == nil || row.EvidencedOn.Format(time.DateOnly) != "2026-12-01" {
 		t.Fatalf("catalog lookup = %+v, err=%v", row, err)
 	}
 	got := row.Identities[0]
@@ -183,7 +185,9 @@ func TestLookupReferencePrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := lookup(http.StatusOK, sha); r.Severity != "benign" || len(r.Evidence) != 2 {
+	if r := lookup(http.StatusOK, sha); r.Severity != "benign" || len(r.Evidence) != 2 ||
+		len(r.Evidence[0].Reference.Identities) != 1 || r.Evidence[0].Reference.IdentityEvidencedOn != "2026-12-01" ||
+		len(r.Evidence[1].Reference.Identities) != 0 {
 		t.Fatalf("both catalogs = %+v", r)
 	}
 

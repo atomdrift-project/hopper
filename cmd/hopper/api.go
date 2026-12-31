@@ -795,7 +795,7 @@ func (s *apiServer) registerAPIRoutes(mux *http.ServeMux, handle func(string, fu
 	// primary when a client needs to see its own just-relayed write (a no-op
 	// wrapper when no relay is configured, including on the primary itself).
 	handle("GET /v1/lookup", s.freshOr(s.handleV1Lookup))
-	handle("GET /v1/stats/hashes", handleHashCount)
+	handle("GET /v1/stats/hashes", s.handleHashCount)
 	handle("GET /v1/files/{sha256}/provenance", s.freshOr(s.handleProvenance))
 	handle("GET /v1/files/{sha256}/result", s.freshOr(s.handleFileResult))
 	handle("GET /v1/storage/incoming", s.handleIncomingLocations)

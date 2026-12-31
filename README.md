@@ -153,15 +153,16 @@ to extract identity. Budget temporary space for the SQLite export sort,
 PostgreSQL load, and replication. The serving processes read PostgreSQL.
 
 `GET /v1/lookup?sha256=<digest>` returns identity and sighting evidence even
-for a digest that has never entered the corpus. NSRL supplies one representative
-file and product association per digest. The import considers every match and
-prefers a named file, product and publisher, followed by version and OS details.
-A fixed lexical tie-break makes selection reproducible. The `truncated` flag
-indicates additional identities in the catalog. Reimport a verified snapshot
-to apply the one-identity selection to an existing NSRL catalog. OpenBSD
-supplies the artifact name, release, architecture, and official URL for signed
-base and package checksums. Hopper uses these sources for a benign fallback
-when both local records and sightings are absent.
+for a digest that has never entered the corpus. Hopper stores one representative
+identity per digest across catalogs and tracks each catalog's earliest evidenced
+date separately. NSRL dates come from the earliest matching release Hopper has
+imported. OpenBSD dates come from the HTTP Last-Modified timestamp of the signed
+checksum index containing the artifact. Dates use UTC calendar days. Sources
+without a usable date still contribute membership evidence. For identities with
+the same date, Hopper prefers more complete metadata and uses a stable tie-break.
+Hopper uses active catalog memberships for a benign fallback when both local
+records and sightings are absent. Reimport verified snapshots to date and
+consolidate previously loaded rows.
 Local records and sightings take precedence and still include catalog identity.
 
 Pulsar can run `hopper export-reference-good --snapshot /path/to/mirror/current.json
@@ -172,11 +173,12 @@ are excluded from this reference-only good filter. The new `current.json`
 points at an immutable, checksummed digest file, and Pulsar verifies both the
 count and checksum before publishing its Bloom bundle.
 
-For the Prism hash counter, run `hopper count-hashes --output /path/known-hashes.json`
-from an off-peak job on a read replica. It counts distinct hashes across
-samples, exact-hash sightings (including ClamAV), and the imported catalogs.
-Set `HOPPER_HASH_COUNT_FILE` on the serving Hopper instance to expose that
-snapshot at `GET /v1/stats/hashes`.
+Hopper publishes the distinct SHA-256 count to the replicated `hopper_kv`
+table daily at 04:00 UTC. The count includes samples, exact-hash sightings
+(including ClamAV), and imported catalogs. Prism reads that snapshot from its
+database connection. The same snapshot is available at `GET /v1/stats/hashes`.
+Set `HOPPER_HASH_COUNT_DB` (`hopper_hash_count_db` in FreeBSD rc.conf) to a
+read replica DSN to move the count scan off the writer.
 
 Forager sends verified ClamAV snapshots to the primary at
 `POST /v1/sightings/clamav-snapshot`. Hopper commits the complete set together

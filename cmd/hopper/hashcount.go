@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/atomdrift-project/hopper/store"
 )
@@ -67,14 +68,21 @@ func publishHashCount(path string, count store.HashCount) error {
 	return os.Rename(temp.Name(), path) //nolint:gosec // G703: the operator sets the output path, and the temp file is created beside it.
 }
 
-func handleHashCount(w http.ResponseWriter, r *http.Request) {
+func (s *apiServer) handleHashCount(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	path := os.Getenv("HOPPER_HASH_COUNT_FILE")
-	if path == "" {
-		v1Error(w, http.StatusNotFound, "hash_count_disabled", "The hash count snapshot is disabled.")
+	var body []byte
+	var err error
+	if path := os.Getenv("HOPPER_HASH_COUNT_FILE"); path != "" {
+		body, err = os.ReadFile(path) //nolint:gosec // G703: the snapshot path comes from server configuration.
+	} else if s.results != nil {
+		var value string
+		value, err = s.results.KVGet(r.Context(), store.HashCountSnapshotKey)
+		body = []byte(value)
+	}
+	if err == nil && len(body) == 0 {
+		v1Error(w, http.StatusServiceUnavailable, "hash_count_pending", "The hash count snapshot is pending.")
 		return
 	}
-	body, err := os.ReadFile(path) //nolint:gosec // G703: the snapshot path comes from server configuration.
 	var count store.HashCount
 	if err == nil {
 		err = json.Unmarshal(body, &count)
@@ -85,4 +93,56 @@ func handleHashCount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v1WriteJSON(w, http.StatusOK, count)
+}
+
+// refreshHashCount publishes the daily snapshot outside the request path.
+func refreshHashCount(ctx context.Context, st *store.Store, schema string) {
+	if os.Getenv("HOPPER_HASH_COUNT_FILE") != "" {
+		return // An operator-configured file has its own publisher.
+	}
+	for ctx.Err() == nil {
+		now := time.Now().UTC()
+		next := time.Date(now.Year(), now.Month(), now.Day(), 4, 0, 0, 0, time.UTC)
+		if !next.After(now) {
+			next = next.Add(24 * time.Hour)
+		}
+		timer := time.NewTimer(time.Until(next))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		pollCtx, cancel := context.WithTimeout(ctx, 2*time.Hour)
+		err := writeDailyHashCount(pollCtx, st, schema)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "daily hash count failed", "error", err)
+		}
+	}
+}
+
+func writeDailyHashCount(ctx context.Context, writer *store.Store, schema string) error {
+	st := writer
+	if raw := os.Getenv("HOPPER_HASH_COUNT_DB"); raw != "" {
+		dsn, err := forceReadOnlyDSN(raw)
+		if err != nil {
+			return err
+		}
+		reader, pool, err := openExistingStore(ctx, dsn, schema)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		st = reader
+	}
+	count, err := st.CountHashes(ctx, nil)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(count)
+	if err != nil {
+		return err
+	}
+	return writer.KVSet(ctx, store.HashCountSnapshotKey, string(body))
 }

@@ -20,6 +20,9 @@ type HashCount struct {
 	AsOf  int64 `json:"as_of"` // Unix milliseconds
 }
 
+// HashCountSnapshotKey stores the published count in the replicated Hopper KV table.
+const HashCountSnapshotKey = "known_hash_count"
+
 const digestBytes = 32
 
 // CountHashes merges SHA-256 keys from samples, sightings, and each sorted
@@ -29,8 +32,10 @@ func (st *Store) CountHashes(ctx context.Context, references []io.Reader) (HashC
 	var count HashCount
 	err := pgx.BeginTxFunc(ctx, st.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var at time.Time
-		var haveCatalogs bool
-		if err := tx.QueryRow(ctx, `SELECT transaction_timestamp(), to_regclass('known_hashes') IS NOT NULL`).Scan(&at, &haveCatalogs); err != nil {
+		var haveCatalogs, haveActivity bool
+		if err := tx.QueryRow(ctx, `SELECT transaction_timestamp(), to_regclass('known_hashes') IS NOT NULL,
+			EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('known_hashes')
+				AND attname='active' AND NOT attisdropped)`).Scan(&at, &haveCatalogs, &haveActivity); err != nil {
 			return err
 		}
 		count.AsOf = at.UnixMilli()
@@ -39,7 +44,9 @@ func (st *Store) CountHashes(ctx context.Context, references []io.Reader) (HashC
 			return err
 		}
 		query := `SELECT sha256 FROM samples ORDER BY sha256`
-		if haveCatalogs {
+		if haveActivity {
+			query = `SELECT sha256 FROM samples UNION ALL SELECT sha256 FROM known_hashes WHERE active ORDER BY sha256`
+		} else if haveCatalogs {
 			query = `SELECT sha256 FROM samples UNION ALL SELECT sha256 FROM known_hashes ORDER BY sha256`
 		}
 		rows, err := tx.Query(ctx, query)
