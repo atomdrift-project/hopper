@@ -180,6 +180,7 @@ func uploadSample(sha, filename, relPath string, size int64, prov *hopper.Sideca
 		}
 	}
 	inferWheelIdentity(sample, filename)
+	settleVersion(sample)
 	return sample
 }
 

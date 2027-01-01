@@ -73,6 +73,8 @@ commands:
   repair-versions    correct releases stored with a digit-bearing name's tail glued on (3.0-4.7.0 for
                      @girs/abi-3.0 4.7.0) or otherwise misread, and names that lost a part (Clojars groups,
                      BSD port categories); look by default; -apply; -after resumes
+  repair-misfetched  correct files stored under a release their download URL contradicts, as forager left
+                     some between 2026-06-04 and 2026-08-26; look by default; -apply; -after resumes
   repair-feeds       restore the feeds walks overwrote with the package type on ruled uploads
                      (good/foraged-promote/scan/pkg/…); after the fixed walker; look by default; -apply
   drop-redundant     remove review/ copies of files already in their label's pool (pending/ or incoming/
@@ -432,6 +434,8 @@ func run(ctx context.Context) error {
 		return cmdRespell(ctx)
 	case "repair-versions":
 		return cmdRepairVersions(ctx)
+	case "repair-misfetched":
+		return cmdRepairMisfetched(ctx)
 	case "repair-feeds":
 		return cmdRepairFeeds(ctx)
 	case "drop-redundant":
@@ -3000,6 +3004,7 @@ func hashFile(ctx context.Context, lp labeledPath, source string, cache *hashCac
 	fillSampleProvenance(s, prov, filepath.Base(lp.path))
 	attachSidecarProvenance(s, lp.path)
 	attachDatasetMetadata(s, lp.path)
+	settleVersion(s)
 	if prov.domain == "npmjs.org" && s.PURLBase == "" && len(s.Provenance) == 0 {
 		s.PURLBase = foragerNPMIdentity(lp.path, s.Version)
 	}
